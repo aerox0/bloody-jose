@@ -1,0 +1,583 @@
+namespace bloody_jose
+
+priv fn jwkst_make_es256_pair() -> KeyPair needs { JoseCrypto, std.sys.Random } fails { JoseError } {
+    generate_key_pair("ES256", GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None })?
+}
+
+priv fn jwkst_make_ecdh_p256_pair() -> KeyPair needs { JoseCrypto, std.sys.Random } fails { JoseError } {
+    generate_key_pair("ECDH-ES+A256KW", GenerateKeyPairOptions { modulus_length: 2048u64, crv: .Some("P-256") })?
+}
+
+priv fn jwkst_sign_es256_jwt(
+    priv_key: Key,
+    kid: Option<str>,
+    sub: str,
+) -> str needs { JoseCrypto, std.sys.Clock } fails { JoseError } {
+    let hdr: JwsHeader = JwsHeader.with_alg("ES256")
+    hdr.kid = kid.clone()
+    let b: SignJwt = SignJwt.new()
+    b.set_protected_header(hdr)
+    b.set_subject(sub)
+    b.sign(priv_key)?
+}
+
+priv fn jwkst_make_jwks_json(entries: [str]) -> str {
+    let out: str = "{\"keys\":["
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(entries[i])
+        i += 1u64
+    }
+    out.push("]}")
+    out
+}
+
+priv fn jwkst_assert_key_err(res: Result<Key, JoseError>, expected: JoseErrorCode) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == expected,
+    }
+}
+
+priv fn jwkst_assert_jwt_err(res: Result<JwtVerifyResult, JoseError>, expected: JoseErrorCode) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == expected,
+    }
+}
+
+priv fn jwkst_assert_jws_err(res: Result<VerifyResult, JoseError>, expected: JoseErrorCode) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == expected,
+    }
+}
+
+priv fn jwkst_assert_jwe_err(res: Result<DecryptResult, JoseError>, expected: JoseErrorCode) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == expected,
+    }
+}
+
+// Static effect isolation compile-time assertions (no JwksFetcher, no Random on offline verify).
+priv fn jwkst_verify_jwks_offline(
+    token: str,
+    jwks: LocalJwkSet,
+    opts: JwtVerifyOptions,
+) -> JwtVerifyResult needs { JoseCrypto, std.sys.Clock } fails { JoseError } {
+    jwt_verify_jwks(token, jwks, opts)?
+}
+
+priv fn jwkst_verify_embedded_offline(
+    jws: str,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    compact_verify_embedded(jws, opts)?
+}
+
+priv fn jwkst_decrypt_jwks_offline(
+    jwe: str,
+    jwks: LocalJwkSet,
+    opts: DecryptOptions,
+) -> DecryptResult needs { JoseCrypto } fails { JoseError } {
+    compact_decrypt_jwks(jwe, jwks, opts)?
+}
+
+priv struct MockFetcherState {
+    calls: u64,
+    status: u16,
+    body: str,
+    cache_control: Option<str>,
+    fail_timeout: bool,
+}
+
+priv layer MockJwksFetcher(
+    state: std.sync.Shared<std.sync.Mutex<MockFetcherState>>,
+): JwksFetcher {
+    fn fetch_jwks(
+        _url: str,
+        _timeout_ms: u64,
+        _headers: Vec<(str, str)>,
+    ) -> JwksFetchResponse fails { JoseError } {
+        let outcome: Result<JwksFetchResponse, JoseError> = state.with_mutex(|mut s: MockFetcherState| -> Result<JwksFetchResponse, JoseError> {
+            s.calls += 1u64
+            if s.fail_timeout {
+                return .Err(JoseError.new(.JwksTimeout, "mock timeout"))
+            }
+            .Ok(JwksFetchResponse {
+                status: s.status,
+                body: s.body.clone(),
+                cache_control: s.cache_control.clone(),
+            })
+        })
+        outcome?
+    }
+}
+
+priv layer TestKeyProvider(
+    primary_kid: str,
+    primary_key: Key,
+    secondary_kid: str,
+    secondary_key: Key,
+): KeyProvider {
+    fn resolve_keys(header: JoseHeader) -> Vec<Key> fails { JoseError } {
+        let out: Vec<Key> = Vec.new<Key>()
+        match header.kid {
+            .Some(k) => {
+                if k == primary_kid {
+                    out.push(primary_key.clone())
+                } else if k == secondary_kid {
+                    out.push(secondary_key.clone())
+                }
+            },
+            .None => (),
+        }
+        out
+    }
+}
+
+priv layer EmptyKeyProvider: KeyProvider {
+    fn resolve_keys(_header: JoseHeader) -> Vec<Key> fails { JoseError } {
+        Vec.new<Key>()
+    }
+}
+
+test "jwks_local_filter_by_kid_alg_kty_crv_use_key_ops" {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let kp1: KeyPair = jwkst_make_es256_pair()?
+        let kp2: KeyPair = generate_key_pair("ES384", GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None })?
+        let kp_ed: KeyPair = generate_key_pair("EdDSA", GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None })?
+        let kp_x: KeyPair = generate_key_pair("X25519", GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None })?
+        let sym: Key = generate_secret("HS256")?
+
+        kp1.public_key.kid = .Some("es-ok")
+        kp1.public_key.use_ = .Some("sig")
+        kp1.public_key.key_ops = .Some(["verify"])
+        let es_ok_json: str = export_jwk(kp1.public_key)?
+
+        let kp_enc: Key = kp1.public_key.clone()
+        kp_enc.kid = .Some("es-enc")
+        kp_enc.use_ = .Some("enc")
+        kp_enc.key_ops = .None
+        let es_enc_json: str = export_jwk(kp_enc)?
+
+        let kp_sign_only: Key = kp1.public_key.clone()
+        kp_sign_only.kid = .Some("es-sign-only")
+        kp_sign_only.use_ = .Some("sig")
+        kp_sign_only.key_ops = .Some(["sign"])
+        let es_sign_only_json: str = export_jwk(kp_sign_only)?
+
+        let kp_wrong_alg: Key = kp1.public_key.clone()
+        kp_wrong_alg.kid = .Some("es-wrong-alg")
+        kp_wrong_alg.alg = .Some("ES384")
+        kp_wrong_alg.use_ = .None
+        kp_wrong_alg.key_ops = .None
+        let es_wrong_alg_json: str = export_jwk(kp_wrong_alg)?
+
+        let kp_priv: Key = kp1.private_key.clone()
+        kp_priv.kid = .Some("es-priv")
+        kp_priv.use_ = .Some("sig")
+        let es_priv_json: str = export_jwk(kp_priv)?
+
+        kp2.public_key.kid = .Some("es-384")
+        let es_384_json: str = export_jwk(kp2.public_key)?
+
+        kp_ed.public_key.kid = .Some("ed-ok")
+        let ed_ok_json: str = export_jwk(kp_ed.public_key)?
+
+        kp_x.public_key.kid = .Some("x-only")
+        let x_only_json: str = export_jwk(kp_x.public_key)?
+
+        sym.kid = .Some("sym-1")
+        let sym_json: str = export_jwk(sym)?
+
+        // Entry with duplicate key_ops must be skipped as unusable.
+        let dup_ops_json: str = es_ok_json
+            .replace("\"es-ok\"", "\"es-dup-ops\"")
+            .replace("[\"verify\"]", "[\"verify\",\"verify\"]")
+
+        let jwks: LocalJwkSet = create_local_jwk_set(jwkst_make_jwks_json([
+            es_ok_json,
+            es_enc_json,
+            es_sign_only_json,
+            es_wrong_alg_json,
+            es_priv_json,
+            es_384_json,
+            ed_ok_json,
+            x_only_json,
+            sym_json,
+            dup_ops_json,
+        ]))?
+
+        // Matches by kid + alg + kty + crv + use + key_ops.
+        let h_ok: JoseHeader = JoseHeader.new()
+        h_ok.alg = .Some("ES256")
+        h_ok.kid = .Some("es-ok")
+        let got: Key = jwks.get_key(h_ok)?
+        assert got.kid == .Some("es-ok")
+
+        // Filters out wrong use, wrong key_ops, duplicate key_ops, wrong alg, wrong crv, wrong kty.
+        let rejected_kids: [str] = [
+            "es-enc",
+            "es-sign-only",
+            "es-dup-ops",
+            "es-wrong-alg",
+            "es-384",
+            "x-only",
+            "sym-1",
+            "missing",
+        ]
+        let i: u64 = 0u64
+        while i < rejected_kids.len() {
+            let h: JoseHeader = JoseHeader.new()
+            h.alg = .Some(if rejected_kids[i] == "x-only" { "EdDSA" } else { "ES256" })
+            h.kid = .Some(rejected_kids[i].clone())
+            jwkst_assert_key_err(try jwks.get_key(h), .JwksNoMatchingKey)
+            i += 1u64
+        }
+
+        // EdDSA matches Ed25519 key.
+        let h_ed: JoseHeader = JoseHeader.new()
+        h_ed.alg = .Some("EdDSA")
+        h_ed.kid = .Some("ed-ok")
+        assert jwks.get_key(h_ed)?.kid == .Some("ed-ok")
+
+        // Symmetric algorithm rejected for JWKS.
+        let h_hs: JoseHeader = JoseHeader.new()
+        h_hs.alg = .Some("HS256")
+        h_hs.kid = .Some("sym-1")
+        jwkst_assert_key_err(try jwks.get_key(h_hs), .NotSupported)
+
+        // Single-match private key rejected with JwksInvalid.
+        let h_priv: JoseHeader = JoseHeader.new()
+        h_priv.alg = .Some("ES256")
+        h_priv.kid = .Some("es-priv")
+        jwkst_assert_key_err(try jwks.get_key(h_priv), .JwksInvalid)
+
+        // Header without kid still matches keyed entries (matching jose@6.3.1).
+        let h_nokid: JoseHeader = JoseHeader.new()
+        h_nokid.alg = .Some("EdDSA")
+        assert jwks.get_key(h_nokid)?.kid == .Some("ed-ok")
+
+        // Malformed JWKS JSON rejected.
+        let bad_res: Result<LocalJwkSet, JoseError> = try create_local_jwk_set("{\"not_keys\":[]}")
+        match bad_res {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.code == .JwksInvalid,
+        }
+    }
+}
+
+test "jwks_local_multi_key_ambiguity_and_dos_cap" {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let kp1: KeyPair = jwkst_make_es256_pair()?
+        let kp2: KeyPair = jwkst_make_es256_pair()?
+        let kp_other: KeyPair = jwkst_make_es256_pair()?
+        kp1.public_key.kid = .Some("shared")
+        kp2.public_key.kid = .Some("shared")
+        let jwks2: LocalJwkSet = create_local_jwk_set(jwkst_make_jwks_json([
+            export_jwk(kp1.public_key)?,
+            export_jwk(kp2.public_key)?,
+        ]))?
+
+        // Direct get_key fails with JwksMultipleMatchingKeys when 2 keys match.
+        let hdr: JoseHeader = JoseHeader.new()
+        hdr.alg = .Some("ES256")
+        hdr.kid = .Some("shared")
+        jwkst_assert_key_err(try jwks2.get_key(hdr), .JwksMultipleMatchingKeys)
+
+        // jwt_verify_jwks tries candidates and succeeds on the 2nd key.
+        let tok2: str = jwkst_sign_es256_jwt(kp2.private_key, .Some("shared"), "bob")?
+        let verified: JwtVerifyResult = jwkst_verify_jwks_offline(tok2, jwks2, JwtVerifyOptions.default())?
+        assert verified.payload.get_view("sub").get()?.as_str_view() == .Some("bob")
+
+        // Unrelated key fails with JwsSignatureVerificationFailed.
+        let tok_other: str = jwkst_sign_es256_jwt(kp_other.private_key, .Some("shared"), "eve")?
+        jwkst_assert_jwt_err(
+            try jwkst_verify_jwks_offline(tok_other, jwks2, JwtVerifyOptions.default()),
+            .JwsSignatureVerificationFailed,
+        )
+
+        // DoS cap: 50 matching keys, signer at index 31 (32nd key) succeeds; signer at index 49 fails.
+        let decoy_kp: KeyPair = jwkst_make_es256_pair()?
+        decoy_kp.public_key.kid = .Some("many")
+        let decoy_json: str = export_jwk(decoy_kp.public_key)?
+        let target_kp: KeyPair = jwkst_make_es256_pair()?
+        target_kp.public_key.kid = .Some("many")
+        let target_json: str = export_jwk(target_kp.public_key)?
+
+        let entries_32: Vec<str> = Vec.with_capacity<str>(50u64)
+        let entries_50: Vec<str> = Vec.with_capacity<str>(50u64)
+        let i: u64 = 0u64
+        while i < 50u64 {
+            if i == 31u64 {
+                entries_32.push(target_json.clone())
+            } else {
+                entries_32.push(decoy_json.clone())
+            }
+            if i == 49u64 {
+                entries_50.push(target_json.clone())
+            } else {
+                entries_50.push(decoy_json.clone())
+            }
+            i += 1u64
+        }
+        let jwks_32: LocalJwkSet = create_local_jwk_set(jwkst_make_jwks_json(entries_32.view_of()))?
+        let jwks_50: LocalJwkSet = create_local_jwk_set(jwkst_make_jwks_json(entries_50.view_of()))?
+        assert jwks_50.get_candidates(hdr_many(hdr, "many"))?.len() == MAX_JWKS_CANDIDATES_TRIED
+
+        let tok_target: str = jwkst_sign_es256_jwt(target_kp.private_key, .Some("many"), "ok")?
+        let ok_32: JwtVerifyResult = jwkst_verify_jwks_offline(tok_target, jwks_32, JwtVerifyOptions.default())?
+        assert ok_32.payload.get_view("sub").get()?.as_str_view() == .Some("ok")
+        jwkst_assert_jwt_err(
+            try jwkst_verify_jwks_offline(tok_target, jwks_50, JwtVerifyOptions.default()),
+            .JwsSignatureVerificationFailed,
+        )
+    }
+}
+
+priv fn hdr_many(_base: JoseHeader, kid: str) -> JoseHeader {
+    let h: JoseHeader = JoseHeader.new()
+    h.alg = .Some("ES256")
+    h.kid = .Some(kid.clone())
+    h
+}
+
+test "jwks_local_jwe_decrypt_and_reject_dir" {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let kp1: KeyPair = jwkst_make_ecdh_p256_pair()?
+        let kp2: KeyPair = jwkst_make_ecdh_p256_pair()?
+        kp1.private_key.kid = .Some("enc-k")
+        kp1.private_key.use_ = .Some("enc")
+        kp2.private_key.kid = .Some("enc-k")
+        kp2.private_key.use_ = .Some("enc")
+        let jwks: LocalJwkSet = create_local_jwk_set(jwkst_make_jwks_json([
+            export_jwk(kp1.private_key)?,
+            export_jwk(kp2.private_key)?,
+        ]))?
+
+        let ph: JweHeader = JweHeader.new()
+        ph.alg = .Some("ECDH-ES+A256KW")
+        ph.enc = .Some("A256GCM")
+        ph.kid = .Some("enc-k")
+        let eb: EncryptJwt = EncryptJwt.new()
+        eb.set_protected_header(ph)
+        eb.set_subject("enc-user")
+        let jwe: str = eb.encrypt(kp2.public_key)?
+
+        let dec: JwtDecryptResult = jwt_decrypt_jwks(jwe, jwks, JwtDecryptOptions.default())?
+        assert dec.payload.get_view("sub").get()?.as_str_view() == .Some("enc-user")
+
+        // Symmetric dir JWE rejected in JWKS decryption.
+        let dir_key: Key = generate_secret("A256GCM")?
+        let dph: JweHeader = JweHeader.new()
+        dph.alg = .Some("dir")
+        dph.enc = .Some("A256GCM")
+        let dir_jwe: str = compact_encrypt(std.bytes.of_str("hi").view_of(), dph, dir_key, EncryptOptions.default())?
+        jwkst_assert_jwe_err(
+            try jwkst_decrypt_jwks_offline(dir_jwe, jwks, DecryptOptions.default()),
+            .NotSupported,
+        )
+    }
+}
+
+test "jwks_embedded_accepts_public_and_rejects_private_and_oct" {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let kp: KeyPair = jwkst_make_es256_pair()?
+        let pub_jwk: str = export_jwk(kp.public_key)?
+        let priv_jwk: str = export_jwk(kp.private_key)?
+        let sym: Key = generate_secret("HS256")?
+        let sym_jwk: str = export_jwk(sym)?
+
+        // Valid embedded public JWK.
+        let ph_ok: JwsHeader = JwsHeader.with_alg("ES256")
+        ph_ok.jwk = .Some(pub_jwk.clone())
+        let b_ok: SignJwt = SignJwt.new()
+        b_ok.set_protected_header(ph_ok)
+        b_ok.set_subject("emb-ok")
+        let tok_ok: str = b_ok.sign(kp.private_key)?
+        let res_ok: JwtVerifyResult = jwt_verify_embedded(tok_ok, JwtVerifyOptions.default())?
+        assert res_ok.payload.get_view("sub").get()?.as_str_view() == .Some("emb-ok")
+
+        // Embedded private JWK (d present) rejected.
+        let ph_priv: JwsHeader = JwsHeader.with_alg("ES256")
+        ph_priv.jwk = .Some(priv_jwk)
+        let b_priv: SignJwt = SignJwt.new()
+        b_priv.set_protected_header(ph_priv)
+        b_priv.set_subject("emb-priv")
+        let tok_priv: str = b_priv.sign(kp.private_key)?
+        jwkst_assert_jwt_err(
+            try jwt_verify_embedded(tok_priv, JwtVerifyOptions.default()),
+            .JwsInvalid,
+        )
+
+        // Embedded symmetric JWK (kty: "oct") rejected.
+        let ph_oct: JwsHeader = JwsHeader.with_alg("HS256")
+        ph_oct.jwk = .Some(sym_jwk)
+        let b_oct: SignJwt = SignJwt.new()
+        b_oct.set_protected_header(ph_oct)
+        b_oct.set_subject("emb-oct")
+        let tok_oct: str = b_oct.sign(sym)?
+        jwkst_assert_jwt_err(
+            try jwt_verify_embedded(tok_oct, JwtVerifyOptions.default()),
+            .JwsInvalid,
+        )
+
+        // Embedded JWK with use: "enc" rejected.
+        let enc_pub: Key = kp.public_key.clone()
+        enc_pub.use_ = .Some("enc")
+        let ph_use: JwsHeader = JwsHeader.with_alg("ES256")
+        ph_use.jwk = .Some(export_jwk(enc_pub)?)
+        let b_use: SignJwt = SignJwt.new()
+        b_use.set_protected_header(ph_use)
+        let tok_use: str = b_use.sign(kp.private_key)?
+        jwkst_assert_jwt_err(
+            try jwt_verify_embedded(tok_use, JwtVerifyOptions.default()),
+            .JwsInvalid,
+        )
+
+        // Missing jwk header rejected.
+        let tok_no_jwk: str = jwkst_sign_es256_jwt(kp.private_key, .None, "no-jwk")?
+        jwkst_assert_jwt_err(
+            try jwt_verify_embedded(tok_no_jwk, JwtVerifyOptions.default()),
+            .JwsInvalid,
+        )
+    }
+}
+
+test "jwks_custom_key_provider_di" {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let kp_sig: KeyPair = jwkst_make_es256_pair()?
+        let kp_enc: KeyPair = jwkst_make_ecdh_p256_pair()?
+        let tok: str = jwkst_sign_es256_jwt(kp_sig.private_key, .Some("sig-1"), "di-user")?
+
+        let ph_e: JweHeader = JweHeader.new()
+        ph_e.alg = .Some("ECDH-ES+A256KW")
+        ph_e.enc = .Some("A256GCM")
+        ph_e.kid = .Some("enc-1")
+        let eb: EncryptJwt = EncryptJwt.new()
+        eb.set_protected_header(ph_e)
+        eb.set_subject("di-enc-user")
+        let jwe: str = eb.encrypt(kp_enc.public_key)?
+
+        provide { TestKeyProvider("sig-1", kp_sig.public_key, "enc-1", kp_enc.private_key) } {
+            let v: JwtVerifyResult = jwt_verify_with_provider(tok, JwtVerifyOptions.default())?
+            assert v.payload.get_view("sub").get()?.as_str_view() == .Some("di-user")
+
+            let d: JwtDecryptResult = jwt_decrypt_with_provider(jwe, JwtDecryptOptions.default())?
+            assert d.payload.get_view("sub").get()?.as_str_view() == .Some("di-enc-user")
+        }
+
+        provide { EmptyKeyProvider } {
+            jwkst_assert_jwt_err(
+                try jwt_verify_with_provider(tok, JwtVerifyOptions.default()),
+                .JwksNoMatchingKey,
+            )
+            jwkst_assert_jws_err(
+                try compact_verify_with_provider(tok, VerifyOptions.default()),
+                .JwksNoMatchingKey,
+            )
+        }
+    }
+}
+
+test "jwks_remote_cache_cooldown_max_age_export_import" {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Live, std.sys.Clock.Test } {
+        let kp1: KeyPair = jwkst_make_es256_pair()?
+        let kp2: KeyPair = jwkst_make_es256_pair()?
+        kp1.public_key.kid = .Some("k1")
+        kp2.public_key.kid = .Some("k2")
+        let jwks1_json: str = jwkst_make_jwks_json([export_jwk(kp1.public_key)?])
+        let jwks2_json: str = jwkst_make_jwks_json([export_jwk(kp2.public_key)?])
+
+        let tok1: str = jwkst_sign_es256_jwt(kp1.private_key, .Some("k1"), "u1")?
+        let tok2: str = jwkst_sign_es256_jwt(kp2.private_key, .Some("k2"), "u2")?
+
+        let state: std.sync.Shared<std.sync.Mutex<MockFetcherState>> =
+            std.sync.Shared.new_mutex<MockFetcherState>(MockFetcherState {
+                calls: 0u64,
+                status: 200u16,
+                body: jwks1_json.clone(),
+                cache_control: .Some("max-age=60"),
+                fail_timeout: false,
+            })
+        defer std.sync.Shared.release_mutex<MockFetcherState>(move state)
+
+        provide { MockJwksFetcher(state) } {
+            let remote: RemoteJwkSet = create_remote_jwk_set(
+                "https://jwks.example.test/.well-known/jwks.json",
+                RemoteJwkSetOptions.default(),
+            )
+            // Initial fetch populates cache.
+            let r1: JwtVerifyResult = jwt_verify_remote(tok1, mut remote, JwtVerifyOptions.default())?
+            assert r1.payload.get_view("sub").get()?.as_str_view() == .Some("u1")
+            assert state.with_mutex(|mut s: MockFetcherState| -> u64 { s.calls }) == 1u64
+
+            // Cache hit does not trigger another fetch.
+            let _ = jwt_verify_remote(tok1, mut remote, JwtVerifyOptions.default())?
+            assert state.with_mutex(|mut s: MockFetcherState| -> u64 { s.calls }) == 1u64
+
+            // Export cache & import into a fresh RemoteJwkSet; verify zero fetch.
+            let exported: ExportedJwksCache = match remote.export_cache() {
+                .Some(c) => c,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            let hydrated: RemoteJwkSet = create_remote_jwk_set(
+                "https://jwks.example.test/.well-known/jwks.json",
+                RemoteJwkSetOptions.default(),
+            )
+            hydrated.import_cache(exported)?
+            let _ = jwt_verify_remote(tok1, mut hydrated, JwtVerifyOptions.default())?
+            assert state.with_mutex(|mut s: MockFetcherState| -> u64 { s.calls }) == 1u64
+
+            // Key rotation during cooldown is suppressed (no extra fetch).
+            state.with_mutex(|mut s: MockFetcherState| -> () { s.body = jwks2_json.clone() })
+            jwkst_assert_jwt_err(
+                try jwt_verify_remote(tok2, mut remote, JwtVerifyOptions.default()),
+                .JwksNoMatchingKey,
+            )
+            assert state.with_mutex(|mut s: MockFetcherState| -> u64 { s.calls }) == 1u64
+
+            // Advance clock past cooldown (30s) -> triggers reload and succeeds with k2.
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 31_000_000_000 })
+            let r2: JwtVerifyResult = jwt_verify_remote(tok2, mut remote, JwtVerifyOptions.default())?
+            assert r2.payload.get_view("sub").get()?.as_str_view() == .Some("u2")
+            assert state.with_mutex(|mut s: MockFetcherState| -> u64 { s.calls }) == 2u64
+
+            // Advance clock past Cache-Control: max-age=60 -> triggers proactive reload.
+            state.with_mutex(|mut s: MockFetcherState| -> () { s.body = jwks1_json.clone() })
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 61_000_000_000 })
+            let r3: JwtVerifyResult = jwt_verify_remote(tok1, mut remote, JwtVerifyOptions.default())?
+            assert r3.payload.get_view("sub").get()?.as_str_view() == .Some("u1")
+            assert state.with_mutex(|mut s: MockFetcherState| -> u64 { s.calls }) == 3u64
+
+            // HTTP 500 -> JwksInvalid.
+            state.with_mutex(|mut s: MockFetcherState| -> () {
+                s.status = 500u16
+                s.body = "boom"
+            })
+            jwkst_assert_jwt_err(
+                try {
+                    remote.reload()?
+                    jwt_verify_remote(tok1, mut remote, JwtVerifyOptions.default())?
+                },
+                .JwksInvalid,
+            )
+
+            // Timeout -> JwksTimeout.
+            state.with_mutex(|mut s: MockFetcherState| -> () { s.fail_timeout = true })
+            let timeout_res: Result<(), JoseError> = try remote.reload()
+            match timeout_res {
+                .Ok(()) => assert false,
+                .Err(e) => assert e.code == .JwksTimeout,
+            }
+        }
+    }
+}

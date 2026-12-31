@@ -186,6 +186,47 @@ priv struct DurationSecondsResult {
     seconds: i64,
 }
 
+@derive(std.Json)
+priv struct JwkExportResult {
+    jwk: str,
+}
+
+@derive(std.Json)
+priv struct RemoteHandleResult {
+    handle: str,
+}
+
+@derive(std.Json)
+priv struct RemoteVerifyResult {
+    payloadJson: str,
+    protectedHeaderJson: str,
+    coolingDown: bool,
+    fresh: bool,
+}
+
+@derive(std.Json)
+priv struct RemoteCacheEntryPayload {
+    uatMs: i64,
+    jwksJson: str,
+    maxAgeMs: Option<u64>,
+}
+
+@derive(std.Json)
+priv struct RemoteExportCacheResult {
+    cache: Option<RemoteCacheEntryPayload>,
+}
+
+@derive(Copy, std.Json)
+priv struct RemoteStatusResult {
+    coolingDown: bool,
+    fresh: bool,
+}
+
+@derive(Copy, std.Json)
+priv struct OkResult {
+    ok: bool,
+}
+
 priv fn opt_bool(c: std.json.Cursor, key: str) -> Option<bool> fails { bloody_jose.JoseError } {
     try {
         c.opt_bool(key)?
@@ -1220,11 +1261,202 @@ priv fn op_parse_duration_seconds(params: std.json.Cursor) -> str fails { bloody
     })
 }
 
+priv fn parse_jose_header_json(header_json: str) -> bloody_jose.JoseHeader fails { bloody_jose.JoseError } {
+    let jws_hdr: bloody_jose.JwsHeader = bloody_jose.jws_header_from_json(header_json)?
+    bloody_jose.JoseHeader.from_jws(jws_hdr)
+}
+
+priv fn op_jwks_local_get_key(
+    params: std.json.Cursor,
+) -> str needs { bloody_jose.JoseCrypto } fails { bloody_jose.JoseError } {
+    let jwks: bloody_jose.LocalJwkSet = bloody_jose.create_local_jwk_set(req_str(params, "jwksJson")?)?
+    let hdr: bloody_jose.JoseHeader = parse_jose_header_json(req_str(params, "headerJson")?)?
+    let key: bloody_jose.Key = jwks.get_key(hdr)?
+    std.json.encode(JwkExportResult { jwk: bloody_jose.export_jwk(key)? })
+}
+
+priv fn op_jwks_local_verify_jwt(
+    params: std.json.Cursor,
+) -> str needs { bloody_jose.JoseCrypto, std.sys.Clock } fails { bloody_jose.JoseError } {
+    let token: str = req_str(params, "jwt")?
+    let jwks: bloody_jose.LocalJwkSet = bloody_jose.create_local_jwk_set(req_str(params, "jwksJson")?)?
+    let opts: bloody_jose.JwtVerifyOptions = bloody_jose.JwtVerifyOptions {
+        verify: parse_verify_opts(params)?,
+        claims: parse_jwt_claim_opts(params)?,
+    }
+    let res: bloody_jose.JwtVerifyResult = bloody_jose.jwt_verify_jwks(token, jwks, opts)?
+    std.json.encode(JwtVerifyPayloadResult {
+        payloadJson: std.json.Value.encode(res.payload),
+        protectedHeaderJson: bloody_jose.jws_header_to_json(res.protected_header)?,
+    })
+}
+
+priv fn op_jwks_local_verify_jws(
+    params: std.json.Cursor,
+) -> str needs { bloody_jose.JoseCrypto } fails { bloody_jose.JoseError } {
+    let jws: str = req_str(params, "jws")?
+    let jwks: bloody_jose.LocalJwkSet = bloody_jose.create_local_jwk_set(req_str(params, "jwksJson")?)?
+    let opts: bloody_jose.VerifyOptions = parse_verify_opts(params)?
+    let res: bloody_jose.VerifyResult = bloody_jose.compact_verify_jwks(jws, jwks, opts)?
+    std.json.encode(JwsCompactVerifyResult {
+        payloadB64: bloody_jose.b64url_encode(res.payload.view_of()),
+        protectedHeaderJson: encode_opt_jws_header(res.protected_header)?,
+    })
+}
+
+priv fn op_jwks_local_decrypt_jwe(
+    params: std.json.Cursor,
+) -> str needs { bloody_jose.JoseCrypto } fails { bloody_jose.JoseError } {
+    let jwe: str = req_str(params, "jwe")?
+    let jwks: bloody_jose.LocalJwkSet = bloody_jose.create_local_jwk_set(req_str(params, "jwksJson")?)?
+    let opts: bloody_jose.DecryptOptions = parse_jwe_decrypt_opts(params)?
+    let res: bloody_jose.DecryptResult = bloody_jose.compact_decrypt_jwks(jwe, jwks, opts)?
+    encode_jwe_decrypt_result(res)?
+}
+
+priv fn op_jwks_embedded_verify_jwt(
+    params: std.json.Cursor,
+) -> str needs { bloody_jose.JoseCrypto, std.sys.Clock } fails { bloody_jose.JoseError } {
+    let token: str = req_str(params, "jwt")?
+    let opts: bloody_jose.JwtVerifyOptions = bloody_jose.JwtVerifyOptions {
+        verify: parse_verify_opts(params)?,
+        claims: parse_jwt_claim_opts(params)?,
+    }
+    let res: bloody_jose.JwtVerifyResult = bloody_jose.jwt_verify_embedded(token, opts)?
+    std.json.encode(JwtVerifyPayloadResult {
+        payloadJson: std.json.Value.encode(res.payload),
+        protectedHeaderJson: bloody_jose.jws_header_to_json(res.protected_header)?,
+    })
+}
+
+priv fn op_jwks_embedded_verify_jws(
+    params: std.json.Cursor,
+) -> str needs { bloody_jose.JoseCrypto } fails { bloody_jose.JoseError } {
+    let jws: str = req_str(params, "jws")?
+    let opts: bloody_jose.VerifyOptions = parse_verify_opts(params)?
+    let res: bloody_jose.VerifyResult = bloody_jose.compact_verify_embedded(jws, opts)?
+    std.json.encode(JwsCompactVerifyResult {
+        payloadB64: bloody_jose.b64url_encode(res.payload.view_of()),
+        protectedHeaderJson: encode_opt_jws_header(res.protected_header)?,
+    })
+}
+
+priv fn op_remote_jwks_create(
+    params: std.json.Cursor,
+    mut remote_sets: Map<str, bloody_jose.RemoteJwkSet>,
+) -> str fails { bloody_jose.JoseError } {
+    let handle: str = req_str(params, "handle")?
+    let url: str = req_str(params, "url")?
+    let opts: bloody_jose.RemoteJwkSetOptions = bloody_jose.RemoteJwkSetOptions.default()
+    match opt_u64(params, "cooldownDurationMs")? {
+        .Some(v) => opts.cooldown_duration_ms = v,
+        .None => (),
+    }
+    match opt_u64(params, "cacheMaxAgeMs")? {
+        .Some(v) => opts.cache_max_age_ms = v,
+        .None => (),
+    }
+    match opt_u64(params, "timeoutMs")? {
+        .Some(v) => opts.timeout_ms = v,
+        .None => (),
+    }
+    remote_sets.insert_str_view(handle, bloody_jose.create_remote_jwk_set(url, opts))
+    std.json.encode(RemoteHandleResult { handle: handle })
+}
+
+priv fn op_remote_jwks_verify_jwt(
+    params: std.json.Cursor,
+    mut remote_sets: Map<str, bloody_jose.RemoteJwkSet>,
+) -> str needs { bloody_jose.JoseCrypto, bloody_jose.JwksFetcher, std.sys.Clock } fails { bloody_jose.JoseError } {
+    let handle: str = req_str(params, "handle")?
+    let token: str = req_str(params, "jwt")?
+    let remote: bloody_jose.RemoteJwkSet = match remote_sets.get_view_str(handle) {
+        .Some(v) => v.to_owned(),
+        .None => fail bloody_jose.JoseError.new(.Generic, "unknown remote JWKS handle: ${handle}"),
+    }
+    let opts: bloody_jose.JwtVerifyOptions = bloody_jose.JwtVerifyOptions {
+        verify: parse_verify_opts(params)?,
+        claims: parse_jwt_claim_opts(params)?,
+    }
+    let attempt: Result<bloody_jose.JwtVerifyResult, bloody_jose.JoseError> =
+        try bloody_jose.jwt_verify_remote(token, mut remote, opts)
+    let cooling: bool = remote.cooling_down()
+    let fresh: bool = remote.fresh()
+    remote_sets.insert_str_view(handle, remote)
+    let res: bloody_jose.JwtVerifyResult = attempt?
+    std.json.encode(RemoteVerifyResult {
+        payloadJson: std.json.Value.encode(res.payload),
+        protectedHeaderJson: bloody_jose.jws_header_to_json(res.protected_header)?,
+        coolingDown: cooling,
+        fresh: fresh,
+    })
+}
+
+priv fn op_remote_jwks_export_cache(
+    params: std.json.Cursor,
+    remote_sets: Map<str, bloody_jose.RemoteJwkSet>,
+) -> str fails { bloody_jose.JoseError } {
+    let handle: str = req_str(params, "handle")?
+    let remote: bloody_jose.RemoteJwkSet = match remote_sets.get_view_str(handle) {
+        .Some(v) => v.to_owned(),
+        .None => fail bloody_jose.JoseError.new(.Generic, "unknown remote JWKS handle: ${handle}"),
+    }
+    let entry: Option<RemoteCacheEntryPayload> = match remote.export_cache() {
+        .Some(c) => .Some(RemoteCacheEntryPayload {
+            uatMs: c.uat_ms,
+            jwksJson: c.jwks_json,
+            maxAgeMs: c.max_age_ms,
+        }),
+        .None => .None,
+    }
+    std.json.encode(RemoteExportCacheResult { cache: entry })
+}
+
+priv fn op_remote_jwks_import_cache(
+    params: std.json.Cursor,
+    mut remote_sets: Map<str, bloody_jose.RemoteJwkSet>,
+) -> str fails { bloody_jose.JoseError } {
+    let handle: str = req_str(params, "handle")?
+    let remote: bloody_jose.RemoteJwkSet = match remote_sets.get_view_str(handle) {
+        .Some(v) => v.to_owned(),
+        .None => fail bloody_jose.JoseError.new(.Generic, "unknown remote JWKS handle: ${handle}"),
+    }
+    let uat_ms: i64 = match opt_i64(params, "uatMs")? {
+        .Some(v) => v,
+        .None => fail bloody_jose.JoseError.new(.Generic, "missing or invalid uatMs"),
+    }
+    let jwks_json: str = req_str(params, "jwksJson")?
+    let max_age_ms: Option<u64> = opt_u64(params, "maxAgeMs")?
+    remote.import_cache(bloody_jose.ExportedJwksCache {
+        uat_ms: uat_ms,
+        jwks_json: jwks_json,
+        max_age_ms: max_age_ms,
+    })?
+    remote_sets.insert_str_view(handle, remote)
+    std.json.encode(OkResult { ok: true })
+}
+
+priv fn op_remote_jwks_status(
+    params: std.json.Cursor,
+    remote_sets: Map<str, bloody_jose.RemoteJwkSet>,
+) -> str needs { std.sys.Clock } fails { bloody_jose.JoseError } {
+    let handle: str = req_str(params, "handle")?
+    let remote: bloody_jose.RemoteJwkSet = match remote_sets.get_view_str(handle) {
+        .Some(v) => v.to_owned(),
+        .None => fail bloody_jose.JoseError.new(.Generic, "unknown remote JWKS handle: ${handle}"),
+    }
+    std.json.encode(RemoteStatusResult {
+        coolingDown: remote.cooling_down(),
+        fresh: remote.fresh(),
+    })
+}
+
 /// Dispatches a single NDJSON RPC operation. Extend this table as protocol modules land.
 priv fn dispatch_op(
     op: str,
     params: std.json.Cursor,
-) -> str needs { bloody_jose.JoseCrypto, std.sys.Random, std.sys.Clock } fails { bloody_jose.JoseError } {
+    mut remote_sets: Map<str, bloody_jose.RemoteJwkSet>,
+) -> str needs { bloody_jose.JoseCrypto, bloody_jose.JwksFetcher, std.sys.Random, std.sys.Clock } fails { bloody_jose.JoseError } {
     match op {
         "generate_key_pair" => op_generate_key_pair(params)?,
         "generate_secret" => op_generate_secret(params)?,
@@ -1257,6 +1489,17 @@ priv fn dispatch_op(
         "decode_jwt" => op_decode_jwt(params)?,
         "decode_protected_header" => op_decode_protected_header(params)?,
         "parse_duration_seconds" => op_parse_duration_seconds(params)?,
+        "jwks_local_get_key" => op_jwks_local_get_key(params)?,
+        "jwks_local_verify_jwt" => op_jwks_local_verify_jwt(params)?,
+        "jwks_local_verify_jws" => op_jwks_local_verify_jws(params)?,
+        "jwks_local_decrypt_jwe" => op_jwks_local_decrypt_jwe(params)?,
+        "jwks_embedded_verify_jwt" => op_jwks_embedded_verify_jwt(params)?,
+        "jwks_embedded_verify_jws" => op_jwks_embedded_verify_jws(params)?,
+        "remote_jwks_create" => op_remote_jwks_create(params, mut remote_sets)?,
+        "remote_jwks_verify_jwt" => op_remote_jwks_verify_jwt(params, mut remote_sets)?,
+        "remote_jwks_export_cache" => op_remote_jwks_export_cache(params, remote_sets)?,
+        "remote_jwks_import_cache" => op_remote_jwks_import_cache(params, mut remote_sets)?,
+        "remote_jwks_status" => op_remote_jwks_status(params, remote_sets)?,
         _ => fail bloody_jose.JoseError.new(.NotSupported, "unknown probe operation: ${op}"),
     }
 }
@@ -1291,7 +1534,8 @@ priv fn is_ascii_whitespace_line(line: [u8]) -> bool {
 
 priv fn handle_line(
     line: [u8],
-) needs { bloody_jose.JoseCrypto, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    mut remote_sets: Map<str, bloody_jose.RemoteJwkSet>,
+) needs { bloody_jose.JoseCrypto, bloody_jose.JwksFetcher, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let end: u64 = line.len()
     if end > 0u64 && line[end - 1u64] == 0x0du8 {
         end -= 1u64
@@ -1337,7 +1581,7 @@ priv fn handle_line(
             return
         },
     }
-    let result: Result<str, bloody_jose.JoseError> = try dispatch_op(op, params_cur)
+    let result: Result<str, bloody_jose.JoseError> = try dispatch_op(op, params_cur, mut remote_sets)
     match result {
         .Ok(result_json) => write_ok(id, result_json)?,
         .Err(err) => write_err(id, err)?,
@@ -1353,8 +1597,9 @@ priv fn compact_pending(mut pending: std.bytes.Bytes, read_offset: u64) -> std.b
     next
 }
 
-priv fn run_loop() -> u8 needs { bloody_jose.JoseCrypto, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+priv fn run_loop() -> u8 needs { bloody_jose.JoseCrypto, bloody_jose.JwksFetcher, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    let remote_sets: Map<str, bloody_jose.RemoteJwkSet> = Map.new<str, bloody_jose.RemoteJwkSet>()
     let read_offset: u64 = 0u64
     let scan_offset: u64 = 0u64
 
@@ -1375,7 +1620,7 @@ priv fn run_loop() -> u8 needs { bloody_jose.JoseCrypto, std.sys.Random, std.sys
                     std.sys.Stdio.eprintln("bloody_jose_probe: request line exceeds maximum size")
                     return 1u8
                 }
-                match try handle_line(view[read_offset..nl]) {
+                match try handle_line(view[read_offset..nl], mut remote_sets) {
                     .Ok(()) => {},
                     .Err(_) => {
                         std.sys.Stdio.eprintln("bloody_jose_probe: stdout write failed")
@@ -1409,7 +1654,7 @@ priv fn run_loop() -> u8 needs { bloody_jose.JoseCrypto, std.sys.Random, std.sys
                 }
                 if n == 0u64 {
                     if read_offset < pending.len() {
-                        match try handle_line(pending.view_of()[read_offset..pending.len()]) {
+                        match try handle_line(pending.view_of()[read_offset..pending.len()], mut remote_sets) {
                             .Ok(()) => {},
                             .Err(_) => {
                                 std.sys.Stdio.eprintln("bloody_jose_probe: stdout write failed")
@@ -1425,7 +1670,15 @@ priv fn run_loop() -> u8 needs { bloody_jose.JoseCrypto, std.sys.Random, std.sys
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, crypto.Unaudited, bloody_jose.PureCrypto } {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        bloody_jose.PureCrypto,
+        tls.Unaudited,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        bloody_jose_http.HttpJwksFetcher(bloody_jose_http.HttpJwksFetcherConfig { allow_http: true }),
+    } {
         run_loop()
     }
 }

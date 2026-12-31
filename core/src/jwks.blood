@@ -1,0 +1,1922 @@
+namespace bloody_jose
+
+/// Default cooldown window between forced JWKS reloads on unknown key IDs (30 seconds).
+pub const DEFAULT_JWKS_COOLDOWN_MS: u64 = 30_000u64
+
+/// Default maximum JWKS cache age (10 minutes).
+pub const DEFAULT_JWKS_CACHE_MAX_AGE_MS: u64 = 600_000u64
+
+/// Default HTTP request timeout for remote JWKS fetches (5 seconds).
+pub const DEFAULT_JWKS_TIMEOUT_MS: u64 = 5_000u64
+
+priv const JWKS_USER_AGENT: str = "bloody-jose/0.1.0"
+priv const JWKS_ACCEPT: str = "application/json, application/jwk-set+json"
+priv const JWKS_MAX_ENCODED_HEADER_BYTES: u64 = (MAX_HEADER_BYTES * 4u64) / 3u64 + 4u64
+
+/// Unified JOSE header lookup view constructed from either `JwsHeader` or `JweHeader`.
+pub struct JoseHeader {
+    pub alg: Option<str>,
+    pub enc: Option<str>,
+    pub kid: Option<str>,
+    pub use_: Option<str>,
+    pub crv: Option<str>,
+    pub jwk: Option<str>,
+    pub x5c: Option<Vec<str>>,
+    pub x5t: Option<str>,
+    pub x5t_s256: Option<str>,
+    pub crit: Option<Vec<str>>,
+}
+
+/// Returns an empty `JoseHeader`.
+pub fn JoseHeader.new() -> JoseHeader {
+    JoseHeader {
+        alg: .None,
+        enc: .None,
+        kid: .None,
+        use_: .None,
+        crv: .None,
+        jwk: .None,
+        x5c: .None,
+        x5t: .None,
+        x5t_s256: .None,
+        crit: .None,
+    }
+}
+
+priv fn jwks_opt_extra_str(extra: Map<str, std.json.Value>, key: str) -> Option<str> {
+    match extra.get_view_str(key) {
+        .Some(v) => match v.as_str_view() {
+            .Some(s) => .Some(s.to_owned()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Constructs a `JoseHeader` lookup view from a `JwsHeader`.
+pub fn JoseHeader.from_jws(hdr: JwsHeader) -> JoseHeader {
+    JoseHeader {
+        alg: hdr.alg.clone(),
+        enc: .None,
+        kid: hdr.kid.clone(),
+        use_: jwks_opt_extra_str(hdr.extra, "use"),
+        crv: jwks_opt_extra_str(hdr.extra, "crv"),
+        jwk: hdr.jwk.clone(),
+        x5c: hdr.x5c.clone(),
+        x5t: hdr.x5t.clone(),
+        x5t_s256: hdr.x5t_s256.clone(),
+        crit: hdr.crit.clone(),
+    }
+}
+
+/// Constructs a `JoseHeader` lookup view from a `JweHeader`.
+pub fn JoseHeader.from_jwe(hdr: JweHeader) -> JoseHeader {
+    JoseHeader {
+        alg: hdr.alg.clone(),
+        enc: hdr.enc.clone(),
+        kid: hdr.kid.clone(),
+        use_: jwks_opt_extra_str(hdr.extra, "use"),
+        crv: jwks_opt_extra_str(hdr.extra, "crv"),
+        jwk: hdr.jwk.clone(),
+        x5c: hdr.x5c.clone(),
+        x5t: hdr.x5t.clone(),
+        x5t_s256: hdr.x5t_s256.clone(),
+        crit: hdr.crit.clone(),
+    }
+}
+
+priv fn jwks_overlay_jose_header(base: JoseHeader, overlay: JoseHeader) -> JoseHeader {
+    JoseHeader {
+        alg: match overlay.alg { .Some(v) => .Some(v.clone()), .None => base.alg.clone() },
+        enc: match overlay.enc { .Some(v) => .Some(v.clone()), .None => base.enc.clone() },
+        kid: match overlay.kid { .Some(v) => .Some(v.clone()), .None => base.kid.clone() },
+        use_: match overlay.use_ { .Some(v) => .Some(v.clone()), .None => base.use_.clone() },
+        crv: match overlay.crv { .Some(v) => .Some(v.clone()), .None => base.crv.clone() },
+        jwk: match overlay.jwk { .Some(v) => .Some(v.clone()), .None => base.jwk.clone() },
+        x5c: match overlay.x5c { .Some(v) => .Some(v.clone()), .None => base.x5c.clone() },
+        x5t: match overlay.x5t { .Some(v) => .Some(v.clone()), .None => base.x5t.clone() },
+        x5t_s256: match overlay.x5t_s256 { .Some(v) => .Some(v.clone()), .None => base.x5t_s256.clone() },
+        crit: match overlay.crit { .Some(v) => .Some(v.clone()), .None => base.crit.clone() },
+    }
+}
+
+priv fn merge_jws_jose_header(
+    protected: Option<JwsHeader>,
+    header: Option<JwsHeader>,
+) -> JoseHeader {
+    let out: JoseHeader = match protected {
+        .Some(ph) => JoseHeader.from_jws(ph),
+        .None => JoseHeader.new(),
+    }
+    match header {
+        .Some(uh) => jwks_overlay_jose_header(out, JoseHeader.from_jws(uh)),
+        .None => out,
+    }
+}
+
+priv fn merge_jwe_jose_header(
+    protected: Option<JweHeader>,
+    unprotected: Option<JweHeader>,
+    header: Option<JweHeader>,
+) -> JoseHeader {
+    let out: JoseHeader = match protected {
+        .Some(ph) => JoseHeader.from_jwe(ph),
+        .None => JoseHeader.new(),
+    }
+    match unprotected {
+        .Some(u) => out = jwks_overlay_jose_header(out, JoseHeader.from_jwe(u)),
+        .None => (),
+    }
+    match header {
+        .Some(h) => jwks_overlay_jose_header(out, JoseHeader.from_jwe(h)),
+        .None => out,
+    }
+}
+
+/// Response returned by `JwksFetcher.fetch_jwks`.
+pub struct JwksFetchResponse {
+    pub status: u16,
+    pub body: str,
+    pub cache_control: Option<str>,
+}
+
+/// Shareable key resolution service with no `default` layer.
+///
+/// Consumers wire a concrete provider explicitly (e.g. via `provide { MyProvider }`).
+pub shareable service KeyProvider {
+    fn resolve_keys(header: JoseHeader) -> Vec<Key> fails { JoseError }
+}
+
+/// Shareable transport fetcher service for `RemoteJwkSet` with no `default` layer.
+///
+/// Keeps HTTP/TLS capabilities strictly outside the core `bloody_jose` package.
+pub shareable service JwksFetcher {
+    fn fetch_jwks(
+        url: str,
+        timeout_ms: u64,
+        headers: Vec<(str, str)>,
+    ) -> JwksFetchResponse fails { JoseError }
+}
+
+priv struct LocalJwkEntry {
+    jwk_json: str,
+    kty: Option<str>,
+    kid: Option<str>,
+    alg: Option<str>,
+    use_: Option<str>,
+    crv: Option<str>,
+    key_ops: Option<Vec<str>>,
+    key_ops_valid: bool,
+    ext_valid: bool,
+}
+
+/// Immutable, `kid`-indexed JSON Web Key Set matching `panva/jose` v6.3.1 filtering rules.
+pub struct LocalJwkSet {
+    jwks_json: str,
+    entries: Vec<LocalJwkEntry>,
+    kid_index: Map<str, u64>,
+    kid_buckets: Vec<Vec<u64>>,
+    kidless_indices: Vec<u64>,
+}
+
+priv struct JwsAlgFilter {
+    kty: str,
+    crv: Option<str>,
+}
+
+@derive(Copy, Eq)
+priv enum JweAlgFilter {
+    RsaOaep,
+    EcdhEs,
+}
+
+@derive(Copy, Eq)
+priv enum JwksLookupMode {
+    JwsVerify,
+    JweDecrypt,
+}
+
+priv fn jwks_jws_alg_filter(alg: str) -> Option<JwsAlgFilter> {
+    match alg {
+        "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" => {
+            .Some(JwsAlgFilter { kty: "RSA", crv: .None })
+        },
+        "ES256" => .Some(JwsAlgFilter { kty: "EC", crv: .Some("P-256") }),
+        "ES384" => .Some(JwsAlgFilter { kty: "EC", crv: .Some("P-384") }),
+        "ES512" => .Some(JwsAlgFilter { kty: "EC", crv: .Some("P-521") }),
+        "EdDSA" | "Ed25519" => .Some(JwsAlgFilter { kty: "OKP", crv: .Some("Ed25519") }),
+        _ => .None,
+    }
+}
+
+priv fn jwks_jwe_alg_filter(alg: str) -> Option<JweAlgFilter> {
+    match alg {
+        "RSA-OAEP" | "RSA-OAEP-256" | "RSA-OAEP-384" | "RSA-OAEP-512" => .Some(.RsaOaep),
+        "ECDH-ES" | "ECDH-ES+A128KW" | "ECDH-ES+A192KW" | "ECDH-ES+A256KW" => .Some(.EcdhEs),
+        _ => .None,
+    }
+}
+
+priv fn jwks_is_supported_jws_alg_including_secret(alg: str) -> bool {
+    match alg {
+        "HS256" | "HS384" | "HS512"
+        | "RS256" | "RS384" | "RS512"
+        | "PS256" | "PS384" | "PS512"
+        | "ES256" | "ES384" | "ES512"
+        | "EdDSA" | "Ed25519" => true,
+        _ => false,
+    }
+}
+
+priv fn jwks_is_public_key(key: Key) -> bool {
+    match key.material {
+        .RsaPublic { .. } | .EcPublic { .. } | .OkpPublic { .. } => true,
+        .RsaPrivate { .. } | .EcPrivate { .. } | .OkpPrivate { .. } | .Symmetric { .. } => false,
+    }
+}
+
+priv fn jwks_is_private_key(key: Key) -> bool {
+    match key.material {
+        .RsaPrivate { .. } | .EcPrivate { .. } | .OkpPrivate { .. } => true,
+        .RsaPublic { .. } | .EcPublic { .. } | .OkpPublic { .. } | .Symmetric { .. } => false,
+    }
+}
+
+priv fn jwks_str_vec_contains(items: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn jwks_parse_opt_str_field(obj: view std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_str_view() {
+            .Some(s) => .Some(s.to_owned()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn jwks_parse_entry(raw_obj: view std.json.Value) -> LocalJwkEntry fails { JoseError } {
+    let owned: std.json.Value = raw_obj.to_owned()
+    match owned {
+        .Object { .. } => (),
+        _ => fail JoseError.new(.JwksInvalid, "JSON Web Key Set malformed"),
+    }
+    let ext_valid: bool = match owned.get_view("ext") {
+        .None => true,
+        .Some(v) => v.as_bool().is_some(),
+    }
+    let key_ops_valid: bool = true
+    let key_ops: Option<Vec<str>> = match owned.get_view("key_ops") {
+        .None => .None,
+        .Some(v) => match v.to_owned() {
+            .List { items } => {
+                let n: u64 = items.len()
+                let ops: Vec<str> = Vec.with_capacity<str>(n)
+                let seen: Set<str> = Set.new<str>()
+                let i: u64 = 0u64
+                while i < n {
+                    match items[i] {
+                        .Str { value } => {
+                            if !seen.insert(value.clone()) {
+                                key_ops_valid = false
+                                break
+                            }
+                            ops.push(value.clone())
+                        },
+                        _ => {
+                            key_ops_valid = false
+                            break
+                        },
+                    }
+                    i += 1u64
+                }
+                if key_ops_valid { .Some(ops) } else { .None }
+            },
+            _ => {
+                key_ops_valid = false
+                .None
+            },
+        },
+    }
+    LocalJwkEntry {
+        jwk_json: std.json.Value.encode(owned),
+        kty: jwks_parse_opt_str_field(owned, "kty"),
+        kid: jwks_parse_opt_str_field(owned, "kid"),
+        alg: jwks_parse_opt_str_field(owned, "alg"),
+        use_: jwks_parse_opt_str_field(owned, "use"),
+        crv: jwks_parse_opt_str_field(owned, "crv"),
+        key_ops: key_ops,
+        key_ops_valid: key_ops_valid,
+        ext_valid: ext_valid,
+    }
+}
+
+/// Parses and indexes a JWKS JSON document into an immutable `LocalJwkSet`.
+pub fn create_local_jwk_set(jwks_json: str) -> LocalJwkSet fails { JoseError } {
+    let root: std.json.Value = try {
+        json_parse_object_strict(jwks_json, MAX_JWKS_BYTES)?
+    } catch {
+        _ => fail JoseError.new(.JwksInvalid, "JSON Web Key Set malformed"),
+    }
+    let keys_val: std.json.Value = match root.get_view("keys") {
+        .Some(v) => v.to_owned(),
+        .None => fail JoseError.new(.JwksInvalid, "JSON Web Key Set malformed"),
+    }
+    let entries: Vec<LocalJwkEntry> = Vec.new<LocalJwkEntry>()
+    let kid_index: Map<str, u64> = Map.new<str, u64>()
+    let kid_buckets: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    let kidless_indices: Vec<u64> = Vec.new<u64>()
+
+    match keys_val {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                let entry: LocalJwkEntry = jwks_parse_entry(items[i])?
+                let idx: u64 = entries.len()
+                match entry.kid.clone() {
+                    .Some(k) => {
+                        match kid_index.get_view_str(k) {
+                            .Some(b_idx_view) => {
+                                let b_idx: u64 = b_idx_view
+                                kid_buckets[b_idx].push(idx)
+                            },
+                            .None => {
+                                let bucket: Vec<u64> = Vec.new<u64>()
+                                bucket.push(idx)
+                                let b_idx: u64 = kid_buckets.len()
+                                kid_buckets.push(bucket)
+                                kid_index.insert_str_view(k, b_idx)
+                            },
+                        }
+                    },
+                    .None => kidless_indices.push(idx),
+                }
+                entries.push(entry)
+                i += 1u64
+            }
+        },
+        _ => fail JoseError.new(.JwksInvalid, "JSON Web Key Set malformed"),
+    }
+
+    LocalJwkSet {
+        jwks_json: std.json.Value.encode(root),
+        entries: entries,
+        kid_index: kid_index,
+        kid_buckets: kid_buckets,
+        kidless_indices: kidless_indices,
+    }
+}
+
+/// Returns the canonical snapshot JSON string of `jwks`.
+pub fn LocalJwkSet.jwks_json(jwks: LocalJwkSet) -> str {
+    jwks.jwks_json.clone()
+}
+
+/// Returns the total number of key entries stored in `jwks`.
+pub fn LocalJwkSet.len(jwks: LocalJwkSet) -> u64 {
+    jwks.entries.len()
+}
+
+priv fn jwks_entry_matches(
+    entry: LocalJwkEntry,
+    header: JoseHeader,
+    alg: str,
+    mode: JwksLookupMode,
+) -> bool {
+    if !entry.ext_valid || !entry.key_ops_valid {
+        return false
+    }
+    match (header.kid.clone(), entry.kid.clone()) {
+        (.Some(hk), .Some(jk)) => if hk != jk { return false },
+        (.Some(_), .None) => return false,
+        (.None, _) => (),
+    }
+    match entry.alg.clone() {
+        .Some(ja) => if ja != alg { return false },
+        .None => (),
+    }
+    match header.crv.clone() {
+        .Some(hc) => match entry.crv.clone() {
+            .Some(jc) => if hc != jc { return false },
+            .None => return false,
+        },
+        .None => (),
+    }
+    let kty: str = match entry.kty.clone() {
+        .Some(k) => k,
+        .None => return false,
+    }
+
+    match mode {
+        .JwsVerify => {
+            let filter: JwsAlgFilter = match jwks_jws_alg_filter(alg) {
+                .Some(f) => f,
+                .None => return false,
+            }
+            if kty != filter.kty {
+                return false
+            }
+            match filter.crv {
+                .Some(req_crv) => match entry.crv.clone() {
+                    .Some(jc) => if jc != req_crv { return false },
+                    .None => return false,
+                },
+                .None => (),
+            }
+            match entry.use_.clone() {
+                .None | .Some("sig") => (),
+                .Some(_) => return false,
+            }
+            match entry.key_ops.clone() {
+                .None => (),
+                .Some(ops) => if !jwks_str_vec_contains(ops.view_of(), "verify") {
+                    return false
+                },
+            }
+            true
+        },
+        .JweDecrypt => {
+            let filter: JweAlgFilter = match jwks_jwe_alg_filter(alg) {
+                .Some(f) => f,
+                .None => return false,
+            }
+            match entry.use_.clone() {
+                .None | .Some("enc") => (),
+                .Some(_) => return false,
+            }
+            match filter {
+                .RsaOaep => {
+                    if kty != "RSA" {
+                        return false
+                    }
+                    match entry.key_ops.clone() {
+                        .None => (),
+                        .Some(ops) => {
+                            if !jwks_str_vec_contains(ops.view_of(), "decrypt")
+                                && !jwks_str_vec_contains(ops.view_of(), "unwrapKey")
+                            {
+                                return false
+                            }
+                        },
+                    }
+                    true
+                },
+                .EcdhEs => {
+                    if kty == "EC" {
+                        match entry.crv.clone() {
+                            .Some("P-256") | .Some("P-384") | .Some("P-521") => (),
+                            _ => return false,
+                        }
+                    } else if kty == "OKP" {
+                        if entry.crv != .Some("X25519") {
+                            return false
+                        }
+                    } else {
+                        return false
+                    }
+                    match entry.key_ops.clone() {
+                        .None => (),
+                        .Some(ops) => {
+                            if !jwks_str_vec_contains(ops.view_of(), "deriveBits")
+                                && !jwks_str_vec_contains(ops.view_of(), "deriveKey")
+                            {
+                                return false
+                            }
+                        },
+                    }
+                    true
+                },
+            }
+        },
+    }
+}
+
+priv fn jwks_resolve_mode(header: JoseHeader) -> (str, JwksLookupMode) fails { JoseError } {
+    let alg: str = match header.alg.clone() {
+        .Some(a) => a,
+        .None => fail JoseError.new(.NotSupported, "Unsupported \"alg\" value for a JSON Web Key Set"),
+    }
+    if header.enc.is_some() {
+        if jwks_jwe_alg_filter(alg).is_some() {
+            return (alg, .JweDecrypt)
+        }
+        fail JoseError.new(.NotSupported, "Unsupported \"alg\" value for a JSON Web Key Set")
+    }
+    if jwks_jws_alg_filter(alg).is_some() {
+        return (alg, .JwsVerify)
+    }
+    if jwks_jwe_alg_filter(alg).is_some() {
+        return (alg, .JweDecrypt)
+    }
+    fail JoseError.new(.NotSupported, "Unsupported \"alg\" value for a JSON Web Key Set")
+}
+
+priv fn jwks_import_entry_for_mode(
+    entry: LocalJwkEntry,
+    alg: str,
+    mode: JwksLookupMode,
+) -> Key needs { JoseCrypto } fails { JoseError } {
+    let key: Key = try {
+        import_jwk(entry.jwk_json, .Some(alg.clone()))?
+    } catch {
+        _ => fail JoseError.new(.JwksInvalid, "invalid JSON Web Key Set member"),
+    }
+    match mode {
+        .JwsVerify => if !jwks_is_public_key(key) {
+            fail JoseError.new(.JwksInvalid, "JSON Web Key Set members must be public keys")
+        },
+        .JweDecrypt => if !jwks_is_private_key(key) {
+            fail JoseError.new(.JwksInvalid, "JSON Web Key Set decryption members must be private keys")
+        },
+    }
+    key
+}
+
+priv fn jwks_matching_indices(
+    jwks: LocalJwkSet,
+    header: JoseHeader,
+    alg: str,
+    mode: JwksLookupMode,
+    max_count: u64,
+) -> Vec<u64> {
+    let matches: Vec<u64> = Vec.new<u64>()
+    match header.kid.clone() {
+        .Some(k) => {
+            match jwks.kid_index.get_view_str(k) {
+                .Some(b_idx_view) => {
+                    let bucket: Vec<u64> = jwks.kid_buckets[b_idx_view]
+                    let i: u64 = 0u64
+                    while i < bucket.len() && matches.len() < max_count {
+                        let idx: u64 = bucket[i]
+                        if jwks_entry_matches(jwks.entries[idx], header, alg, mode) {
+                            matches.push(idx)
+                        }
+                        i += 1u64
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => {
+            // Matching `panva/jose` v6.3.1: when the header omits `kid`, both keyed and
+            // `kid`-less entries are eligible candidates.
+            let i: u64 = 0u64
+            while i < jwks.entries.len() && matches.len() < max_count {
+                if jwks_entry_matches(jwks.entries[i], header, alg, mode) {
+                    matches.push(i)
+                }
+                i += 1u64
+            }
+        },
+    }
+    matches
+}
+
+priv fn jwks_resolve_candidates(
+    jwks: LocalJwkSet,
+    header: JoseHeader,
+    mode: JwksLookupMode,
+) -> (Vec<Key>, u64) needs { JoseCrypto } fails { JoseError } {
+    let alg: str = match header.alg.clone() {
+        .Some(a) => a,
+        .None => fail JoseError.new(.NotSupported, "Unsupported \"alg\" value for a JSON Web Key Set"),
+    }
+    match mode {
+        .JwsVerify => if jwks_jws_alg_filter(alg).is_none() {
+            fail JoseError.new(.NotSupported, "Unsupported \"alg\" value for a JSON Web Key Set")
+        },
+        .JweDecrypt => if jwks_jwe_alg_filter(alg).is_none() {
+            fail JoseError.new(.NotSupported, "Unsupported \"alg\" value for a JSON Web Key Set")
+        },
+    }
+    let indices: Vec<u64> = jwks_matching_indices(jwks, header, alg, mode, MAX_JWKS_CANDIDATES_TRIED)
+    let keys: Vec<Key> = Vec.with_capacity<Key>(indices.len())
+    let i: u64 = 0u64
+    while i < indices.len() {
+        let imported: Result<Key, JoseError> = try jwks_import_entry_for_mode(
+            jwks.entries[indices[i]],
+            alg,
+            mode,
+        )
+        match imported {
+            .Ok(k) => keys.push(k),
+            .Err(_) => (),
+        }
+        i += 1u64
+    }
+    (keys, indices.len())
+}
+
+/// Resolves a single matching key from `jwks` for `header`.
+/// Fails with `JwksNoMatchingKey` when 0 match, `JwksMultipleMatchingKeys` when >1 match,
+/// `NotSupported` for unsupported/symmetric algorithms, or `JwksInvalid` for a bad/non-public key.
+pub fn LocalJwkSet.get_key(
+    jwks: LocalJwkSet,
+    header: JoseHeader,
+) -> Key needs { JoseCrypto } fails { JoseError } {
+    let (alg, mode): (str, JwksLookupMode) = jwks_resolve_mode(header)?
+    let indices: Vec<u64> = jwks_matching_indices(jwks, header, alg, mode, 2u64)
+    if indices.len() == 0u64 {
+        fail JoseError.new(.JwksNoMatchingKey, "no applicable key found in the JSON Web Key Set")
+    }
+    if indices.len() > 1u64 {
+        fail JoseError.new(
+            .JwksMultipleMatchingKeys,
+            "multiple matching keys found in the JSON Web Key Set",
+        )
+    }
+    jwks_import_entry_for_mode(jwks.entries[indices[0u64]], alg, mode)?
+}
+
+/// Returns up to `MAX_JWKS_CANDIDATES_TRIED` usable candidate keys matching `header`.
+pub fn LocalJwkSet.get_candidates(
+    jwks: LocalJwkSet,
+    header: JoseHeader,
+) -> Vec<Key> needs { JoseCrypto } fails { JoseError } {
+    let (_alg, mode): (str, JwksLookupMode) = jwks_resolve_mode(header)?
+    let (keys, _match_count): (Vec<Key>, u64) = jwks_resolve_candidates(jwks, header, mode)?
+    keys
+}
+
+/// Extracts and validates a public embedded JWK from `protected_header` / `unprotected_header`.
+/// Rejects missing/malformed `jwk`, non-`sig` `use`, mismatched `alg`, symmetric (`oct`),
+/// and private keys (e.g., `d` or RSA CRT parameters present).
+pub fn embedded_jwk(
+    protected_header: Option<JwsHeader>,
+    unprotected_header: Option<JwsHeader>,
+) -> Key needs { JoseCrypto } fails { JoseError } {
+    let hdr: JoseHeader = merge_jws_jose_header(protected_header, unprotected_header)
+    let jwk_json: str = match hdr.jwk {
+        .Some(s) => s,
+        .None => fail JoseError.new(
+            .JwsInvalid,
+            "\"jwk\" (JSON Web Key) Header Parameter must be a JSON object",
+        ),
+    }
+    let obj: std.json.Value = try {
+        json_parse_object_strict(jwk_json, MAX_HEADER_BYTES)?
+    } catch {
+        _ => fail JoseError.new(.JwsInvalid, "Invalid Embedded JWK"),
+    }
+    let alg: str = match hdr.alg {
+        .Some(a) => a,
+        .None => fail JoseError.new(.NotSupported, "missing JWS alg for Embedded JWK"),
+    }
+    if !jwks_is_supported_jws_alg_including_secret(alg) {
+        fail JoseError.new(.NotSupported, "unsupported JWS alg for Embedded JWK")
+    }
+    match obj.get_view("use") {
+        .None => (),
+        .Some(v) => match v.as_str_view() {
+            .Some("sig") => (),
+            _ => fail JoseError.new(
+                .JwsInvalid,
+                "Invalid Embedded JWK, its \"use\" must be \"sig\" when present",
+            ),
+        },
+    }
+    match obj.get_view("alg") {
+        .None => (),
+        .Some(v) => match v.as_str_view() {
+            .Some(ja) => if ja.to_owned() != alg {
+                fail JoseError.new(
+                    .JwsInvalid,
+                    "Invalid Embedded JWK, its \"alg\" must match header \"alg\"",
+                )
+            },
+            .None => fail JoseError.new(.JwsInvalid, "Invalid Embedded JWK"),
+        },
+    }
+    match obj.get_view("kty") {
+        .Some(v) => match v.as_str_view() {
+            .Some("oct") => fail JoseError.new(
+                .JwsInvalid,
+                "\"jwk\" (JSON Web Key) Header Parameter must be a public key",
+            ),
+            .Some(_) => (),
+            .None => fail JoseError.new(.JwsInvalid, "Invalid Embedded JWK"),
+        },
+        .None => fail JoseError.new(.JwsInvalid, "Invalid Embedded JWK"),
+    }
+    if obj.get_view("d").is_some()
+        || obj.get_view("p").is_some()
+        || obj.get_view("q").is_some()
+        || obj.get_view("dp").is_some()
+        || obj.get_view("dq").is_some()
+        || obj.get_view("qi").is_some()
+    {
+        fail JoseError.new(
+            .JwsInvalid,
+            "\"jwk\" (JSON Web Key) Header Parameter must be a public key",
+        )
+    }
+    let key: Key = try {
+        import_jwk(jwk_json, .Some(alg))?
+    } catch {
+        _ => fail JoseError.new(.JwsInvalid, "Invalid Embedded JWK"),
+    }
+    if !jwks_is_public_key(key) {
+        fail JoseError.new(
+            .JwsInvalid,
+            "\"jwk\" (JSON Web Key) Header Parameter must be a public key",
+        )
+    }
+    key
+}
+
+/// Options controlling `RemoteJwkSet` caching, cooldown, timeout, and request headers.
+pub struct RemoteJwkSetOptions {
+    pub cooldown_duration_ms: u64,
+    pub cache_max_age_ms: u64,
+    pub timeout_ms: u64,
+    pub headers: Vec<(str, str)>,
+}
+
+/// Returns default `RemoteJwkSetOptions` (30s cooldown, 10m cache max-age, 5s timeout).
+pub fn RemoteJwkSetOptions.default() -> RemoteJwkSetOptions {
+    RemoteJwkSetOptions {
+        cooldown_duration_ms: DEFAULT_JWKS_COOLDOWN_MS,
+        cache_max_age_ms: DEFAULT_JWKS_CACHE_MAX_AGE_MS,
+        timeout_ms: DEFAULT_JWKS_TIMEOUT_MS,
+        headers: Vec.new<(str, str)>(),
+    }
+}
+
+/// Serializable cache snapshot produced by `RemoteJwkSet.export_cache`.
+@derive(std.Json)
+pub struct ExportedJwksCache {
+    pub uat_ms: i64,
+    pub jwks_json: str,
+    pub max_age_ms: Option<u64>,
+}
+
+/// Cached remote JWKS resolver backed by the `JwksFetcher` service.
+pub struct RemoteJwkSet {
+    url: str,
+    opts: RemoteJwkSetOptions,
+    local: Option<LocalJwkSet>,
+    uat_ms: Option<i64>,
+    effective_max_age_ms: u64,
+}
+
+/// Creates a new empty `RemoteJwkSet` targeting `url`.
+pub fn create_remote_jwk_set(url: str, opts: RemoteJwkSetOptions) -> RemoteJwkSet {
+    RemoteJwkSet {
+        url: url.clone(),
+        effective_max_age_ms: opts.cache_max_age_ms,
+        opts: opts.clone(),
+        local: .None,
+        uat_ms: .None,
+    }
+}
+
+priv fn jwks_now_unix_ms() -> i64 needs { std.sys.Clock } {
+    std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000)
+}
+
+priv fn jwks_is_fresh(uat_ms: Option<i64>, duration_ms: u64, now_ms: i64) -> bool {
+    let ts: i64 = match uat_ms {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if duration_ms == 0u64 || now_ms < ts {
+        return false
+    }
+    let elapsed_i64: i64 = now_ms - ts
+    elapsed_i64.to_u64() < duration_ms
+}
+
+priv fn jwks_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5au8 { b + 0x20u8 } else { b }
+}
+
+priv fn jwks_ascii_lower(s: view str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    let i: u64 = 0u64
+    while i < s.len {
+        out.push_byte(jwks_ascii_lower_byte(s.byte(i)))
+        i += 1u64
+    }
+    match try std.bytes.Bytes.into_str(out) {
+        .Ok(res) => res,
+        .Err(_) => s.to_owned(),
+    }
+}
+
+priv fn jwks_trim_ows(s: view str) -> view str {
+    let start: u64 = 0u64
+    let end: u64 = s.len
+    while start < end && (s.byte(start) == 0x20u8 || s.byte(start) == 0x09u8) {
+        start += 1u64
+    }
+    while end > start && (s.byte(end - 1u64) == 0x20u8 || s.byte(end - 1u64) == 0x09u8) {
+        end -= 1u64
+    }
+    s[start..end]
+}
+
+priv fn jwks_parse_cache_control_max_age_ms(
+    header_opt: Option<str>,
+    cap_ms: u64,
+) -> u64 {
+    let header: str = match header_opt {
+        .Some(h) => h,
+        .None => return cap_ms,
+    }
+    let parsed_max_age: Option<u64> = .None
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = header.len
+    while i <= n {
+        if i == n || header.byte(i) == 0x2cu8 {
+            let part: view str = jwks_trim_ows(header[start..i])
+            let lower: str = jwks_ascii_lower(part)
+            if lower == "no-store" || lower == "no-cache" {
+                return 0u64
+            }
+            if lower.len > 8u64 && lower[0u64..8u64] == "max-age=" {
+                let digits: view str = jwks_trim_ows(lower[8u64..lower.len])
+                if digits.len > 0u64 {
+                    let valid: bool = true
+                    let secs: u64 = 0u64
+                    let j: u64 = 0u64
+                    while j < digits.len {
+                        let b: u8 = digits.byte(j)
+                        if b < 0x30u8 || b > 0x39u8 {
+                            valid = false
+                            break
+                        }
+                        let d: u64 = (b - 0x30u8).to_u64()
+                        if secs > (cap_ms / 1000u64) {
+                            secs = (cap_ms / 1000u64) + 1u64
+                        } else if secs > (0xffff_ffff_ffff_ffffu64 - d) / 10u64 {
+                            secs = (cap_ms / 1000u64) + 1u64
+                        } else {
+                            secs = secs * 10u64 + d
+                        }
+                        j += 1u64
+                    }
+                    if valid {
+                        let ms: u64 = if secs > cap_ms / 1000u64 {
+                            cap_ms
+                        } else {
+                            secs * 1000u64
+                        }
+                        parsed_max_age = .Some(ms)
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    match parsed_max_age {
+        .Some(ms) => if ms < cap_ms { ms } else { cap_ms },
+        .None => cap_ms,
+    }
+}
+
+priv fn jwks_build_request_headers(extra: [ (str, str) ]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(extra.len() + 2u64)
+    let has_ua: bool = false
+    let has_accept: bool = false
+    let i: u64 = 0u64
+    while i < extra.len() {
+        let (k, v): (str, str) = extra[i]
+        let kl: str = jwks_ascii_lower(k)
+        if kl == "user-agent" {
+            has_ua = true
+        } else if kl == "accept" {
+            has_accept = true
+        }
+        out.push((k.clone(), v.clone()))
+        i += 1u64
+    }
+    if !has_ua {
+        out.push(("User-Agent", JWKS_USER_AGENT))
+    }
+    if !has_accept {
+        out.push(("accept", JWKS_ACCEPT))
+    }
+    out
+}
+
+/// Returns `true` if `r` is currently within its reload cooldown window.
+pub fn RemoteJwkSet.cooling_down(r: RemoteJwkSet) -> bool needs { std.sys.Clock } {
+    jwks_is_fresh(r.uat_ms, r.opts.cooldown_duration_ms, jwks_now_unix_ms())
+}
+
+/// Returns `true` if `r`'s cached JWKS is currently fresh under `effective_max_age_ms`.
+pub fn RemoteJwkSet.fresh(r: RemoteJwkSet) -> bool needs { std.sys.Clock } {
+    r.local.is_some() && jwks_is_fresh(r.uat_ms, r.effective_max_age_ms, jwks_now_unix_ms())
+}
+
+/// Exports the cached JWKS and timestamp for persistence across restarts.
+pub fn RemoteJwkSet.export_cache(r: RemoteJwkSet) -> Option<ExportedJwksCache> {
+    match (r.local.clone(), r.uat_ms) {
+        (.Some(local), .Some(ts)) => .Some(ExportedJwksCache {
+            uat_ms: ts,
+            jwks_json: local.jwks_json(),
+            max_age_ms: .Some(r.effective_max_age_ms),
+        }),
+        _ => .None,
+    }
+}
+
+/// Hydrates `r` from a previously exported cache snapshot after strict JWKS validation.
+pub fn RemoteJwkSet.import_cache(
+    mut r: RemoteJwkSet,
+    cache: ExportedJwksCache,
+) fails { JoseError } {
+    let local: LocalJwkSet = create_local_jwk_set(cache.jwks_json)?
+    let eff_max_age: u64 = match cache.max_age_ms {
+        .Some(ms) => if ms < r.opts.cache_max_age_ms { ms } else { r.opts.cache_max_age_ms },
+        .None => r.opts.cache_max_age_ms,
+    }
+    r.local = .Some(local)
+    r.uat_ms = .Some(cache.uat_ms)
+    r.effective_max_age_ms = eff_max_age
+}
+
+/// Fetches, validates, and replaces `r`'s cached JWKS via `JwksFetcher`.
+pub fn RemoteJwkSet.reload(
+    mut r: RemoteJwkSet,
+) needs { JwksFetcher, std.sys.Clock } fails { JoseError } {
+    let headers: Vec<(str, str)> = jwks_build_request_headers(r.opts.headers.view_of())
+    let resp: JwksFetchResponse = JwksFetcher.fetch_jwks(r.url, r.opts.timeout_ms, headers)?
+    if resp.status != 200u16 {
+        fail JoseError.new(
+            .JwksInvalid,
+            "Expected 200 OK from the JSON Web Key Set HTTP response",
+        )
+    }
+    if resp.body.len > MAX_JWKS_BYTES {
+        fail JoseError.new(.JwksInvalid, "JWKS response body exceeds maximum allowed size")
+    }
+    let next_local: LocalJwkSet = create_local_jwk_set(resp.body)?
+    let eff_max_age: u64 = jwks_parse_cache_control_max_age_ms(
+        resp.cache_control,
+        r.opts.cache_max_age_ms,
+    )
+    r.local = .Some(next_local)
+    r.uat_ms = .Some(jwks_now_unix_ms())
+    r.effective_max_age_ms = eff_max_age
+}
+
+priv fn jwks_check_alg_supported_for_mode(header: JoseHeader, mode: JwksLookupMode) fails { JoseError } {
+    let alg: str = match header.alg.clone() {
+        .Some(a) => a,
+        .None => fail JoseError.new(.NotSupported, "Unsupported \"alg\" value for a JSON Web Key Set"),
+    }
+    match mode {
+        .JwsVerify => if jwks_jws_alg_filter(alg).is_none() {
+            fail JoseError.new(.NotSupported, "Unsupported \"alg\" value for a JSON Web Key Set")
+        },
+        .JweDecrypt => if jwks_jwe_alg_filter(alg).is_none() {
+            fail JoseError.new(.NotSupported, "Unsupported \"alg\" value for a JSON Web Key Set")
+        },
+    }
+}
+
+priv fn jwks_resolve_remote_candidates(
+    mut r: RemoteJwkSet,
+    header: JoseHeader,
+    mode: JwksLookupMode,
+) -> (Vec<Key>, u64) needs { JoseCrypto, JwksFetcher, std.sys.Clock } fails { JoseError } {
+    jwks_check_alg_supported_for_mode(header, mode)?
+    let now_ms: i64 = jwks_now_unix_ms()
+    if r.local.is_none() || !jwks_is_fresh(r.uat_ms, r.effective_max_age_ms, now_ms) {
+        r.reload()?
+    }
+    let local: LocalJwkSet = match r.local.clone() {
+        .Some(l) => l,
+        .None => fail JoseError.new(.JwksInvalid, "remote JWKS cache is empty"),
+    }
+    let (keys, match_count): (Vec<Key>, u64) = jwks_resolve_candidates(local, header, mode)?
+    if match_count == 0u64 {
+        let after_ms: i64 = jwks_now_unix_ms()
+        if !jwks_is_fresh(r.uat_ms, r.opts.cooldown_duration_ms, after_ms) {
+            r.reload()?
+            let reloaded: LocalJwkSet = match r.local.clone() {
+                .Some(l) => l,
+                .None => fail JoseError.new(.JwksInvalid, "remote JWKS cache is empty"),
+            }
+            return jwks_resolve_candidates(reloaded, header, mode)?
+        }
+    }
+    (keys, match_count)
+}
+
+priv fn jwks_scan_dots(token: str) -> Vec<u64> {
+    let dots: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < token.len {
+        if token.byte(i) == 0x2eu8 {
+            dots.push(i)
+            if dots.len() > 4u64 {
+                return dots
+            }
+        }
+        i += 1u64
+    }
+    dots
+}
+
+priv fn jwks_decode_jws_header_b64(encoded: view str) -> JwsHeader fails { JoseError } {
+    if encoded.len == 0u64 || encoded.len > JWKS_MAX_ENCODED_HEADER_BYTES {
+        fail JoseError.new(.JwsInvalid, "Invalid Token or Protected Header formatting")
+    }
+    let decoded: Vec<u8> = try {
+        b64url_decode(encoded)?
+    } catch {
+        _ => fail JoseError.new(.JwsInvalid, "Invalid Token or Protected Header formatting"),
+    }
+    if decoded.len() > MAX_HEADER_BYTES {
+        fail JoseError.new(.JwsInvalid, "Invalid Token or Protected Header formatting")
+    }
+    let text: str = match try std.bytes.to_str(decoded.view_of()) {
+        .Ok(s) => s,
+        .Err(_) => fail JoseError.new(.JwsInvalid, "Invalid Token or Protected Header formatting"),
+    }
+    jws_header_from_json(text)?
+}
+
+priv fn jwks_decode_jwe_header_b64(encoded: view str) -> JweHeader fails { JoseError } {
+    if encoded.len == 0u64 || encoded.len > JWKS_MAX_ENCODED_HEADER_BYTES {
+        fail JoseError.new(.JweInvalid, "Invalid Token or Protected Header formatting")
+    }
+    let decoded: Vec<u8> = try {
+        b64url_decode(encoded)?
+    } catch {
+        _ => fail JoseError.new(.JweInvalid, "Invalid Token or Protected Header formatting"),
+    }
+    if decoded.len() > MAX_HEADER_BYTES {
+        fail JoseError.new(.JweInvalid, "Invalid Token or Protected Header formatting")
+    }
+    let text: str = match try std.bytes.to_str(decoded.view_of()) {
+        .Ok(s) => s,
+        .Err(_) => fail JoseError.new(.JweInvalid, "Invalid Token or Protected Header formatting"),
+    }
+    jwe_header_from_json(text)?
+}
+
+priv fn jwks_peek_compact_jws_header(jws: str) -> JoseHeader fails { JoseError } {
+    if jws.len > MAX_TOKEN_BYTES {
+        fail JoseError.new(.JwsInvalid, "JWS token exceeds maximum allowed size")
+    }
+    let dots: Vec<u64> = jwks_scan_dots(jws)
+    if dots.len() != 2u64 {
+        fail JoseError.new(.JwsInvalid, "Invalid Compact JWS")
+    }
+    JoseHeader.from_jws(jwks_decode_jws_header_b64(jws[0u64..dots[0u64]])?)
+}
+
+priv fn jwks_peek_compact_jwe_header(jwe: str) -> JoseHeader fails { JoseError } {
+    if jwe.len > MAX_TOKEN_BYTES {
+        fail JoseError.new(.JweInvalid, "JWE token exceeds maximum allowed size")
+    }
+    let dots: Vec<u64> = jwks_scan_dots(jwe)
+    if dots.len() != 4u64 {
+        fail JoseError.new(.JweInvalid, "Invalid Compact JWE")
+    }
+    JoseHeader.from_jwe(jwks_decode_jwe_header_b64(jwe[0u64..dots[0u64]])?)
+}
+
+priv fn jwks_peek_flattened_jws_header(jws: FlattenedJws) -> JoseHeader fails { JoseError } {
+    let prot: Option<JwsHeader> = match jws.protected {
+        .Some(encoded) => .Some(jwks_decode_jws_header_b64(encoded)?),
+        .None => .None,
+    }
+    if prot.is_none() && jws.header.is_none() {
+        fail JoseError.new(.JwsInvalid, "Flattened JWS must have either \"protected\" or \"header\"")
+    }
+    merge_jws_jose_header(prot, jws.header)
+}
+
+priv fn jwks_peek_flattened_jwe_header(jwe: FlattenedJwe) -> JoseHeader fails { JoseError } {
+    let prot: Option<JweHeader> = match jwe.protected {
+        .Some(encoded) => .Some(jwks_decode_jwe_header_b64(encoded)?),
+        .None => .None,
+    }
+    if prot.is_none() && jwe.unprotected.is_none() && jwe.header.is_none() {
+        fail JoseError.new(.JweInvalid, "Flattened JWE must have at least one header")
+    }
+    merge_jwe_jose_header(prot, jwe.unprotected, jwe.header)
+}
+
+priv fn jwks_check_candidates_nonempty(keys: [Key], match_count: u64) fails { JoseError } {
+    if match_count == 0u64 {
+        fail JoseError.new(.JwksNoMatchingKey, "no applicable key found in the JSON Web Key Set")
+    }
+    if keys.len() == 0u64 {
+        fail JoseError.new(.JwksInvalid, "JSON Web Key Set members are not usable for this operation")
+    }
+}
+
+priv fn jwks_verify_compact_candidates(
+    jws: str,
+    keys: [Key],
+    match_count: u64,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    jwks_check_candidates_nonempty(keys, match_count)?
+    let limit: u64 = if keys.len() < MAX_JWKS_CANDIDATES_TRIED { keys.len() } else { MAX_JWKS_CANDIDATES_TRIED }
+    let i: u64 = 0u64
+    while i < limit {
+        let attempt: Result<VerifyResult, JoseError> = try compact_verify(jws, keys[i], opts)
+        match attempt {
+            .Ok(res) => return res,
+            .Err(err) => if err.code != .JwsSignatureVerificationFailed {
+                fail err
+            },
+        }
+        i += 1u64
+    }
+    fail JoseError.new(.JwsSignatureVerificationFailed, "signature verification failed")
+}
+
+priv fn jwks_verify_compact_detached_candidates(
+    jws: str,
+    payload: [u8],
+    keys: [Key],
+    match_count: u64,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    jwks_check_candidates_nonempty(keys, match_count)?
+    let limit: u64 = if keys.len() < MAX_JWKS_CANDIDATES_TRIED { keys.len() } else { MAX_JWKS_CANDIDATES_TRIED }
+    let i: u64 = 0u64
+    while i < limit {
+        let attempt: Result<VerifyResult, JoseError> = try compact_verify_detached(jws, payload, keys[i], opts)
+        match attempt {
+            .Ok(res) => return res,
+            .Err(err) => if err.code != .JwsSignatureVerificationFailed {
+                fail err
+            },
+        }
+        i += 1u64
+    }
+    fail JoseError.new(.JwsSignatureVerificationFailed, "signature verification failed")
+}
+
+priv fn jwks_verify_flattened_candidates(
+    jws: FlattenedJws,
+    keys: [Key],
+    match_count: u64,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    jwks_check_candidates_nonempty(keys, match_count)?
+    let limit: u64 = if keys.len() < MAX_JWKS_CANDIDATES_TRIED { keys.len() } else { MAX_JWKS_CANDIDATES_TRIED }
+    let i: u64 = 0u64
+    while i < limit {
+        let attempt: Result<VerifyResult, JoseError> = try flattened_verify(jws, keys[i], opts)
+        match attempt {
+            .Ok(res) => return res,
+            .Err(err) => if err.code != .JwsSignatureVerificationFailed {
+                fail err
+            },
+        }
+        i += 1u64
+    }
+    fail JoseError.new(.JwsSignatureVerificationFailed, "signature verification failed")
+}
+
+priv fn jwks_verify_jwt_candidates(
+    token: str,
+    keys: [Key],
+    match_count: u64,
+    opts: JwtVerifyOptions,
+) -> JwtVerifyResult needs { JoseCrypto, std.sys.Clock } fails { JoseError } {
+    jwks_check_candidates_nonempty(keys, match_count)?
+    let limit: u64 = if keys.len() < MAX_JWKS_CANDIDATES_TRIED { keys.len() } else { MAX_JWKS_CANDIDATES_TRIED }
+    let i: u64 = 0u64
+    while i < limit {
+        let attempt: Result<JwtVerifyResult, JoseError> = try jwt_verify(token, keys[i], opts)
+        match attempt {
+            .Ok(res) => return res,
+            .Err(err) => if err.code != .JwsSignatureVerificationFailed {
+                fail err
+            },
+        }
+        i += 1u64
+    }
+    fail JoseError.new(.JwsSignatureVerificationFailed, "signature verification failed")
+}
+
+priv fn jwks_decrypt_compact_candidates(
+    jwe: str,
+    keys: [Key],
+    match_count: u64,
+    opts: DecryptOptions,
+) -> DecryptResult needs { JoseCrypto } fails { JoseError } {
+    jwks_check_candidates_nonempty(keys, match_count)?
+    let limit: u64 = if keys.len() < MAX_JWKS_CANDIDATES_TRIED { keys.len() } else { MAX_JWKS_CANDIDATES_TRIED }
+    let i: u64 = 0u64
+    while i < limit {
+        let attempt: Result<DecryptResult, JoseError> = try compact_decrypt(jwe, keys[i], opts)
+        match attempt {
+            .Ok(res) => return res,
+            .Err(err) => if err.code != .JweDecryptionFailed {
+                fail err
+            },
+        }
+        i += 1u64
+    }
+    fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed")
+}
+
+priv fn jwks_decrypt_flattened_candidates(
+    jwe: FlattenedJwe,
+    keys: [Key],
+    match_count: u64,
+    opts: DecryptOptions,
+) -> DecryptResult needs { JoseCrypto } fails { JoseError } {
+    jwks_check_candidates_nonempty(keys, match_count)?
+    let limit: u64 = if keys.len() < MAX_JWKS_CANDIDATES_TRIED { keys.len() } else { MAX_JWKS_CANDIDATES_TRIED }
+    let i: u64 = 0u64
+    while i < limit {
+        let attempt: Result<DecryptResult, JoseError> = try flattened_decrypt(jwe, keys[i], opts)
+        match attempt {
+            .Ok(res) => return res,
+            .Err(err) => if err.code != .JweDecryptionFailed {
+                fail err
+            },
+        }
+        i += 1u64
+    }
+    fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed")
+}
+
+priv fn jwks_decrypt_jwt_candidates(
+    token: str,
+    keys: [Key],
+    match_count: u64,
+    opts: JwtDecryptOptions,
+) -> JwtDecryptResult needs { JoseCrypto, std.sys.Clock } fails { JoseError } {
+    jwks_check_candidates_nonempty(keys, match_count)?
+    let limit: u64 = if keys.len() < MAX_JWKS_CANDIDATES_TRIED { keys.len() } else { MAX_JWKS_CANDIDATES_TRIED }
+    let i: u64 = 0u64
+    while i < limit {
+        let attempt: Result<JwtDecryptResult, JoseError> = try jwt_decrypt(token, keys[i], opts)
+        match attempt {
+            .Ok(res) => return res,
+            .Err(err) => if err.code != .JweDecryptionFailed {
+                fail err
+            },
+        }
+        i += 1u64
+    }
+    fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed")
+}
+
+priv fn jwks_general_b64_mode(ph: JwsHeader) -> u8 {
+    match ph.crit {
+        .Some(crit_list) => {
+            if jwks_str_vec_contains(crit_list.view_of(), "b64") {
+                match ph.b64 {
+                    .Some(true) => 1u8,
+                    .Some(false) => 2u8,
+                    .None => 0u8,
+                }
+            } else {
+                1u8
+            }
+        },
+        .None => 1u8,
+    }
+}
+
+priv fn jwks_prepare_general_jws(
+    jws: GeneralJws,
+) -> Vec<(u64, JoseHeader)> fails { JoseError } {
+    if jws.signatures.len() == 0u64 {
+        fail JoseError.new(.JwsSignatureVerificationFailed, "signature verification failed")
+    }
+    if jws.signatures.len() > MAX_SIGNATURES {
+        fail JoseError.new(.JwsInvalid, "JWS exceeds maximum allowed signature count")
+    }
+    let out: Vec<(u64, JoseHeader)> = Vec.new<(u64, JoseHeader)>()
+    let modes: u8 = 0u8
+    let i: u64 = 0u64
+    while i < jws.signatures.len() {
+        let sig: GeneralJwsSignature = jws.signatures[i]
+        if sig.protected.is_none() && sig.header.is_none() {
+            i += 1u64
+            continue
+        }
+        let prot_res: Result<Option<JwsHeader>, JoseError> = match sig.protected {
+            .Some(encoded) => try {
+                .Some(jwks_decode_jws_header_b64(encoded)?)
+            },
+            .None => .Ok(.None),
+        }
+        match prot_res {
+            .Ok(ph_opt) => {
+                let mode: u8 = match ph_opt.clone() {
+                    .Some(ph) => jwks_general_b64_mode(ph),
+                    .None => 1u8,
+                }
+                modes = modes | mode
+                out.push((i, merge_jws_jose_header(ph_opt, sig.header)))
+            },
+            .Err(_) => (),
+        }
+        i += 1u64
+    }
+    if modes == 3u8 {
+        fail JoseError.new(
+            .JwsInvalid,
+            "inconsistent use of JWS Unencoded Payload (RFC7797)",
+        )
+    }
+    out
+}
+
+priv fn jwks_is_direct_jwe_alg(alg: str) -> bool {
+    match alg {
+        "dir" | "ECDH-ES" => true,
+        _ => false,
+    }
+}
+
+priv fn jwks_prepare_general_jwe(
+    jwe: GeneralJwe,
+) -> Vec<(u64, JoseHeader)> fails { JoseError } {
+    if jwe.recipients.len() == 0u64 {
+        fail JoseError.new(.JweInvalid, "JWE Recipients has no members")
+    }
+    if jwe.recipients.len() > MAX_RECIPIENTS {
+        fail JoseError.new(.JweInvalid, "JWE exceeds maximum allowed recipient count")
+    }
+    let prot: Option<JweHeader> = match jwe.protected {
+        .Some(encoded) => .Some(jwks_decode_jwe_header_b64(encoded)?),
+        .None => .None,
+    }
+    let out: Vec<(u64, JoseHeader)> = Vec.new<(u64, JoseHeader)>()
+    let i: u64 = 0u64
+    while i < jwe.recipients.len() {
+        let r: GeneralJweRecipient = jwe.recipients[i]
+        let hdr: JoseHeader = merge_jwe_jose_header(prot, jwe.unprotected, r.header)
+        if jwe.recipients.len() > 1u64 {
+            match hdr.alg.clone() {
+                .Some(a) => if jwks_is_direct_jwe_alg(a) {
+                    fail JoseError.new(.JweInvalid, "\"${a}\" alg may only have a single recipient")
+                },
+                .None => (),
+            }
+        }
+        out.push((i, hdr))
+        i += 1u64
+    }
+    out
+}
+
+priv fn jwks_to_flattened_sig(jws: GeneralJws, idx: u64) -> FlattenedJws {
+    let sig: GeneralJwsSignature = jws.signatures[idx]
+    FlattenedJws {
+        payload: jws.payload.clone(),
+        protected: sig.protected.clone(),
+        header: sig.header.clone(),
+        signature: sig.signature.clone(),
+    }
+}
+
+priv fn jwks_to_flattened_jwe(jwe: GeneralJwe, idx: u64) -> FlattenedJwe {
+    let r: GeneralJweRecipient = jwe.recipients[idx]
+    FlattenedJwe {
+        protected: jwe.protected.clone(),
+        unprotected: jwe.unprotected.clone(),
+        header: r.header.clone(),
+        encrypted_key: r.encrypted_key.clone(),
+        iv: jwe.iv.clone(),
+        ciphertext: jwe.ciphertext.clone(),
+        tag: jwe.tag.clone(),
+        aad: jwe.aad.clone(),
+    }
+}
+
+// ============================================================================
+// Offline LocalJwkSet entrypoints (zero JwksFetcher / Random)
+// ============================================================================
+
+/// Verifies a Compact JWS offline using `LocalJwkSet` with up to 32 candidate retries.
+pub fn compact_verify_jwks(
+    jws: str,
+    jwks: LocalJwkSet,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    let hdr: JoseHeader = jwks_peek_compact_jws_header(jws)?
+    let (keys, match_count): (Vec<Key>, u64) = jwks_resolve_candidates(jwks, hdr, .JwsVerify)?
+    jwks_verify_compact_candidates(jws, keys.view_of(), match_count, opts)?
+}
+
+/// Verifies a detached Compact JWS offline using `LocalJwkSet`.
+pub fn compact_verify_detached_jwks(
+    jws: str,
+    payload: [u8],
+    jwks: LocalJwkSet,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    let hdr: JoseHeader = jwks_peek_compact_jws_header(jws)?
+    let (keys, match_count): (Vec<Key>, u64) = jwks_resolve_candidates(jwks, hdr, .JwsVerify)?
+    jwks_verify_compact_detached_candidates(jws, payload, keys.view_of(), match_count, opts)?
+}
+
+/// Verifies a Flattened JSON JWS offline using `LocalJwkSet`.
+pub fn flattened_verify_jwks(
+    jws: FlattenedJws,
+    jwks: LocalJwkSet,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    let hdr: JoseHeader = jwks_peek_flattened_jws_header(jws)?
+    let (keys, match_count): (Vec<Key>, u64) = jwks_resolve_candidates(jwks, hdr, .JwsVerify)?
+    jwks_verify_flattened_candidates(jws, keys.view_of(), match_count, opts)?
+}
+
+/// Verifies a General JSON JWS offline using `LocalJwkSet`.
+pub fn general_verify_jwks(
+    jws: GeneralJws,
+    jwks: LocalJwkSet,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    let cands: Vec<(u64, JoseHeader)> = jwks_prepare_general_jws(jws)?
+    let tried: u64 = 0u64
+    let any_matched: bool = false
+    let i: u64 = 0u64
+    while i < cands.len() && tried < MAX_JWKS_CANDIDATES_TRIED {
+        let (idx, hdr): (u64, JoseHeader) = cands[i]
+        let resolved: Result<(Vec<Key>, u64), JoseError> = try jwks_resolve_candidates(jwks, hdr, .JwsVerify)
+        match resolved {
+            .Ok((keys, match_count)) => {
+                if match_count > 0u64 {
+                    any_matched = true
+                }
+                let flat: FlattenedJws = jwks_to_flattened_sig(jws, idx)
+                let k: u64 = 0u64
+                while k < keys.len() && tried < MAX_JWKS_CANDIDATES_TRIED {
+                    tried += 1u64
+                    let attempt: Result<VerifyResult, JoseError> = try flattened_verify(flat, keys[k], opts)
+                    match attempt {
+                        .Ok(res) => return res,
+                        .Err(_) => (),
+                    }
+                    k += 1u64
+                }
+            },
+            .Err(_) => (),
+        }
+        i += 1u64
+    }
+    if !any_matched {
+        fail JoseError.new(.JwksNoMatchingKey, "no applicable key found in the JSON Web Key Set")
+    }
+    fail JoseError.new(.JwsSignatureVerificationFailed, "signature verification failed")
+}
+
+/// Verifies a Compact JWT offline using `LocalJwkSet` with up to 32 candidate retries.
+pub fn jwt_verify_jwks(
+    token: str,
+    jwks: LocalJwkSet,
+    opts: JwtVerifyOptions,
+) -> JwtVerifyResult needs { JoseCrypto, std.sys.Clock } fails { JoseError } {
+    let hdr: JoseHeader = jwks_peek_compact_jws_header(token)?
+    let (keys, match_count): (Vec<Key>, u64) = jwks_resolve_candidates(jwks, hdr, .JwsVerify)?
+    jwks_verify_jwt_candidates(token, keys.view_of(), match_count, opts)?
+}
+
+/// Decrypts a Compact JWE offline using `LocalJwkSet` (asymmetric private keys only).
+pub fn compact_decrypt_jwks(
+    jwe: str,
+    jwks: LocalJwkSet,
+    opts: DecryptOptions,
+) -> DecryptResult needs { JoseCrypto } fails { JoseError } {
+    let hdr: JoseHeader = jwks_peek_compact_jwe_header(jwe)?
+    let (keys, match_count): (Vec<Key>, u64) = jwks_resolve_candidates(jwks, hdr, .JweDecrypt)?
+    jwks_decrypt_compact_candidates(jwe, keys.view_of(), match_count, opts)?
+}
+
+/// Decrypts a Flattened JSON JWE offline using `LocalJwkSet`.
+pub fn flattened_decrypt_jwks(
+    jwe: FlattenedJwe,
+    jwks: LocalJwkSet,
+    opts: DecryptOptions,
+) -> DecryptResult needs { JoseCrypto } fails { JoseError } {
+    let hdr: JoseHeader = jwks_peek_flattened_jwe_header(jwe)?
+    let (keys, match_count): (Vec<Key>, u64) = jwks_resolve_candidates(jwks, hdr, .JweDecrypt)?
+    jwks_decrypt_flattened_candidates(jwe, keys.view_of(), match_count, opts)?
+}
+
+/// Decrypts a General JSON JWE offline using `LocalJwkSet`.
+pub fn general_decrypt_jwks(
+    jwe: GeneralJwe,
+    jwks: LocalJwkSet,
+    opts: DecryptOptions,
+) -> DecryptResult needs { JoseCrypto } fails { JoseError } {
+    let cands: Vec<(u64, JoseHeader)> = jwks_prepare_general_jwe(jwe)?
+    let tried: u64 = 0u64
+    let any_matched: bool = false
+    let i: u64 = 0u64
+    while i < cands.len() && tried < MAX_JWKS_CANDIDATES_TRIED {
+        let (idx, hdr): (u64, JoseHeader) = cands[i]
+        let resolved: Result<(Vec<Key>, u64), JoseError> = try jwks_resolve_candidates(jwks, hdr, .JweDecrypt)
+        match resolved {
+            .Ok((keys, match_count)) => {
+                if match_count > 0u64 {
+                    any_matched = true
+                }
+                let flat: FlattenedJwe = jwks_to_flattened_jwe(jwe, idx)
+                let k: u64 = 0u64
+                while k < keys.len() && tried < MAX_JWKS_CANDIDATES_TRIED {
+                    tried += 1u64
+                    let attempt: Result<DecryptResult, JoseError> = try flattened_decrypt(flat, keys[k], opts)
+                    match attempt {
+                        .Ok(res) => return res,
+                        .Err(_) => (),
+                    }
+                    k += 1u64
+                }
+            },
+            .Err(_) => (),
+        }
+        i += 1u64
+    }
+    if !any_matched {
+        fail JoseError.new(.JwksNoMatchingKey, "no applicable key found in the JSON Web Key Set")
+    }
+    fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed")
+}
+
+/// Decrypts a Compact JWT offline using `LocalJwkSet`.
+pub fn jwt_decrypt_jwks(
+    token: str,
+    jwks: LocalJwkSet,
+    opts: JwtDecryptOptions,
+) -> JwtDecryptResult needs { JoseCrypto, std.sys.Clock } fails { JoseError } {
+    let hdr: JoseHeader = jwks_peek_compact_jwe_header(token)?
+    let (keys, match_count): (Vec<Key>, u64) = jwks_resolve_candidates(jwks, hdr, .JweDecrypt)?
+    jwks_decrypt_jwt_candidates(token, keys.view_of(), match_count, opts)?
+}
+
+// ============================================================================
+// Offline EmbeddedJwk entrypoints (zero JwksFetcher / Random)
+// ============================================================================
+
+/// Verifies a Compact JWS offline using its embedded public `jwk` header parameter.
+pub fn compact_verify_embedded(
+    jws: str,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    if jws.len > MAX_TOKEN_BYTES {
+        fail JoseError.new(.JwsInvalid, "JWS token exceeds maximum allowed size")
+    }
+    let dots: Vec<u64> = jwks_scan_dots(jws)
+    if dots.len() != 2u64 {
+        fail JoseError.new(.JwsInvalid, "Invalid Compact JWS")
+    }
+    let prot: JwsHeader = jwks_decode_jws_header_b64(jws[0u64..dots[0u64]])?
+    let key: Key = embedded_jwk(.Some(prot), .None)?
+    compact_verify(jws, key, opts)?
+}
+
+/// Verifies a Flattened JSON JWS offline using its embedded public `jwk` header parameter.
+pub fn flattened_verify_embedded(
+    jws: FlattenedJws,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    let prot: Option<JwsHeader> = match jws.protected {
+        .Some(encoded) => .Some(jwks_decode_jws_header_b64(encoded)?),
+        .None => .None,
+    }
+    let key: Key = embedded_jwk(prot, jws.header)?
+    flattened_verify(jws, key, opts)?
+}
+
+/// Verifies a General JSON JWS offline using the embedded public `jwk` on each signature.
+pub fn general_verify_embedded(
+    jws: GeneralJws,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    let cands: Vec<(u64, JoseHeader)> = jwks_prepare_general_jws(jws)?
+    let i: u64 = 0u64
+    while i < cands.len() {
+        let (idx, _hdr): (u64, JoseHeader) = cands[i]
+        let flat: FlattenedJws = jwks_to_flattened_sig(jws, idx)
+        let attempt: Result<VerifyResult, JoseError> = try flattened_verify_embedded(flat, opts)
+        match attempt {
+            .Ok(res) => return res,
+            .Err(_) => (),
+        }
+        i += 1u64
+    }
+    fail JoseError.new(.JwsSignatureVerificationFailed, "signature verification failed")
+}
+
+/// Verifies a Compact JWT offline using its embedded public `jwk` header parameter.
+pub fn jwt_verify_embedded(
+    token: str,
+    opts: JwtVerifyOptions,
+) -> JwtVerifyResult needs { JoseCrypto, std.sys.Clock } fails { JoseError } {
+    if token.len > MAX_TOKEN_BYTES {
+        fail JoseError.new(.JwsInvalid, "JWS token exceeds maximum allowed size")
+    }
+    let dots: Vec<u64> = jwks_scan_dots(token)
+    if dots.len() != 2u64 {
+        fail JoseError.new(.JwsInvalid, "Invalid Compact JWS")
+    }
+    let prot: JwsHeader = jwks_decode_jws_header_b64(token[0u64..dots[0u64]])?
+    let key: Key = embedded_jwk(.Some(prot), .None)?
+    jwt_verify(token, key, opts)?
+}
+
+// ============================================================================
+// RemoteJwkSet entrypoints (needs JoseCrypto, JwksFetcher, Clock)
+// ============================================================================
+
+/// Verifies a Compact JWS using a cached `RemoteJwkSet`.
+pub fn compact_verify_remote(
+    jws: str,
+    mut jwks: RemoteJwkSet,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto, JwksFetcher, std.sys.Clock } fails { JoseError } {
+    let hdr: JoseHeader = jwks_peek_compact_jws_header(jws)?
+    let (keys, match_count): (Vec<Key>, u64) = jwks_resolve_remote_candidates(mut jwks, hdr, .JwsVerify)?
+    jwks_verify_compact_candidates(jws, keys.view_of(), match_count, opts)?
+}
+
+/// Verifies a Flattened JSON JWS using a cached `RemoteJwkSet`.
+pub fn flattened_verify_remote(
+    jws: FlattenedJws,
+    mut jwks: RemoteJwkSet,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto, JwksFetcher, std.sys.Clock } fails { JoseError } {
+    let hdr: JoseHeader = jwks_peek_flattened_jws_header(jws)?
+    let (keys, match_count): (Vec<Key>, u64) = jwks_resolve_remote_candidates(mut jwks, hdr, .JwsVerify)?
+    jwks_verify_flattened_candidates(jws, keys.view_of(), match_count, opts)?
+}
+
+/// Verifies a General JSON JWS using a cached `RemoteJwkSet`.
+pub fn general_verify_remote(
+    jws: GeneralJws,
+    mut jwks: RemoteJwkSet,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto, JwksFetcher, std.sys.Clock } fails { JoseError } {
+    let cands: Vec<(u64, JoseHeader)> = jwks_prepare_general_jws(jws)?
+    let tried: u64 = 0u64
+    let any_matched: bool = false
+    let i: u64 = 0u64
+    while i < cands.len() && tried < MAX_JWKS_CANDIDATES_TRIED {
+        let (idx, hdr): (u64, JoseHeader) = cands[i]
+        let resolved: Result<(Vec<Key>, u64), JoseError> = try jwks_resolve_remote_candidates(mut jwks, hdr, .JwsVerify)
+        match resolved {
+            .Ok((keys, match_count)) => {
+                if match_count > 0u64 {
+                    any_matched = true
+                }
+                let flat: FlattenedJws = jwks_to_flattened_sig(jws, idx)
+                let k: u64 = 0u64
+                while k < keys.len() && tried < MAX_JWKS_CANDIDATES_TRIED {
+                    tried += 1u64
+                    let attempt: Result<VerifyResult, JoseError> = try flattened_verify(flat, keys[k], opts)
+                    match attempt {
+                        .Ok(res) => return res,
+                        .Err(_) => (),
+                    }
+                    k += 1u64
+                }
+            },
+            .Err(err) => if err.code == .JwksTimeout || err.code == .JwksInvalid {
+                fail err
+            },
+        }
+        i += 1u64
+    }
+    if !any_matched {
+        fail JoseError.new(.JwksNoMatchingKey, "no applicable key found in the JSON Web Key Set")
+    }
+    fail JoseError.new(.JwsSignatureVerificationFailed, "signature verification failed")
+}
+
+/// Verifies a Compact JWT using a cached `RemoteJwkSet`.
+pub fn jwt_verify_remote(
+    token: str,
+    mut jwks: RemoteJwkSet,
+    opts: JwtVerifyOptions,
+) -> JwtVerifyResult needs { JoseCrypto, JwksFetcher, std.sys.Clock } fails { JoseError } {
+    let hdr: JoseHeader = jwks_peek_compact_jws_header(token)?
+    let (keys, match_count): (Vec<Key>, u64) = jwks_resolve_remote_candidates(mut jwks, hdr, .JwsVerify)?
+    jwks_verify_jwt_candidates(token, keys.view_of(), match_count, opts)?
+}
+
+/// Decrypts a Compact JWE using a cached `RemoteJwkSet`.
+pub fn compact_decrypt_remote(
+    jwe: str,
+    mut jwks: RemoteJwkSet,
+    opts: DecryptOptions,
+) -> DecryptResult needs { JoseCrypto, JwksFetcher, std.sys.Clock } fails { JoseError } {
+    let hdr: JoseHeader = jwks_peek_compact_jwe_header(jwe)?
+    let (keys, match_count): (Vec<Key>, u64) = jwks_resolve_remote_candidates(mut jwks, hdr, .JweDecrypt)?
+    jwks_decrypt_compact_candidates(jwe, keys.view_of(), match_count, opts)?
+}
+
+/// Decrypts a Flattened JSON JWE using a cached `RemoteJwkSet`.
+pub fn flattened_decrypt_remote(
+    jwe: FlattenedJwe,
+    mut jwks: RemoteJwkSet,
+    opts: DecryptOptions,
+) -> DecryptResult needs { JoseCrypto, JwksFetcher, std.sys.Clock } fails { JoseError } {
+    let hdr: JoseHeader = jwks_peek_flattened_jwe_header(jwe)?
+    let (keys, match_count): (Vec<Key>, u64) = jwks_resolve_remote_candidates(mut jwks, hdr, .JweDecrypt)?
+    jwks_decrypt_flattened_candidates(jwe, keys.view_of(), match_count, opts)?
+}
+
+/// Decrypts a General JSON JWE using a cached `RemoteJwkSet`.
+pub fn general_decrypt_remote(
+    jwe: GeneralJwe,
+    mut jwks: RemoteJwkSet,
+    opts: DecryptOptions,
+) -> DecryptResult needs { JoseCrypto, JwksFetcher, std.sys.Clock } fails { JoseError } {
+    let cands: Vec<(u64, JoseHeader)> = jwks_prepare_general_jwe(jwe)?
+    let tried: u64 = 0u64
+    let any_matched: bool = false
+    let i: u64 = 0u64
+    while i < cands.len() && tried < MAX_JWKS_CANDIDATES_TRIED {
+        let (idx, hdr): (u64, JoseHeader) = cands[i]
+        let resolved: Result<(Vec<Key>, u64), JoseError> = try jwks_resolve_remote_candidates(mut jwks, hdr, .JweDecrypt)
+        match resolved {
+            .Ok((keys, match_count)) => {
+                if match_count > 0u64 {
+                    any_matched = true
+                }
+                let flat: FlattenedJwe = jwks_to_flattened_jwe(jwe, idx)
+                let k: u64 = 0u64
+                while k < keys.len() && tried < MAX_JWKS_CANDIDATES_TRIED {
+                    tried += 1u64
+                    let attempt: Result<DecryptResult, JoseError> = try flattened_decrypt(flat, keys[k], opts)
+                    match attempt {
+                        .Ok(res) => return res,
+                        .Err(_) => (),
+                    }
+                    k += 1u64
+                }
+            },
+            .Err(err) => if err.code == .JwksTimeout || err.code == .JwksInvalid {
+                fail err
+            },
+        }
+        i += 1u64
+    }
+    if !any_matched {
+        fail JoseError.new(.JwksNoMatchingKey, "no applicable key found in the JSON Web Key Set")
+    }
+    fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed")
+}
+
+/// Decrypts a Compact JWT using a cached `RemoteJwkSet`.
+pub fn jwt_decrypt_remote(
+    token: str,
+    mut jwks: RemoteJwkSet,
+    opts: JwtDecryptOptions,
+) -> JwtDecryptResult needs { JoseCrypto, JwksFetcher, std.sys.Clock } fails { JoseError } {
+    let hdr: JoseHeader = jwks_peek_compact_jwe_header(token)?
+    let (keys, match_count): (Vec<Key>, u64) = jwks_resolve_remote_candidates(mut jwks, hdr, .JweDecrypt)?
+    jwks_decrypt_jwt_candidates(token, keys.view_of(), match_count, opts)?
+}
+
+// ============================================================================
+// Custom KeyProvider DI entrypoints (needs JoseCrypto, KeyProvider)
+// ============================================================================
+
+/// Verifies a Compact JWS resolving candidate keys via `KeyProvider`.
+pub fn compact_verify_with_provider(
+    jws: str,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto, KeyProvider } fails { JoseError } {
+    let hdr: JoseHeader = jwks_peek_compact_jws_header(jws)?
+    let keys: Vec<Key> = KeyProvider.resolve_keys(hdr)?
+    jwks_verify_compact_candidates(jws, keys.view_of(), keys.len(), opts)?
+}
+
+/// Verifies a Flattened JSON JWS resolving candidate keys via `KeyProvider`.
+pub fn flattened_verify_with_provider(
+    jws: FlattenedJws,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto, KeyProvider } fails { JoseError } {
+    let hdr: JoseHeader = jwks_peek_flattened_jws_header(jws)?
+    let keys: Vec<Key> = KeyProvider.resolve_keys(hdr)?
+    jwks_verify_flattened_candidates(jws, keys.view_of(), keys.len(), opts)?
+}
+
+/// Verifies a General JSON JWS resolving candidate keys via `KeyProvider`.
+pub fn general_verify_with_provider(
+    jws: GeneralJws,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto, KeyProvider } fails { JoseError } {
+    let cands: Vec<(u64, JoseHeader)> = jwks_prepare_general_jws(jws)?
+    let tried: u64 = 0u64
+    let any_matched: bool = false
+    let i: u64 = 0u64
+    while i < cands.len() && tried < MAX_JWKS_CANDIDATES_TRIED {
+        let (idx, hdr): (u64, JoseHeader) = cands[i]
+        let keys: Vec<Key> = KeyProvider.resolve_keys(hdr)?
+        if keys.len() > 0u64 {
+            any_matched = true
+        }
+        let flat: FlattenedJws = jwks_to_flattened_sig(jws, idx)
+        let k: u64 = 0u64
+        while k < keys.len() && tried < MAX_JWKS_CANDIDATES_TRIED {
+            tried += 1u64
+            let attempt: Result<VerifyResult, JoseError> = try flattened_verify(flat, keys[k], opts)
+            match attempt {
+                .Ok(res) => return res,
+                .Err(_) => (),
+            }
+            k += 1u64
+        }
+        i += 1u64
+    }
+    if !any_matched {
+        fail JoseError.new(.JwksNoMatchingKey, "no applicable key found in the JSON Web Key Set")
+    }
+    fail JoseError.new(.JwsSignatureVerificationFailed, "signature verification failed")
+}
+
+/// Verifies a Compact JWT resolving candidate keys via `KeyProvider`.
+pub fn jwt_verify_with_provider(
+    token: str,
+    opts: JwtVerifyOptions,
+) -> JwtVerifyResult needs { JoseCrypto, KeyProvider, std.sys.Clock } fails { JoseError } {
+    let hdr: JoseHeader = jwks_peek_compact_jws_header(token)?
+    let keys: Vec<Key> = KeyProvider.resolve_keys(hdr)?
+    jwks_verify_jwt_candidates(token, keys.view_of(), keys.len(), opts)?
+}
+
+/// Decrypts a Compact JWE resolving candidate keys via `KeyProvider`.
+pub fn compact_decrypt_with_provider(
+    jwe: str,
+    opts: DecryptOptions,
+) -> DecryptResult needs { JoseCrypto, KeyProvider } fails { JoseError } {
+    let hdr: JoseHeader = jwks_peek_compact_jwe_header(jwe)?
+    let keys: Vec<Key> = KeyProvider.resolve_keys(hdr)?
+    jwks_decrypt_compact_candidates(jwe, keys.view_of(), keys.len(), opts)?
+}
+
+/// Decrypts a Flattened JSON JWE resolving candidate keys via `KeyProvider`.
+pub fn flattened_decrypt_with_provider(
+    jwe: FlattenedJwe,
+    opts: DecryptOptions,
+) -> DecryptResult needs { JoseCrypto, KeyProvider } fails { JoseError } {
+    let hdr: JoseHeader = jwks_peek_flattened_jwe_header(jwe)?
+    let keys: Vec<Key> = KeyProvider.resolve_keys(hdr)?
+    jwks_decrypt_flattened_candidates(jwe, keys.view_of(), keys.len(), opts)?
+}
+
+/// Decrypts a General JSON JWE resolving candidate keys via `KeyProvider`.
+pub fn general_decrypt_with_provider(
+    jwe: GeneralJwe,
+    opts: DecryptOptions,
+) -> DecryptResult needs { JoseCrypto, KeyProvider } fails { JoseError } {
+    let cands: Vec<(u64, JoseHeader)> = jwks_prepare_general_jwe(jwe)?
+    let tried: u64 = 0u64
+    let any_matched: bool = false
+    let i: u64 = 0u64
+    while i < cands.len() && tried < MAX_JWKS_CANDIDATES_TRIED {
+        let (idx, hdr): (u64, JoseHeader) = cands[i]
+        let keys: Vec<Key> = KeyProvider.resolve_keys(hdr)?
+        if keys.len() > 0u64 {
+            any_matched = true
+        }
+        let flat: FlattenedJwe = jwks_to_flattened_jwe(jwe, idx)
+        let k: u64 = 0u64
+        while k < keys.len() && tried < MAX_JWKS_CANDIDATES_TRIED {
+            tried += 1u64
+            let attempt: Result<DecryptResult, JoseError> = try flattened_decrypt(flat, keys[k], opts)
+            match attempt {
+                .Ok(res) => return res,
+                .Err(_) => (),
+            }
+            k += 1u64
+        }
+        i += 1u64
+    }
+    if !any_matched {
+        fail JoseError.new(.JwksNoMatchingKey, "no applicable key found in the JSON Web Key Set")
+    }
+    fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed")
+}
+
+/// Decrypts a Compact JWT resolving candidate keys via `KeyProvider`.
+pub fn jwt_decrypt_with_provider(
+    token: str,
+    opts: JwtDecryptOptions,
+) -> JwtDecryptResult needs { JoseCrypto, KeyProvider, std.sys.Clock } fails { JoseError } {
+    let hdr: JoseHeader = jwks_peek_compact_jwe_header(token)?
+    let keys: Vec<Key> = KeyProvider.resolve_keys(hdr)?
+    jwks_decrypt_jwt_candidates(token, keys.view_of(), keys.len(), opts)?
+}

@@ -1,4 +1,8 @@
 Workspace {
-    members: [".", "compat/probes"]
+    members: ["core", "remote", "compat/probes"]
     toolchain: "0.0.28"
+    grants: [
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
 }

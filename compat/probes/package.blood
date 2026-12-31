@@ -3,9 +3,12 @@ Package {
     version: "0.1.0"
     src: "src"
     entry: "bloody_jose_probe.main"
-    caps: [.Clock, .Random, .Stdio]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "bloody_jose", source: .Path { path: "../.." }, caps: [.Clock, .Random] }
+        Dep { name: "bloody_jose", source: .Path { path: "../../core" }, caps: [.Clock, .Random] }
+        Dep { name: "bloody_jose_http", source: .Path { path: "../../remote" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "crypto", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

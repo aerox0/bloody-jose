@@ -69,7 +69,7 @@ jobs:
           path: |
             ~/.blood
             ~/.cache/blood
-          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-release-${{ hashFiles('package.lock', 'package.blood', 'awslc/package.lock', 'awslc/package.blood') }}
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-release-${{ hashFiles('package.lock', 'core/package.blood', 'awslc/package.lock', 'awslc/package.blood') }}
           restore-keys: |
             blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
           save-always: true
