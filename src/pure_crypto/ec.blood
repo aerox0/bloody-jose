@@ -302,6 +302,75 @@ priv fn ec_hash_to_int(digest: [u8], curve: CurveParams) -> Option<std.bigint.Bi
     }
 }
 
+/// Validates that `(pub_x, pub_y)` is a canonical non-infinity point on `crv`.
+pub fn pure_ec_validate_point(crv: EcCurve, pub_x: [u8], pub_y: [u8]) -> bool {
+    let curve: CurveParams = match curve_params(crv) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let cl: u64 = curve.coord_len
+    if pub_x.len() != cl || pub_y.len() != cl {
+        return false
+    }
+    let px: std.bigint.BigInt = match bn_from_bytes(pub_x) { .Some(v) => v, .None => return false }
+    let py: std.bigint.BigInt = match bn_from_bytes(pub_y) { .Some(v) => v, .None => return false }
+    ec_validate_point(px, py, curve).is_some()
+}
+
+/// Validates that `priv_d` is a fixed-width scalar in `[1, n - 1]` for `crv`.
+pub fn pure_ec_validate_scalar(crv: EcCurve, priv_d: [u8]) -> bool {
+    let curve: CurveParams = match curve_params(crv) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if priv_d.len() != curve.coord_len {
+        return false
+    }
+    let d: std.bigint.BigInt = match bn_from_bytes(priv_d) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    d.is_pos() && d < curve.n
+}
+
+/// Derives the fixed-width affine public point `(x, y)` from a validated private scalar `priv_d`.
+pub fn pure_ec_public_from_private(
+    crv: EcCurve,
+    priv_d: [u8],
+) -> (Vec<u8>, Vec<u8>) fails { JoseError } {
+    let curve: CurveParams = match curve_params(crv) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.Generic, "EC curve initialization failed"),
+    }
+    if priv_d.len() != curve.coord_len {
+        fail JoseError.new(.JwkInvalid, "invalid EC private key length")
+    }
+    let d: std.bigint.BigInt = match bn_from_bytes(priv_d) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JwkInvalid, "invalid EC private key"),
+    }
+    if !d.is_pos() || d >= curve.n {
+        fail JoseError.new(.JwkInvalid, "invalid EC private scalar")
+    }
+    let g: EcAffine = EcAffine { x: curve.gx.clone(), y: curve.gy.clone(), infinity: false }
+    let pub_pt: EcAffine = match ec_scalar_mul_w4(d, g, curve) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JwkInvalid, "invalid EC private key"),
+    }
+    if pub_pt.infinity {
+        fail JoseError.new(.JwkInvalid, "invalid EC private key")
+    }
+    let pub_x: Vec<u8> = match bn_to_bytes_padded(pub_pt.x, curve.coord_len) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JwkInvalid, "invalid EC public point"),
+    }
+    let pub_y: Vec<u8> = match bn_to_bytes_padded(pub_pt.y, curve.coord_len) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JwkInvalid, "invalid EC public point"),
+    }
+    (pub_x, pub_y)
+}
+
 pub fn pure_ec_generate(crv: EcCurve) -> EcRawKeyPair needs { std.sys.Random } fails { JoseError } {
     let curve: CurveParams = match curve_params(crv) {
         .Some(v) => v,

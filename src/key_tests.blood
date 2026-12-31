@@ -1,0 +1,491 @@
+namespace bloody_jose
+
+priv const KT_RSA_CERT_PEM: str = "-----BEGIN CERTIFICATE-----\nMIIDHzCCAgegAwIBAgIUFUZ+1rOEyOqvmvwVT8JsriRNKL8wDQYJKoZIhvcNAQEL\nBQAwHzEdMBsGA1UEAwwUYmxvb2R5LWpvc2UtcnNhLXRlc3QwHhcNMjYxMjMxMDEz\nMTIyWhcNMjcxMjMxMDEzMTIyWjAfMR0wGwYDVQQDDBRibG9vZHktam9zZS1yc2Et\ndGVzdDCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBANhl/4d917YKPPXu\nJ+GJV1egWLCQPIBewbKUaDr/tCGXDGkHZnGlphcjrQaBheOPc4elZ6LT2FAhC8Fi\njUTF/OtzhRNcCP9IwXEfAyGd/TtlKYEvoOH+zZ5ui4yfmGmb78Kfk6VUBF56x8A8\nKt0D86lz7MJ4cV5bCpbrXiWTvXNOEu4dUJ6p2pxHhYiM42QChDB5zLb8yzaulpRD\ngiDXQBS0JM6uRCpg5aPMTWqP9AVZKkvYMOPFi9IQTlyarPCoG8R767VoBAvKjyHq\n/du2lofrBpLaInP+klJpOsABes623jic2GuZBXbw2wBgwqIdaain0doY3LxGoGXS\ne9HQzi8CAwEAAaNTMFEwHQYDVR0OBBYEFFhrW4UTWFAl3LcUGrmymH665ljjMB8G\nA1UdIwQYMBaAFFhrW4UTWFAl3LcUGrmymH665ljjMA8GA1UdEwEB/wQFMAMBAf8w\nDQYJKoZIhvcNAQELBQADggEBAF5l92c2qQn0l0seqZPMExU3HKG9xUqP6BOvPh5y\nZhyekYypoU2H69uVy5zS5q6orMLOWEvAOw5fu3pZg9uScjLz/q7JgpRaHUwUCjgk\nUN/iPMv8cGTsgJSR6yAWwMg8IqmzjZdSHpQ9hqghXmGOiaJJOW8MsHBGMy/t798c\nfpgOGiVBbSxujnWBq/tqhkMiE8fxK0yEEf9oHRR2vTGVA6hmMet0kcuGK4NG1mUG\nOtWi/6pGgMOsmnbHsveZnqCbYrQFervz9T58BFv61tdDq6RTB5GNliaOAN/ZPXE7\nJnAAe98qSRJYfGGA4Zb8/wrKjOkUbnQ1RM025qlaGtAh/iY=\n-----END CERTIFICATE-----\n"
+
+priv const KT_RSA_SPKI_PEM: str = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2GX/h33Xtgo89e4n4YlX\nV6BYsJA8gF7BspRoOv+0IZcMaQdmcaWmFyOtBoGF449zh6VnotPYUCELwWKNRMX8\n63OFE1wI/0jBcR8DIZ39O2UpgS+g4f7Nnm6LjJ+YaZvvwp+TpVQEXnrHwDwq3QPz\nqXPswnhxXlsKluteJZO9c04S7h1QnqnanEeFiIzjZAKEMHnMtvzLNq6WlEOCINdA\nFLQkzq5EKmDlo8xNao/0BVkqS9gw48WL0hBOXJqs8KgbxHvrtWgEC8qPIer927aW\nh+sGktoic/6SUmk6wAF6zrbeOJzYa5kFdvDbAGDCoh1pqKfR2hjcvEagZdJ70dDO\nLwIDAQAB\n-----END PUBLIC KEY-----\n"
+
+priv const KT_EC_CERT_PEM: str = "-----BEGIN CERTIFICATE-----\nMIIBkTCCATegAwIBAgIUY64GxuoXMkWvv2HYSwAGrstw8EUwCgYIKoZIzj0EAwIw\nHjEcMBoGA1UEAwwTYmxvb2R5LWpvc2UtZWMtdGVzdDAeFw0yNjEyMzEwMTMxMjJa\nFw0yNzEyMzEwMTMxMjJaMB4xHDAaBgNVBAMME2Jsb29keS1qb3NlLWVjLXRlc3Qw\nWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARUSXubTS+tC5zI7n6WojM5hXIGJjW8\nU+NGrl/FSLKPjAIIK+h8DwrMy6kYRTu7Qsc2IWPQn5FKnJYj3H4fA1W5o1MwUTAd\nBgNVHQ4EFgQU4jaz81UBJUTxhb8ppcr1UhyYYO8wHwYDVR0jBBgwFoAU4jaz81UB\nJUTxhb8ppcr1UhyYYO8wDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBF\nAiAXXLxOaaj5ZDqIe1n2oGK5ewtmhCJoPZNWvy565nqpqAIhAOZM15OXmW8dsvx6\nI7y5QtfYrnx68bZk56NgVMMFAjbG\n-----END CERTIFICATE-----\n"
+
+priv const KT_EC_SPKI_PEM: str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVEl7m00vrQucyO5+lqIzOYVyBiY1\nvFPjRq5fxUiyj4wCCCvofA8KzMupGEU7u0LHNiFj0J+RSpyWI9x+HwNVuQ==\n-----END PUBLIC KEY-----\n"
+
+priv const KT_RFC7638_RSA_JWK: str = "{\"kty\":\"RSA\",\"n\":\"0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw\",\"e\":\"AQAB\",\"alg\":\"RS256\",\"kid\":\"2011-04-29\",\"use\":\"sig\"}"
+
+priv fn kt_assert_no_private_fields(jwk_json: str) fails { JoseError } {
+    let parsed: std.json.Value = json_parse_object_strict(jwk_json, MAX_HEADER_BYTES)?
+    assert parsed.get_view("d").is_none()
+    assert parsed.get_view("p").is_none()
+    assert parsed.get_view("q").is_none()
+    assert parsed.get_view("dp").is_none()
+    assert parsed.get_view("dq").is_none()
+    assert parsed.get_view("qi").is_none()
+}
+
+priv fn kt_assert_round_trip(alg: str, opts: GenerateKeyPairOptions) needs { JoseCrypto, std.sys.Random } fails { JoseError } {
+    let kp: KeyPair = generate_key_pair(alg, opts)?
+    let pub_jwk: str = export_jwk(kp.public_key)?
+    let priv_jwk: str = export_jwk(kp.private_key)?
+    kt_assert_no_private_fields(pub_jwk)?
+
+    let pub_from_jwk: Key = import_jwk(pub_jwk, .Some(alg.clone()))?
+    let priv_from_jwk: Key = import_jwk(priv_jwk, .Some(alg.clone()))?
+    assert calculate_jwk_thumbprint(export_jwk(pub_from_jwk)?, .Sha256)? ==
+        calculate_jwk_thumbprint(export_jwk(priv_from_jwk)?, .Sha256)?
+
+    let spki: str = export_spki(kp.public_key)?
+    let pkcs8: str = export_pkcs8(kp.private_key)?
+    assert spki.starts_with("-----BEGIN PUBLIC KEY-----\n")
+    assert pkcs8.starts_with("-----BEGIN PRIVATE KEY-----\n")
+
+    let pub_from_spki: Key = import_spki(spki, alg)?
+    let priv_from_pkcs8: Key = import_pkcs8(pkcs8, alg)?
+    assert export_spki(pub_from_spki)? == spki
+    assert calculate_jwk_thumbprint(export_jwk(pub_from_spki)?, .Sha256)? ==
+        calculate_jwk_thumbprint(pub_jwk, .Sha256)?
+    assert calculate_jwk_thumbprint(export_jwk(priv_from_pkcs8)?, .Sha256)? ==
+        calculate_jwk_thumbprint(pub_jwk, .Sha256)?
+
+    // Public key must never export as PKCS#8; private key must not export as SPKI.
+    let pub_pkcs8_failed: bool = try {
+        let _ = export_pkcs8(kp.public_key)?
+        false
+    } catch {
+        e => {
+            assert e.code == .JwkInvalid
+            true
+        },
+    }
+    assert pub_pkcs8_failed
+
+    let priv_spki_failed: bool = try {
+        let _ = export_spki(kp.private_key)?
+        false
+    } catch {
+        e => {
+            assert e.code == .JwkInvalid
+            true
+        },
+    }
+    assert priv_spki_failed
+}
+
+priv fn kt_hex_vec(hex: str) -> Vec<u8> fails { JoseError } {
+    try {
+        std.enc.hex_decode_vec(hex)?
+    } catch {
+        _ => fail JoseError.new(.Generic, "invalid test hex"),
+    }
+}
+
+priv fn kt_assert_import_jwk_fails(jwk: str, alg: Option<str>) needs { JoseCrypto } {
+    let failed: bool = try {
+        let _ = import_jwk(jwk, alg)?
+        false
+    } catch {
+        e => {
+            assert e.code == .JwkInvalid || e.code == .NotSupported
+            true
+        },
+    }
+    assert failed
+}
+
+priv fn kt_assert_import_spki_fails(pem: str, alg: str) {
+    let failed: bool = try {
+        let _ = import_spki(pem, alg)?
+        false
+    } catch {
+        e => {
+            assert e.code == .JwkInvalid || e.code == .NotSupported
+            true
+        },
+    }
+    assert failed
+}
+
+priv fn kt_assert_import_x509_fails(pem: str, alg: str) {
+    let failed: bool = try {
+        let _ = import_x509(pem, alg)?
+        false
+    } catch {
+        e => {
+            assert e.code == .JwkInvalid || e.code == .NotSupported
+            true
+        },
+    }
+    assert failed
+}
+
+priv fn kt_assert_secret_len(alg: str, expected_len: u64) needs { std.sys.Random } fails { JoseError } {
+    let key: Key = generate_secret(alg)?
+    match key.material {
+        .Symmetric { bytes } => assert bytes.len() == expected_len,
+        _ => assert false,
+    }
+    assert key.alg == .Some(alg.clone())
+}
+
+test "rfc7638_thumbprints_and_uris" {
+    assert calculate_jwk_thumbprint(KT_RFC7638_RSA_JWK, .Sha256)? ==
+        "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs"
+    assert calculate_jwk_thumbprint(KT_RFC7638_RSA_JWK, .Sha384)? ==
+        "R9_OfJjSjaw8Fuum86UzK5ixTdN9bo9BaqPSiseq89DWfmqCdpSgUHus-cxDUNc8"
+    assert calculate_jwk_thumbprint(KT_RFC7638_RSA_JWK, .Sha512)? ==
+        "DpvEwocfn3FjeWWQjcJHzWrpKTIymKwgoL1xVgQcud48-qZDSRCr1zfWZQdHAJn_ciqXqPTSARyg-L-NyNGpVA"
+    assert calculate_jwk_thumbprint_uri(KT_RFC7638_RSA_JWK, .Sha256)? ==
+        "urn:ietf:params:oauth:jwk-thumbprint:sha-256:NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs"
+    assert calculate_jwk_thumbprint_uri(KT_RFC7638_RSA_JWK, .Sha384)? ==
+        "urn:ietf:params:oauth:jwk-thumbprint:sha-384:R9_OfJjSjaw8Fuum86UzK5ixTdN9bo9BaqPSiseq89DWfmqCdpSgUHus-cxDUNc8"
+    assert calculate_jwk_thumbprint_uri(KT_RFC7638_RSA_JWK, .Sha512)? ==
+        "urn:ietf:params:oauth:jwk-thumbprint:sha-512:DpvEwocfn3FjeWWQjcJHzWrpKTIymKwgoL1xVgQcud48-qZDSRCr1zfWZQdHAJn_ciqXqPTSARyg-L-NyNGpVA"
+
+    let ec256: str = "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU\",\"y\":\"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0\",\"kid\":\"ignore-me\"}"
+    assert calculate_jwk_thumbprint(ec256, .Sha256)? ==
+        "oKIywvGUpTVTyxMQ3bwIIeQUudfr_CkLMjCE19ECD-U"
+    assert calculate_jwk_thumbprint(ec256, .Sha384)? ==
+        "Gq_Qq4Z8QBq702LiUtX4GAhslQTBucBu6DYzIx1PlLRZJRR8wNAhb88ewicfjta-"
+    assert calculate_jwk_thumbprint(ec256, .Sha512)? ==
+        "nRxpjdDeDSKKXE10HvI4YCA3x2Kj7syu17jsTjhY8Lmy9fWaVkX-EkrawUoWmNxFNFYj63K206ok4ws2eFjKiQ"
+
+    let okp_ed: str = "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\",\"d\":\"nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A\"}"
+    assert calculate_jwk_thumbprint(okp_ed, .Sha256)? ==
+        "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k"
+
+    let oct_jwk: str = "{\"kty\":\"oct\",\"k\":\"AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow\",\"alg\":\"HS256\"}"
+    assert calculate_jwk_thumbprint(oct_jwk, .Sha256)? ==
+        "y_x3gCJnL6oKGBBIXScabduwxTVy2Wd2bzRVEUbdUzc"
+
+    // P-384, P-521, and X25519 thumbprints across all digests must succeed and ignore metadata.
+    let ec384_a: str = "{\"kty\":\"EC\",\"crv\":\"P-384\",\"x\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"y\":\"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\"}"
+    let ec384_b: str = "{\"kid\":\"k\",\"y\":\"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\",\"x\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"crv\":\"P-384\",\"kty\":\"EC\"}"
+    assert calculate_jwk_thumbprint(ec384_a, .Sha384)? == calculate_jwk_thumbprint(ec384_b, .Sha384)?
+
+    let ec521_a: str = "{\"kty\":\"EC\",\"crv\":\"P-521\",\"x\":\"AQIDBA\",\"y\":\"BQYHCA\"}"
+    assert calculate_jwk_thumbprint(ec521_a, .Sha512)?.len == 86u64
+
+    let x25519_jwk: str = "{\"kty\":\"OKP\",\"crv\":\"X25519\",\"x\":\"hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo\"}"
+    assert calculate_jwk_thumbprint(x25519_jwk, .Sha256)?.len == 43u64
+    assert calculate_jwk_thumbprint_uri(x25519_jwk, .Sha256)?.starts_with(
+        "urn:ietf:params:oauth:jwk-thumbprint:sha-256:",
+    )
+
+    // Missing required field and unsupported kty fail.
+    let missing_failed: bool = try {
+        let _ = calculate_jwk_thumbprint("{\"kty\":\"RSA\",\"e\":\"AQAB\"}", .Sha256)?
+        false
+    } catch {
+        e => {
+            assert e.code == .JwkInvalid
+            true
+        },
+    }
+    assert missing_failed
+
+    let bad_kty_failed: bool = try {
+        let _ = calculate_jwk_thumbprint("{\"kty\":\"AKP\",\"pub\":\"AA\"}", .Sha256)?
+        false
+    } catch {
+        e => {
+            assert e.code == .NotSupported
+            true
+        },
+    }
+    assert bad_kty_failed
+}
+
+test "keygen_and_jwk_spki_pkcs8_round_trips_rsa" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let opts: GenerateKeyPairOptions = GenerateKeyPairOptions {
+            modulus_length: 2048u64,
+            crv: .None,
+        }
+        kt_assert_round_trip("RS256", opts)?
+        kt_assert_round_trip("PS256", opts)?
+        kt_assert_round_trip("RSA-OAEP-256", opts)?
+
+        // Reject modulus_length < 2048 on RSA keygen.
+        let short_failed: bool = try {
+            let _ = generate_key_pair(
+                "RS256",
+                GenerateKeyPairOptions { modulus_length: 1024u64, crv: .None },
+            )?
+            false
+        } catch {
+            e => {
+                assert e.code == .NotSupported
+                true
+            },
+        }
+        assert short_failed
+    }
+}
+
+test "keygen_and_jwk_spki_pkcs8_round_trips_ec_okp_and_ecdh" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let default_opts: GenerateKeyPairOptions = GenerateKeyPairOptions {
+            modulus_length: 0u64,
+            crv: .None,
+        }
+        kt_assert_round_trip("ES256", default_opts)?
+        kt_assert_round_trip("ES384", default_opts)?
+        kt_assert_round_trip("ES512", default_opts)?
+        kt_assert_round_trip("EdDSA", default_opts)?
+        kt_assert_round_trip("Ed25519", default_opts)?
+        kt_assert_round_trip("ECDH-ES", GenerateKeyPairOptions { modulus_length: 0u64, crv: .Some("P-256") })?
+        kt_assert_round_trip("ECDH-ES", GenerateKeyPairOptions { modulus_length: 0u64, crv: .Some("P-384") })?
+        kt_assert_round_trip("ECDH-ES", GenerateKeyPairOptions { modulus_length: 0u64, crv: .Some("P-521") })?
+        kt_assert_round_trip("ECDH-ES", GenerateKeyPairOptions { modulus_length: 0u64, crv: .Some("X25519") })?
+    }
+}
+
+test "raw_public_and_raw_seed_imports" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        // Ed25519 RFC 8032 test vector 1.
+        let ed_seed: Vec<u8> = kt_hex_vec("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?
+        let ed_pub: Vec<u8> = kt_hex_vec("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")?
+        let ed_priv_key: Key = import_raw_seed(ed_seed.view_of(), "Ed25519")?
+        let ed_pub_key: Key = import_raw_public(ed_pub.view_of(), "Ed25519", .None)?
+        assert calculate_jwk_thumbprint(export_jwk(ed_priv_key)?, .Sha256)? ==
+            calculate_jwk_thumbprint(export_jwk(ed_pub_key)?, .Sha256)?
+
+        // X25519 RFC 7748 vector.
+        let x_seed: Vec<u8> = kt_hex_vec("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")?
+        let x_pub: Vec<u8> = kt_hex_vec("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")?
+        let x_priv_key: Key = import_raw_seed(x_seed.view_of(), "X25519")?
+        let x_pub_key: Key = import_raw_public(x_pub.view_of(), "X25519", .None)?
+        assert calculate_jwk_thumbprint(export_jwk(x_priv_key)?, .Sha256)? ==
+            calculate_jwk_thumbprint(export_jwk(x_pub_key)?, .Sha256)?
+
+        // Uncompressed NIST EC points (0x04 || x || y) for P-256, P-384, P-521.
+        let p256_raw: Vec<u8> = kt_hex_vec("04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c37725811805271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3")?
+        let p256_key: Key = import_raw_public(p256_raw.view_of(), "ES256", .Some("P-256"))?
+        match p256_key.material {
+            .EcPublic { crv, x, y } => {
+                assert crv == .P256
+                assert x.len() == 32u64
+                assert y.len() == 32u64
+            },
+            _ => assert false,
+        }
+
+        let p384_raw: Vec<u8> = kt_hex_vec("0491b006a2cd4dcf4ddbfcb434ce44ae3f4c13e9e39396a0a29e5b1fa29bb62533a21d067842e10144d145efc1b5999e60c0ca66aea9e3e47d02e9f6463423ddb90e0ef66d38da01b1acd84d585eddc9672a61de02e250bbc051ada07874a6c9a0")?
+        let p384_key: Key = import_raw_public(p384_raw.view_of(), "ES384", .None)?
+        match p384_key.material {
+            .EcPublic { crv, x, y } => {
+                assert crv == .P384
+                assert x.len() == 48u64
+                assert y.len() == 48u64
+            },
+            _ => assert false,
+        }
+
+        let p521_raw: Vec<u8> = kt_hex_vec("0400503e09e96cf53ad26fbcfb1dfecfd2cb16b1eb72509947f59274f9830952f300c9e0fb20844338fcf37ae1f4c85d1ace6fa53fc969fbacc994e95c83df0a6aacb300a787d26bf59696d1e7883b144756f3807f5e4ef456cc4dc838a73086855883823af373d32fc60af6909168d574877e1787d071caa7435d44e1d2cadc91682974c3")?
+        let p521_key: Key = import_raw_public(p521_raw.view_of(), "ECDH-ES", .Some("P-521"))?
+        match p521_key.material {
+            .EcPublic { crv, x, y } => {
+                assert crv == .P521
+                assert x.len() == 66u64
+                assert y.len() == 66u64
+            },
+            _ => assert false,
+        }
+
+        // Compressed EC point and wrong raw seed length must be rejected.
+        let compressed: [u8; 33] = [0x02u8; 33]
+        let comp_failed: bool = try {
+            let _ = import_raw_public(compressed, "ES256", .Some("P-256"))?
+            false
+        } catch {
+            e => {
+                assert e.code == .JwkInvalid
+                true
+            },
+        }
+        assert comp_failed
+
+        let bad_seed: [u8; 31] = [1u8; 31]
+        let seed_failed: bool = try {
+            let _ = import_raw_seed(bad_seed, "Ed25519")?
+            false
+        } catch {
+            e => {
+                assert e.code == .JwkInvalid
+                true
+            },
+        }
+        assert seed_failed
+    }
+}
+
+test "x509_import_and_strict_pem_der_rejections" {
+    let rsa_key: Key = import_x509(KT_RSA_CERT_PEM, "RS256")?
+    assert export_spki(rsa_key)? == KT_RSA_SPKI_PEM
+
+    let ec_key: Key = import_x509(KT_EC_CERT_PEM, "ES256")?
+    assert export_spki(ec_key)? == KT_EC_SPKI_PEM
+
+    // Wrong PEM labels must be rejected.
+    kt_assert_import_x509_fails(KT_RSA_SPKI_PEM, "RS256")
+    kt_assert_import_spki_fails(KT_RSA_CERT_PEM, "RS256")
+    kt_assert_import_spki_fails(
+        "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+        "RS256",
+    )
+
+    // Trailing garbage after PEM END banner must be rejected.
+    let trailing_pem: str = KT_EC_SPKI_PEM.clone()
+    trailing_pem.push("garbage\n")
+    kt_assert_import_spki_fails(trailing_pem, "ES256")
+
+    // Indefinite-length DER sequence (30 80 00 00) wrapped as PUBLIC KEY must fail.
+    let indef_pem: str = "-----BEGIN PUBLIC KEY-----\nMIAAAA==\n-----END PUBLIC KEY-----\n"
+    kt_assert_import_spki_fails(indef_pem, "ES256")
+
+    // Non-minimal length encoding (30 81 00 = SEQUENCE of length 0 in long form).
+    let non_min_pem: str = "-----BEGIN PUBLIC KEY-----\nMIEA\n-----END PUBLIC KEY-----\n"
+    kt_assert_import_spki_fails(non_min_pem, "ES256")
+
+    // Valid EC SPKI with a single trailing garbage byte appended.
+    let ec_spki_der: Vec<u8> = pem_decode(KT_EC_SPKI_PEM, "PUBLIC KEY")?
+    let with_trailing: Vec<u8> = ec_spki_der.clone()
+    with_trailing.push(0x00u8)
+    kt_assert_import_spki_fails(pem_encode("PUBLIC KEY", with_trailing.view_of()), "ES256")
+
+    // Certificate with trailing garbage byte inside DER must be rejected.
+    let cert_der: Vec<u8> = pem_decode(KT_EC_CERT_PEM, "CERTIFICATE")?
+    let bad_cert_der: Vec<u8> = cert_der.clone()
+    bad_cert_der.push(0x00u8)
+    kt_assert_import_x509_fails(pem_encode("CERTIFICATE", bad_cert_der.view_of()), "ES256")
+
+    // Direct DER checks for strict non-minimal INTEGER and indefinite length.
+    let bad_int_der: [u8; 4] = [0x02u8, 0x02u8, 0x00u8, 0x01u8]
+    let cur_int: DerCursor = DerCursor { pos: 0u64, end: 4u64 }
+    let int_failed: bool = try {
+        let _ = der_read_uint_bytes(bad_int_der, mut cur_int)?
+        false
+    } catch {
+        e => {
+            assert e.code == .JwkInvalid
+            true
+        },
+    }
+    assert int_failed
+
+    let indef_der: [u8; 4] = [0x30u8, 0x80u8, 0x00u8, 0x00u8]
+    let cur_indef: DerCursor = DerCursor { pos: 0u64, end: 4u64 }
+    let indef_failed: bool = try {
+        let _ = der_read_tlv(indef_der, mut cur_indef)?
+        false
+    } catch {
+        e => {
+            assert e.code == .JwkInvalid
+            true
+        },
+    }
+    assert indef_failed
+}
+
+test "generate_secret_exact_lengths" {
+    provide { std.sys.Host } {
+        kt_assert_secret_len("HS256", 32u64)?
+        kt_assert_secret_len("HS384", 48u64)?
+        kt_assert_secret_len("HS512", 64u64)?
+        kt_assert_secret_len("A128KW", 16u64)?
+        kt_assert_secret_len("A192KW", 24u64)?
+        kt_assert_secret_len("A256KW", 32u64)?
+        kt_assert_secret_len("A128GCMKW", 16u64)?
+        kt_assert_secret_len("A192GCMKW", 24u64)?
+        kt_assert_secret_len("A256GCMKW", 32u64)?
+        kt_assert_secret_len("A128CBC-HS256", 32u64)?
+        kt_assert_secret_len("A192CBC-HS384", 48u64)?
+        kt_assert_secret_len("A256CBC-HS512", 64u64)?
+        kt_assert_secret_len("A128GCM", 16u64)?
+        kt_assert_secret_len("A192GCM", 24u64)?
+        kt_assert_secret_len("A256GCM", 32u64)?
+
+        let unknown_failed: bool = try {
+            let _ = generate_secret("BOGUS")?
+            false
+        } catch {
+            e => {
+                assert e.code == .NotSupported
+                true
+            },
+        }
+        assert unknown_failed
+    }
+}
+
+test "key_constructors_and_invalid_curve_or_rsa_rejections" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        // key_from_secret wraps raw bytes without leaking metadata.
+        let secret_bytes: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+        let sk: Key = key_from_secret(secret_bytes)
+        match sk.material {
+            .Symmetric { bytes } => assert ct_eq_bytes(bytes.view_of(), secret_bytes),
+            _ => assert false,
+        }
+        assert sk.kid.is_none()
+
+        // key_from_rsa_public_components accepts 2048-bit modulus and rejects 1024-bit.
+        let rsa_pub_from_x509: Key = import_x509(KT_RSA_CERT_PEM, "RS256")?
+        match rsa_pub_from_x509.material {
+            .RsaPublic { key } => {
+                let rebuilt: Key = key_from_rsa_public_components(key.n.view_of(), key.e.view_of())?
+                assert export_spki(rebuilt)? == KT_RSA_SPKI_PEM
+            },
+            _ => assert false,
+        }
+
+        let small_n: [u8; 128] = [0xffu8; 128]
+        let e65537: [u8; 3] = [0x01u8, 0x00u8, 0x01u8]
+        let small_failed: bool = try {
+            let _ = key_from_rsa_public_components(small_n, e65537)?
+            false
+        } catch {
+            e => {
+                assert e.code == .JwkInvalid
+                true
+            },
+        }
+        assert small_failed
+
+        // Off-curve P-256 point rejected on JWK import.
+        let off_curve_jwk: str = "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU\",\"y\":\"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a1\"}"
+        kt_assert_import_jwk_fails(off_curve_jwk, .Some("ES256"))
+
+        // Point at infinity (0, 0) rejected on JWK import.
+        let inf_jwk: str = "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"y\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}"
+        kt_assert_import_jwk_fails(inf_jwk, .Some("ES256"))
+
+        // Off-curve P-256 point rejected on SPKI import (flip last byte of y in valid SPKI).
+        let ec_spki_der: Vec<u8> = pem_decode(KT_EC_SPKI_PEM, "PUBLIC KEY")?
+        let off_curve_der: Vec<u8> = ec_spki_der.clone()
+        let last: u64 = off_curve_der.len() - 1u64
+        off_curve_der[last] = off_curve_der[last] ^ 0x01u8
+        kt_assert_import_spki_fails(pem_encode("PUBLIC KEY", off_curve_der.view_of()), "ES256")
+
+        // Mismatched algorithm vs JWK curve rejected.
+        let valid_ec_jwk: str = "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU\",\"y\":\"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0\"}"
+        kt_assert_import_jwk_fails(valid_ec_jwk, .Some("ES384"))
+
+        // Partial RSA private JWK (has p without d) rejected.
+        let partial_rsa: str = "{\"kty\":\"RSA\",\"n\":\"0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw\",\"e\":\"AQAB\",\"p\":\"AA\"}"
+        kt_assert_import_jwk_fails(partial_rsa, .Some("RS256"))
+
+        // Mismatched OKP d vs x rejected.
+        let bad_okp: str = "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\",\"d\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}"
+        kt_assert_import_jwk_fails(bad_okp, .Some("Ed25519"))
+
+        // Wrong PEM label (CERTIFICATE) passed to import_pkcs8 rejected.
+        let cert_as_pkcs8_failed: bool = try {
+            let _ = import_pkcs8(KT_EC_CERT_PEM, "ES256")?
+            false
+        } catch {
+            e => {
+                assert e.code == .JwkInvalid
+                true
+            },
+        }
+        assert cert_as_pkcs8_failed
+    }
+}
