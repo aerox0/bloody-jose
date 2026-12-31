@@ -1,0 +1,161 @@
+namespace bloody_jose
+
+priv fn raw_be_bit_len(bytes: [u8]) -> u64 {
+    let start: u64 = 0u64
+    while start < bytes.len() && bytes[start] == 0u8 {
+        start += 1u64
+    }
+    if start == bytes.len() {
+        return 0u64
+    }
+    let msb: u8 = bytes[start]
+    let top_bits: u64 = 0u64
+    let v: u8 = msb
+    while v > 0u8 {
+        top_bits += 1u64
+        v = v >> 1u8
+    }
+    (bytes.len() - start - 1u64) * 8u64 + top_bits
+}
+
+/// Computes a modern cryptographic digest (`"SHA-256"`, `"SHA-384"`, or `"SHA-512"`).
+///
+/// Rejects `"SHA-1"` and unknown hash names with `JoseErrorCode.NotSupported`.
+pub fn raw_hash_bytes(hash_name: str, data: [u8]) -> Vec<u8> fails { JoseError } {
+    match hash_name {
+        "SHA-256" => {
+            let digest: [u8; 32] = std.crypto.sha256(data)
+            let out: Vec<u8> = Vec.with_capacity<u8>(32u64)
+            out.push_bytes(digest)
+            out
+        },
+        "SHA-384" => {
+            let digest: [u8; 48] = std.crypto.sha384(data)
+            let out: Vec<u8> = Vec.with_capacity<u8>(48u64)
+            out.push_bytes(digest)
+            out
+        },
+        "SHA-512" => {
+            let digest: [u8; 64] = std.crypto.sha512(data)
+            let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
+            out.push_bytes(digest)
+            out
+        },
+        _ => fail JoseError.new(.NotSupported, "unsupported hash algorithm"),
+    }
+}
+
+/// Verifies a modern RSA signature (`RS256/384/512` or `PS256/384/512`).
+///
+/// Strictly rejects SHA-1, non-RSA algorithms, non-public keys, and RSA moduli
+/// smaller than `MIN_RSA_MODULUS_BITS` (2048 bits), failing closed to `false`.
+pub fn raw_verify_rsa(
+    alg: str,
+    key: Key,
+    message: [u8],
+    signature: [u8],
+) -> bool needs { JoseCrypto } {
+    let pub_key: RsaRawPublic = match key.material {
+        .RsaPublic { key: pk } => pk,
+        _ => return false,
+    }
+    if raw_be_bit_len(pub_key.n.view_of()) < MIN_RSA_MODULUS_BITS {
+        return false
+    }
+    match alg {
+        "RS256" => JoseCrypto.rsa_verify_pkcs1(pub_key, .Sha256, message, signature),
+        "RS384" => JoseCrypto.rsa_verify_pkcs1(pub_key, .Sha384, message, signature),
+        "RS512" => JoseCrypto.rsa_verify_pkcs1(pub_key, .Sha512, message, signature),
+        "PS256" => JoseCrypto.rsa_verify_pss(pub_key, .Sha256, message, signature),
+        "PS384" => JoseCrypto.rsa_verify_pss(pub_key, .Sha384, message, signature),
+        "PS512" => JoseCrypto.rsa_verify_pss(pub_key, .Sha512, message, signature),
+        _ => false,
+    }
+}
+
+/// Verifies an ECDSA signature (`ES256`, `ES384`, or `ES512`) in fixed-width `r || s` format.
+///
+/// Fails closed to `false` on unsupported algorithms, mismatched curves, or non-public keys.
+pub fn raw_verify_ec(
+    alg: str,
+    key: Key,
+    message: [u8],
+    signature: [u8],
+) -> bool needs { JoseCrypto } {
+    let (expected_crv, hash) = match alg {
+        "ES256" => (EcCurve.P256, HashAlg.Sha256),
+        "ES384" => (EcCurve.P384, HashAlg.Sha384),
+        "ES512" => (EcCurve.P521, HashAlg.Sha512),
+        _ => return false,
+    }
+    match key.material {
+        .EcPublic { crv, x, y } => {
+            if crv != expected_crv {
+                return false
+            }
+            JoseCrypto.ec_verify(crv, x.view_of(), y.view_of(), hash, message, signature)
+        },
+        _ => false,
+    }
+}
+
+/// Signs `message` with an EC P-256 private key using `ES256` (fixed-width 64-byte `r || s`).
+///
+/// Requires only `JoseCrypto`; concrete providers supply their own randomness source.
+pub fn raw_sign_es256(
+    key: Key,
+    message: [u8],
+) -> Vec<u8> needs { JoseCrypto } fails { JoseError } {
+    let priv_d: Vec<u8> = match key.material {
+        .EcPrivate { crv: .P256, d, .. } => d,
+        _ => fail JoseError.new(.JwkInvalid, "expected P-256 EC private key"),
+    }
+    JoseCrypto.ec_sign(.P256, priv_d.view_of(), .Sha256, message)?
+}
+
+/// Verifies an RFC 8032 Ed25519 signature, failing closed to `false`.
+pub fn raw_verify_ed25519(
+    key: Key,
+    message: [u8],
+    signature: [u8],
+) -> bool needs { JoseCrypto } {
+    let pub_x: [u8; 32] = match key.material {
+        .OkpPublic { crv: .Ed25519, x } => x,
+        _ => return false,
+    }
+    if signature.len() != 64u64 {
+        return false
+    }
+    let sig64: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 64u64 {
+        sig64[i] = signature[i]
+        i += 1u64
+    }
+    JoseCrypto.ed25519_verify(pub_x, message, sig64)
+}
+
+/// Extracts the big-endian P-256 affine coordinates `(x, y)` from a public or private EC key.
+///
+/// Returns `.None` for non-P-256 keys, non-EC keys, or malformed coordinate lengths.
+pub fn raw_ec_p256_xy(key: Key) -> Option<(Vec<u8>, Vec<u8>)> {
+    match key.material {
+        .EcPublic { crv: .P256, x, y } | .EcPrivate { crv: .P256, x, y, .. } => {
+            if x.len() != 32u64 || y.len() != 32u64 {
+                return .None
+            }
+            .Some((x.clone(), y.clone()))
+        },
+        _ => .None,
+    }
+}
+
+/// Decrypts AES-128/192/256-CBC ciphertext with optional constant-time PKCS#7 unpadding.
+pub fn raw_aes_cbc_decrypt(
+    key: [u8],
+    iv: [u8; 16],
+    ciphertext: [u8],
+    pkcs7_unpad: bool,
+) -> Vec<u8> needs { JoseCrypto } fails { JoseError } {
+    JoseCrypto.aes_cbc_decrypt_raw(key, iv, ciphertext, pkcs7_unpad)?
+}

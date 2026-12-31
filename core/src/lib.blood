@@ -1,4 +1,121 @@
+//! Pure-Blood JOSE (`RFC 7515`–`7519`, `RFC 7638`, `RFC 7797`, `RFC 8037`, `RFC 9278`)
+//! implementation aligned with `panva/jose` v6.3.1.
+//!
+//! All modules in `core/src/` share `namespace bloody_jose`, exposing:
+//! - **Keys & Thumbprints**: `Key`, `KeyMaterial`, `KeyPair`, `GenerateKeyPairOptions`,
+//!   `ThumbprintDigest`, `key_from_secret`, `key_from_rsa_public_components`,
+//!   `import_jwk`/`export_jwk`, `import_spki`/`export_spki`, `import_pkcs8`/`export_pkcs8`,
+//!   `import_x509`, `import_raw_public`, `import_raw_seed`, `generate_key_pair`,
+//!   `generate_secret`, `calculate_jwk_thumbprint`, `calculate_jwk_thumbprint_uri`.
+//! - **JWS**: `JwsHeader`, `SignOptions`, `VerifyOptions`, `VerifyResult`, `FlattenedJws`,
+//!   `GeneralJws`, `GeneralJwsSignature`, `GeneralSignSignature`, `compact_sign`,
+//!   `compact_verify`, `compact_verify_detached`, `flattened_sign`, `flattened_verify`,
+//!   `flattened_verify_detached`, `general_sign`, `general_verify`,
+//!   `general_verify_detached`.
+//! - **JWE**: `JweHeader`, `EncryptOptions`, `DecryptOptions`, `DecryptResult`,
+//!   `FlattenedJwe`, `GeneralJwe`, `GeneralJweRecipient`, `GeneralEncryptRecipient`,
+//!   `compact_encrypt`, `compact_decrypt`, `flattened_encrypt`, `flattened_decrypt`,
+//!   `general_encrypt`, `general_decrypt`.
+//! - **JWT**: `SignJwt`, `EncryptJwt`, `UnsecuredJwt`, `JwtVerifyOptions`,
+//!   `JwtVerifyResult`, `JwtDecryptOptions`, `JwtDecryptResult`, `jwt_verify`,
+//!   `jwt_decrypt`, `decode_jwt`, `decode_protected_header`, `parse_duration_seconds`.
+//! - **JWKS**: `JoseHeader`, `LocalJwkSet`, `create_local_jwk_set`, `embedded_jwk`,
+//!   `RemoteJwkSet`, `RemoteJwkSetOptions`, `ExportedJwksCache`, `create_remote_jwk_set`,
+//!   `JwksFetcher`, `JwksFetchResponse`, `KeyProvider`, and `*_jwks` / `*_embedded` /
+//!   `*_remote` / `*_with_provider` verification and decryption helpers.
+//! - **Raw Crypto Helpers**: `raw_hash_bytes`, `raw_verify_rsa`, `raw_verify_ec`,
+//!   `raw_sign_es256`, `raw_verify_ed25519`, `raw_ec_p256_xy`, `raw_aes_cbc_decrypt`.
+//! - **Encoding, DEFLATE, Errors & Limits**: `b64url_encode`, `b64url_decode`,
+//!   `json_parse_object_strict`, `json_check_no_duplicate_keys`, `ct_eq_bytes`,
+//!   `inflate_raw`, `deflate_raw`, `JoseError`, `JoseErrorCode`, `JoseCrypto`, `PureCrypto`,
+//!   and security bound constants (`MAX_*`, `DEFAULT_*`, `MIN_RSA_MODULUS_BITS`).
+//!
+//! Static effect isolation ensures offline verification never requires `JwksFetcher` or
+//! `std.sys.Random`; remote HTTP/TLS fetching lives separately in `bloody_jose_http`.
 namespace bloody_jose
 
 /// Semantic version of the `bloody_jose` library package.
 pub const VERSION: str = "0.1.0"
+
+/// JWS HMAC using SHA-256 (`HS256`, RFC 7518 §3.2).
+pub const ALG_HS256: str = "HS256"
+/// JWS HMAC using SHA-384 (`HS384`, RFC 7518 §3.2).
+pub const ALG_HS384: str = "HS384"
+/// JWS HMAC using SHA-512 (`HS512`, RFC 7518 §3.2).
+pub const ALG_HS512: str = "HS512"
+
+/// JWS RSASSA-PKCS1-v1_5 using SHA-256 (`RS256`, RFC 7518 §3.3).
+pub const ALG_RS256: str = "RS256"
+/// JWS RSASSA-PKCS1-v1_5 using SHA-384 (`RS384`, RFC 7518 §3.3).
+pub const ALG_RS384: str = "RS384"
+/// JWS RSASSA-PKCS1-v1_5 using SHA-512 (`RS512`, RFC 7518 §3.3).
+pub const ALG_RS512: str = "RS512"
+
+/// JWS RSASSA-PSS using SHA-256 and MGF1-SHA-256 (`PS256`, RFC 7518 §3.5).
+pub const ALG_PS256: str = "PS256"
+/// JWS RSASSA-PSS using SHA-384 and MGF1-SHA-384 (`PS384`, RFC 7518 §3.5).
+pub const ALG_PS384: str = "PS384"
+/// JWS RSASSA-PSS using SHA-512 and MGF1-SHA-512 (`PS512`, RFC 7518 §3.5).
+pub const ALG_PS512: str = "PS512"
+
+/// JWS ECDSA using P-256 and SHA-256 (`ES256`, RFC 7518 §3.4).
+pub const ALG_ES256: str = "ES256"
+/// JWS ECDSA using P-384 and SHA-384 (`ES384`, RFC 7518 §3.4).
+pub const ALG_ES384: str = "ES384"
+/// JWS ECDSA using P-521 and SHA-512 (`ES512`, RFC 7518 §3.4).
+pub const ALG_ES512: str = "ES512"
+
+/// JWS EdDSA signature algorithm (`EdDSA`, RFC 8037).
+pub const ALG_EDDSA: str = "EdDSA"
+/// JWS fully-specified Ed25519 signature algorithm (`Ed25519`, RFC 9864).
+pub const ALG_ED25519: str = "Ed25519"
+
+/// JWE direct encryption with a shared symmetric key (`dir`, RFC 7518 §4.5).
+pub const JWE_ALG_DIR: str = "dir"
+/// JWE AES-128 Key Wrap (`A128KW`, RFC 7518 §4.4).
+pub const JWE_ALG_A128KW: str = "A128KW"
+/// JWE AES-192 Key Wrap (`A192KW`, RFC 7518 §4.4).
+pub const JWE_ALG_A192KW: str = "A192KW"
+/// JWE AES-256 Key Wrap (`A256KW`, RFC 7518 §4.4).
+pub const JWE_ALG_A256KW: str = "A256KW"
+/// JWE AES-128-GCM Key Wrap (`A128GCMKW`, RFC 7518 §4.7).
+pub const JWE_ALG_A128GCMKW: str = "A128GCMKW"
+/// JWE AES-192-GCM Key Wrap (`A192GCMKW`, RFC 7518 §4.7).
+pub const JWE_ALG_A192GCMKW: str = "A192GCMKW"
+/// JWE AES-256-GCM Key Wrap (`A256GCMKW`, RFC 7518 §4.7).
+pub const JWE_ALG_A256GCMKW: str = "A256GCMKW"
+/// JWE ECDH-ES direct key agreement (`ECDH-ES`, RFC 7518 §4.6).
+pub const JWE_ALG_ECDH_ES: str = "ECDH-ES"
+/// JWE ECDH-ES key agreement with AES-128 Key Wrap (`ECDH-ES+A128KW`, RFC 7518 §4.6).
+pub const JWE_ALG_ECDH_ES_A128KW: str = "ECDH-ES+A128KW"
+/// JWE ECDH-ES key agreement with AES-192 Key Wrap (`ECDH-ES+A192KW`, RFC 7518 §4.6).
+pub const JWE_ALG_ECDH_ES_A192KW: str = "ECDH-ES+A192KW"
+/// JWE ECDH-ES key agreement with AES-256 Key Wrap (`ECDH-ES+A256KW`, RFC 7518 §4.6).
+pub const JWE_ALG_ECDH_ES_A256KW: str = "ECDH-ES+A256KW"
+/// JWE RSAES-OAEP with SHA-1 and MGF1-SHA-1 (`RSA-OAEP`, RFC 7518 §4.3).
+pub const JWE_ALG_RSA_OAEP: str = "RSA-OAEP"
+/// JWE RSAES-OAEP with SHA-256 and MGF1-SHA-256 (`RSA-OAEP-256`, RFC 7518 §4.3).
+pub const JWE_ALG_RSA_OAEP_256: str = "RSA-OAEP-256"
+/// JWE RSAES-OAEP with SHA-384 and MGF1-SHA-384 (`RSA-OAEP-384`, RFC 7518 §4.3).
+pub const JWE_ALG_RSA_OAEP_384: str = "RSA-OAEP-384"
+/// JWE RSAES-OAEP with SHA-512 and MGF1-SHA-512 (`RSA-OAEP-512`, RFC 7518 §4.3).
+pub const JWE_ALG_RSA_OAEP_512: str = "RSA-OAEP-512"
+/// JWE PBES2 with HMAC-SHA-256 and AES-128 Key Wrap (`PBES2-HS256+A128KW`, RFC 7518 §4.8).
+pub const JWE_ALG_PBES2_HS256_A128KW: str = "PBES2-HS256+A128KW"
+/// JWE PBES2 with HMAC-SHA-384 and AES-192 Key Wrap (`PBES2-HS384+A192KW`, RFC 7518 §4.8).
+pub const JWE_ALG_PBES2_HS384_A192KW: str = "PBES2-HS384+A192KW"
+/// JWE PBES2 with HMAC-SHA-512 and AES-256 Key Wrap (`PBES2-HS512+A256KW`, RFC 7518 §4.8).
+pub const JWE_ALG_PBES2_HS512_A256KW: str = "PBES2-HS512+A256KW"
+
+/// JWE AES-128-CBC with HMAC-SHA-256 (`A128CBC-HS256`, RFC 7518 §5.2).
+pub const JWE_ENC_A128CBC_HS256: str = "A128CBC-HS256"
+/// JWE AES-192-CBC with HMAC-SHA-384 (`A192CBC-HS384`, RFC 7518 §5.2).
+pub const JWE_ENC_A192CBC_HS384: str = "A192CBC-HS384"
+/// JWE AES-256-CBC with HMAC-SHA-512 (`A256CBC-HS512`, RFC 7518 §5.2).
+pub const JWE_ENC_A256CBC_HS512: str = "A256CBC-HS512"
+/// JWE AES-128-GCM (`A128GCM`, RFC 7518 §5.3).
+pub const JWE_ENC_A128GCM: str = "A128GCM"
+/// JWE AES-192-GCM (`A192GCM`, RFC 7518 §5.3).
+pub const JWE_ENC_A192GCM: str = "A192GCM"
+/// JWE AES-256-GCM (`A256GCM`, RFC 7518 §5.3).
+pub const JWE_ENC_A256GCM: str = "A256GCM"

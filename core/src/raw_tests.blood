@@ -1,0 +1,431 @@
+namespace bloody_jose
+
+priv fn rt_sign_es256_no_random(
+    key: Key,
+    message: [u8],
+) -> Vec<u8> needs { JoseCrypto } fails { JoseError } {
+    raw_sign_es256(key, message)?
+}
+
+priv fn rt_assert_hash_fails(hash_name: str, data: [u8], expected: JoseErrorCode) {
+    let failed: bool = try {
+        let _ = raw_hash_bytes(hash_name, data)?
+        false
+    } catch {
+        e => {
+            assert e.code == expected
+            true
+        },
+    }
+    assert failed
+}
+
+priv fn rt_assert_sign_fails(key: Key, message: [u8], expected: JoseErrorCode) needs { JoseCrypto } {
+    let failed: bool = try {
+        let _ = raw_sign_es256(key, message)?
+        false
+    } catch {
+        e => {
+            assert e.code == expected
+            true
+        },
+    }
+    assert failed
+}
+
+priv fn rt_assert_cbc_fails(
+    key: [u8],
+    iv: [u8; 16],
+    cipher: [u8],
+    pkcs7_unpad: bool,
+    expected: JoseErrorCode,
+) needs { JoseCrypto } {
+    let failed: bool = try {
+        let _ = raw_aes_cbc_decrypt(key, iv, cipher, pkcs7_unpad)?
+        false
+    } catch {
+        e => {
+            assert e.code == expected
+            true
+        },
+    }
+    assert failed
+}
+
+// Stub provider that always returns true for RSA verify so tests prove
+// `raw_verify_rsa` itself rejects weak keys (< 2048 bits) and SHA-1 algs.
+priv layer AlwaysTrueRsaVerify: JoseCrypto {
+    fn hmac(_hash: HashAlg, _key: [u8], _data: [u8]) -> Vec<u8> fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn pbkdf2(_hash: HashAlg, _password: [u8], _salt: [u8], _iterations: u32, _out_len: u64) -> Vec<u8> fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn aes_gcm_seal(_key: [u8], _nonce: [u8; 12], _aad: [u8], _plain: [u8]) -> (Vec<u8>, [u8; 16]) fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn aes_gcm_open(_key: [u8], _nonce: [u8; 12], _aad: [u8], _cipher: [u8], _tag: [u8; 16]) -> Vec<u8> fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn aes_cbc_hmac_encrypt(_enc: ContentEncAlg, _cek: [u8], _iv: [u8; 16], _aad: [u8], _plain: [u8]) -> (Vec<u8>, Vec<u8>) fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn aes_cbc_hmac_decrypt(_enc: ContentEncAlg, _cek: [u8], _iv: [u8; 16], _aad: [u8], _cipher: [u8], _tag: [u8]) -> Vec<u8> fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn aes_cbc_decrypt_raw(_key: [u8], _iv: [u8; 16], _cipher: [u8], _pkcs7_unpad: bool) -> Vec<u8> fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn aes_kw_wrap(_kek: [u8], _cek: [u8]) -> Vec<u8> fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn aes_kw_unwrap(_kek: [u8], _wrapped: [u8]) -> Vec<u8> fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn ed25519_public(_seed: [u8; 32]) -> [u8; 32] fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn ed25519_sign(_seed: [u8; 32], _msg: [u8]) -> [u8; 64] fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn ed25519_verify(_pub_key: [u8; 32], _msg: [u8], _sig: [u8; 64]) -> bool {
+        false
+    }
+    fn x25519_public(_scalar: [u8; 32]) -> [u8; 32] fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn x25519_ecdh(_scalar: [u8; 32], _peer_pub: [u8; 32]) -> [u8; 32] fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn ec_generate(_crv: EcCurve) -> EcRawKeyPair fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn ec_sign(_crv: EcCurve, _priv_d: [u8], _hash: HashAlg, _msg: [u8]) -> Vec<u8> fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn ec_verify(_crv: EcCurve, _pub_x: [u8], _pub_y: [u8], _hash: HashAlg, _msg: [u8], _sig: [u8]) -> bool {
+        false
+    }
+    fn ec_ecdh(_crv: EcCurve, _priv_d: [u8], _peer_x: [u8], _peer_y: [u8]) -> Vec<u8> fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn rsa_generate(_modulus_bits: u64) -> RsaRawKeyPair fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn rsa_sign_pkcs1(_priv_key: RsaRawPrivate, _hash: HashAlg, _msg: [u8]) -> Vec<u8> fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn rsa_verify_pkcs1(_pub_key: RsaRawPublic, _hash: HashAlg, _msg: [u8], _sig: [u8]) -> bool {
+        true
+    }
+    fn rsa_sign_pss(_priv_key: RsaRawPrivate, _hash: HashAlg, _msg: [u8]) -> Vec<u8> fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn rsa_verify_pss(_pub_key: RsaRawPublic, _hash: HashAlg, _msg: [u8], _sig: [u8]) -> bool {
+        true
+    }
+    fn rsa_oaep_encrypt(_pub_key: RsaRawPublic, _hash: HashAlg, _plain: [u8]) -> Vec<u8> fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn rsa_oaep_decrypt(_priv_key: RsaRawPrivate, _hash: HashAlg, _cipher: [u8]) -> Vec<u8> fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+}
+
+priv fn rt_make_rsa_pub_with_bits(byte_len: u64, msb: u8) -> Key {
+    let n: Vec<u8> = std.Vec.zeroed_u8(byte_len)
+    n[0u64] = msb
+    n[byte_len - 1u64] = 0x01u8
+    let e: Vec<u8> = [0x01u8, 0x00u8, 0x01u8]
+    Key {
+        material: .RsaPublic { key: RsaRawPublic { n: n, e: e } },
+        kid: .None,
+        alg: .None,
+        use_: .None,
+        key_ops: .None,
+        ext: .None,
+    }
+}
+
+test "raw_hash_bytes_kats_and_sha1_rejection" {
+    let empty: Vec<u8> = Vec.new<u8>()
+    let abc: Vec<u8> = std.bytes.of_str("abc")
+
+    assert std.enc.hex_str(raw_hash_bytes("SHA-256", empty.view_of())?.view_of()) ==
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert std.enc.hex_str(raw_hash_bytes("SHA-256", abc.view_of())?.view_of()) ==
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert std.enc.hex_str(raw_hash_bytes("SHA-384", empty.view_of())?.view_of()) ==
+        "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+    assert std.enc.hex_str(raw_hash_bytes("SHA-512", empty.view_of())?.view_of()) ==
+        "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+
+    rt_assert_hash_fails("SHA-1", abc.view_of(), .NotSupported)
+    rt_assert_hash_fails("MD5", abc.view_of(), .NotSupported)
+    rt_assert_hash_fails("sha-256", abc.view_of(), .NotSupported)
+    rt_assert_hash_fails("", abc.view_of(), .NotSupported)
+}
+
+test "raw_verify_rsa_modern_only_and_modulus_guard" {
+    provide { AlwaysTrueRsaVerify } {
+        let rsa1024: Key = rt_make_rsa_pub_with_bits(128u64, 0x80u8)
+        let rsa2047: Key = rt_make_rsa_pub_with_bits(256u64, 0x7fu8)
+        let rsa2048: Key = rt_make_rsa_pub_with_bits(256u64, 0x80u8)
+        let msg: Vec<u8> = std.bytes.of_str("rsa-guard-test")
+        let sig: Vec<u8> = std.Vec.zeroed_u8(256u64)
+
+        // Weak moduli must fail closed even when the backend would return true.
+        assert !raw_verify_rsa(ALG_RS256, rsa1024, msg.view_of(), sig.view_of())
+        assert !raw_verify_rsa(ALG_PS256, rsa1024, msg.view_of(), sig.view_of())
+        assert !raw_verify_rsa(ALG_RS256, rsa2047, msg.view_of(), sig.view_of())
+
+        // Leading zero bytes must not inflate apparent bit length.
+        let padded_n: Vec<u8> = std.Vec.zeroed_u8(256u64)
+        padded_n[128u64] = 0x80u8
+        padded_n[255u64] = 0x01u8
+        let padded_1024: Key = Key {
+            material: .RsaPublic { key: RsaRawPublic { n: padded_n, e: [0x01u8, 0x00u8, 0x01u8] } },
+            kid: .None,
+            alg: .None,
+            use_: .None,
+            key_ops: .None,
+            ext: .None,
+        }
+        assert !raw_verify_rsa(ALG_RS256, padded_1024, msg.view_of(), sig.view_of())
+
+        // SHA-1 and non-RSA algs must fail closed even when the backend would return true.
+        assert !raw_verify_rsa("RS1", rsa2048, msg.view_of(), sig.view_of())
+        assert !raw_verify_rsa("PS1", rsa2048, msg.view_of(), sig.view_of())
+        assert !raw_verify_rsa("SHA-1", rsa2048, msg.view_of(), sig.view_of())
+        assert !raw_verify_rsa(ALG_HS256, rsa2048, msg.view_of(), sig.view_of())
+
+        // Valid 2048-bit modulus delegates to the backend for all 6 modern RSA algs.
+        assert raw_verify_rsa(ALG_RS256, rsa2048, msg.view_of(), sig.view_of())
+        assert raw_verify_rsa(ALG_RS384, rsa2048, msg.view_of(), sig.view_of())
+        assert raw_verify_rsa(ALG_RS512, rsa2048, msg.view_of(), sig.view_of())
+        assert raw_verify_rsa(ALG_PS256, rsa2048, msg.view_of(), sig.view_of())
+        assert raw_verify_rsa(ALG_PS384, rsa2048, msg.view_of(), sig.view_of())
+        assert raw_verify_rsa(ALG_PS512, rsa2048, msg.view_of(), sig.view_of())
+    }
+
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Live } {
+        let kp: KeyPair = generate_key_pair(
+            ALG_RS256,
+            GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None },
+        )?
+        let priv_raw: RsaRawPrivate = match kp.private_key.material {
+            .RsaPrivate { key } => key.clone(),
+            _ => {
+                assert false
+                return
+            },
+        }
+        let msg: Vec<u8> = std.bytes.of_str("bloody-jose-raw-rsa")
+        let bad_msg: Vec<u8> = std.bytes.of_str("bloody-jose-raw-rsb")
+
+        let rs_algs: [(str, HashAlg)] = [
+            (ALG_RS256, .Sha256),
+            (ALG_RS384, .Sha384),
+            (ALG_RS512, .Sha512),
+        ]
+        let i: u64 = 0u64
+        while i < rs_algs.len() {
+            let (alg, hash) = rs_algs[i]
+            let sig: Vec<u8> = JoseCrypto.rsa_sign_pkcs1(priv_raw, hash, msg.view_of())?
+            assert raw_verify_rsa(alg, kp.public_key, msg.view_of(), sig.view_of())
+            assert !raw_verify_rsa(alg, kp.public_key, bad_msg.view_of(), sig.view_of())
+            let tampered: Vec<u8> = sig.clone()
+            tampered[0u64] = tampered[0u64] ^ 0x01u8
+            assert !raw_verify_rsa(alg, kp.public_key, msg.view_of(), tampered.view_of())
+            i += 1u64
+        }
+
+        let ps_algs: [(str, HashAlg)] = [
+            (ALG_PS256, .Sha256),
+            (ALG_PS384, .Sha384),
+            (ALG_PS512, .Sha512),
+        ]
+        let j: u64 = 0u64
+        while j < ps_algs.len() {
+            let (alg, hash) = ps_algs[j]
+            let sig: Vec<u8> = JoseCrypto.rsa_sign_pss(priv_raw, hash, msg.view_of())?
+            assert raw_verify_rsa(alg, kp.public_key, msg.view_of(), sig.view_of())
+            assert !raw_verify_rsa(alg, kp.public_key, bad_msg.view_of(), sig.view_of())
+            j += 1u64
+        }
+
+        // Private key / non-RSA key must not pass raw_verify_rsa.
+        let sig256: Vec<u8> = JoseCrypto.rsa_sign_pkcs1(priv_raw, .Sha256, msg.view_of())?
+        assert !raw_verify_rsa(ALG_RS256, kp.private_key, msg.view_of(), sig256.view_of())
+        let sym: Key = generate_secret(ALG_HS256)?
+        assert !raw_verify_rsa(ALG_RS256, sym, msg.view_of(), sig256.view_of())
+    }
+}
+
+test "raw_ec_sign_verify_and_p256_xy" {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Live } {
+        let p256: KeyPair = generate_key_pair(ALG_ES256, GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None })?
+        let p384: KeyPair = generate_key_pair(ALG_ES384, GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None })?
+        let p521: KeyPair = generate_key_pair(ALG_ES512, GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None })?
+        let sym: Key = generate_secret(ALG_HS256)?
+        let msg: Vec<u8> = std.bytes.of_str("bloody-jose-raw-ec")
+        let bad_msg: Vec<u8> = std.bytes.of_str("bloody-jose-raw-ed")
+
+        // ES256 sign (no per-op Random effect) + verify
+        let sig256: Vec<u8> = rt_sign_es256_no_random(p256.private_key, msg.view_of())?
+        assert sig256.len() == 64u64
+        assert raw_verify_ec(ALG_ES256, p256.public_key, msg.view_of(), sig256.view_of())
+        assert !raw_verify_ec(ALG_ES256, p256.public_key, bad_msg.view_of(), sig256.view_of())
+        let tampered256: Vec<u8> = sig256.clone()
+        tampered256[10u64] = tampered256[10u64] ^ 0x80u8
+        assert !raw_verify_ec(ALG_ES256, p256.public_key, msg.view_of(), tampered256.view_of())
+
+        // Wrong curve / wrong key type / unsupported alg
+        assert !raw_verify_ec(ALG_ES256, p384.public_key, msg.view_of(), sig256.view_of())
+        assert !raw_verify_ec("ES256K", p256.public_key, msg.view_of(), sig256.view_of())
+        assert !raw_verify_ec(ALG_ES256, p256.private_key, msg.view_of(), sig256.view_of())
+        rt_assert_sign_fails(p256.public_key, msg.view_of(), .JwkInvalid)
+        rt_assert_sign_fails(p384.private_key, msg.view_of(), .JwkInvalid)
+        rt_assert_sign_fails(sym, msg.view_of(), .JwkInvalid)
+
+        // ES384 & ES512 verify
+        let d384: Vec<u8> = match p384.private_key.material {
+            .EcPrivate { d, .. } => d.clone(),
+            _ => {
+                assert false
+                return
+            },
+        }
+        let sig384: Vec<u8> = JoseCrypto.ec_sign(.P384, d384.view_of(), .Sha384, msg.view_of())?
+        assert raw_verify_ec(ALG_ES384, p384.public_key, msg.view_of(), sig384.view_of())
+        assert !raw_verify_ec(ALG_ES384, p384.public_key, bad_msg.view_of(), sig384.view_of())
+
+        let d521: Vec<u8> = match p521.private_key.material {
+            .EcPrivate { d, .. } => d.clone(),
+            _ => {
+                assert false
+                return
+            },
+        }
+        let sig521: Vec<u8> = JoseCrypto.ec_sign(.P521, d521.view_of(), .Sha512, msg.view_of())?
+        assert raw_verify_ec(ALG_ES512, p521.public_key, msg.view_of(), sig521.view_of())
+        assert !raw_verify_ec(ALG_ES512, p521.public_key, bad_msg.view_of(), sig521.view_of())
+
+        // raw_ec_p256_xy
+        let pub_xy: Option<(Vec<u8>, Vec<u8>)> = raw_ec_p256_xy(p256.public_key)
+        let priv_xy: Option<(Vec<u8>, Vec<u8>)> = raw_ec_p256_xy(p256.private_key)
+        match (pub_xy, priv_xy) {
+            (.Some((px, py)), .Some((rx, ry))) => {
+                assert px.len() == 32u64
+                assert py.len() == 32u64
+                assert px == rx
+                assert py == ry
+            },
+            _ => assert false,
+        }
+        assert raw_ec_p256_xy(p384.private_key).is_none()
+        assert raw_ec_p256_xy(sym).is_none()
+    }
+}
+
+test "raw_verify_ed25519_and_aes_cbc_decrypt" {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Live } {
+        let ed: KeyPair = generate_key_pair(ALG_ED25519, GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None })?
+        let x25519: KeyPair = generate_key_pair("X25519", GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None })?
+        let msg: Vec<u8> = std.bytes.of_str("bloody-jose-raw-ed25519")
+        let bad_msg: Vec<u8> = std.bytes.of_str("bloody-jose-raw-ed25518")
+        let seed: [u8; 32] = match ed.private_key.material {
+            .OkpPrivate { d, .. } => d,
+            _ => {
+                assert false
+                return
+            },
+        }
+        let sig: [u8; 64] = JoseCrypto.ed25519_sign(seed, msg.view_of())?
+        assert raw_verify_ed25519(ed.public_key, msg.view_of(), sig)
+        assert !raw_verify_ed25519(ed.public_key, bad_msg.view_of(), sig)
+        assert !raw_verify_ed25519(ed.public_key, msg.view_of(), sig[0u64..63u64])
+        let bad_sig: [u8; 64] = sig
+        bad_sig[0u64] = bad_sig[0u64] ^ 0x01u8
+        assert !raw_verify_ed25519(ed.public_key, msg.view_of(), bad_sig)
+        assert !raw_verify_ed25519(x25519.public_key, msg.view_of(), sig)
+
+        // raw_aes_cbc_decrypt (unpadded & raw padded & invalid padding)
+        let cek: Vec<u8> = std.Vec.zeroed_u8(64u64)
+        let k: u64 = 0u64
+        while k < 64u64 {
+            cek[k] = (k + 1u64).to_u8()
+            k += 1u64
+        }
+        let iv: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+        let aad: Vec<u8> = std.bytes.of_str("aad")
+        let plain: Vec<u8> = std.bytes.of_str("hello-cbc-raw!")
+        let (cipher, _tag) = JoseCrypto.aes_cbc_hmac_encrypt(
+            .A256CbcHs512,
+            cek.view_of(),
+            iv,
+            aad.view_of(),
+            plain.view_of(),
+        )?
+        let enc_key: [u8] = cek[32u64..64u64]
+        let unpadded: Vec<u8> = raw_aes_cbc_decrypt(enc_key, iv, cipher.view_of(), true)?
+        assert unpadded == plain
+
+        // 14-byte plaintext -> 16-byte block with 2 bytes of PKCS#7 pad (0x02, 0x02).
+        let padded: Vec<u8> = raw_aes_cbc_decrypt(enc_key, iv, cipher.view_of(), false)?
+        assert padded.len() == 16u64
+        assert padded[14u64] == 2u8
+        assert padded[15u64] == 2u8
+
+        // Corrupt last byte of ciphertext -> invalid PKCS#7 padding on unpad.
+        let bad_cipher: Vec<u8> = cipher.clone()
+        bad_cipher[bad_cipher.len() - 1u64] = bad_cipher[bad_cipher.len() - 1u64] ^ 0xffu8
+        rt_assert_cbc_fails(enc_key, iv, bad_cipher.view_of(), true, .JweDecryptionFailed)
+
+        // Invalid key length fails.
+        let short_key: [u8; 15] = [0u8; 15]
+        rt_assert_cbc_fails(short_key, iv, cipher.view_of(), true, .JweDecryptionFailed)
+    }
+}
+
+test "lib_facade_algorithm_constants" {
+    assert VERSION == "0.1.0"
+    assert ALG_HS256 == "HS256"
+    assert ALG_HS384 == "HS384"
+    assert ALG_HS512 == "HS512"
+    assert ALG_RS256 == "RS256"
+    assert ALG_RS384 == "RS384"
+    assert ALG_RS512 == "RS512"
+    assert ALG_PS256 == "PS256"
+    assert ALG_PS384 == "PS384"
+    assert ALG_PS512 == "PS512"
+    assert ALG_ES256 == "ES256"
+    assert ALG_ES384 == "ES384"
+    assert ALG_ES512 == "ES512"
+    assert ALG_EDDSA == "EdDSA"
+    assert ALG_ED25519 == "Ed25519"
+    assert JWE_ALG_DIR == "dir"
+    assert JWE_ALG_A128KW == "A128KW"
+    assert JWE_ALG_A192KW == "A192KW"
+    assert JWE_ALG_A256KW == "A256KW"
+    assert JWE_ALG_A128GCMKW == "A128GCMKW"
+    assert JWE_ALG_A192GCMKW == "A192GCMKW"
+    assert JWE_ALG_A256GCMKW == "A256GCMKW"
+    assert JWE_ALG_ECDH_ES == "ECDH-ES"
+    assert JWE_ALG_ECDH_ES_A128KW == "ECDH-ES+A128KW"
+    assert JWE_ALG_ECDH_ES_A192KW == "ECDH-ES+A192KW"
+    assert JWE_ALG_ECDH_ES_A256KW == "ECDH-ES+A256KW"
+    assert JWE_ALG_RSA_OAEP == "RSA-OAEP"
+    assert JWE_ALG_RSA_OAEP_256 == "RSA-OAEP-256"
+    assert JWE_ALG_RSA_OAEP_384 == "RSA-OAEP-384"
+    assert JWE_ALG_RSA_OAEP_512 == "RSA-OAEP-512"
+    assert JWE_ALG_PBES2_HS256_A128KW == "PBES2-HS256+A128KW"
+    assert JWE_ALG_PBES2_HS384_A192KW == "PBES2-HS384+A192KW"
+    assert JWE_ALG_PBES2_HS512_A256KW == "PBES2-HS512+A256KW"
+    assert JWE_ENC_A128CBC_HS256 == "A128CBC-HS256"
+    assert JWE_ENC_A192CBC_HS384 == "A192CBC-HS384"
+    assert JWE_ENC_A256CBC_HS512 == "A256CBC-HS512"
+    assert JWE_ENC_A128GCM == "A128GCM"
+    assert JWE_ENC_A192GCM == "A192GCM"
+    assert JWE_ENC_A256GCM == "A256GCM"
+}
