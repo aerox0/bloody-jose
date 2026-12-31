@@ -991,16 +991,22 @@ priv fn sign_jws_core(
     (protected_b64, encoded_payload, sig_b64, b64)
 }
 
+priv fn max_raw_len_for_b64url(max_encoded_len: u64) -> u64 {
+    let q: u64 = max_encoded_len / 4u64
+    let r: u64 = max_encoded_len % 4u64
+    let extra: u64 = if r >= 2u64 { r - 1u64 } else { 0u64 }
+    q * 3u64 + extra
+}
+
 priv fn verify_jws_core(
-    protected_b64: Option<str>,
+    protected_b64: Option<view str>,
     parsed_protected: Option<JwsHeader>,
     header: Option<JwsHeader>,
-    payload_str: str,
+    payload_str: view str,
     detached_payload: Option<[u8]>,
-    sig_b64: str,
+    sig_b64: view str,
     key: Key,
     opts: VerifyOptions,
-    compact_signing_input: Option<[u8]>,
     is_compact: bool,
 ) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
     if protected_b64.is_none() && header.is_none() {
@@ -1009,9 +1015,29 @@ priv fn verify_jws_core(
             "Flattened JWS must have either of the \"protected\" or \"header\" members",
         )
     }
+    let prot_len: u64 = match protected_b64 {
+        .Some(s) => s.len,
+        .None => 0u64,
+    }
+    if prot_len > JWS_MAX_ENCODED_HEADER_BYTES || prot_len >= MAX_TOKEN_BYTES {
+        fail JoseError.new(.JwsInvalid, "JWS protected header exceeds maximum allowed size")
+    }
+    let after_prot: u64 = MAX_TOKEN_BYTES - prot_len - 1u64
+    if sig_b64.len > after_prot {
+        fail JoseError.new(.JwsInvalid, "JWS signature exceeds maximum allowed size")
+    }
+    match detached_payload {
+        .Some(raw) => if raw.len() > after_prot {
+            fail JoseError.new(.JwsInvalid, "JWS payload exceeds maximum allowed size")
+        },
+        .None => if payload_str.len > after_prot {
+            fail JoseError.new(.JwsInvalid, "JWS payload exceeds maximum allowed size")
+        },
+    }
+
     let prot_hdr: Option<JwsHeader> = match parsed_protected {
         .Some(h) => .Some(h.clone()),
-        .None => match protected_b64.clone() {
+        .None => match protected_b64 {
             .Some(encoded) => .Some(jws_decode_protected_header(encoded)?),
             .None => .None,
         },
@@ -1028,6 +1054,19 @@ priv fn verify_jws_core(
             "unencoded JWS payload (b64: false) is not allowed",
         )
     }
+    match detached_payload {
+        .Some(raw) => {
+            let max_raw_len: u64 = if b64 {
+                max_raw_len_for_b64url(after_prot)
+            } else {
+                after_prot
+            }
+            if raw.len() > max_raw_len {
+                fail JoseError.new(.JwsInvalid, "JWS payload exceeds maximum allowed size")
+            }
+        },
+        .None => (),
+    }
     let alg: str = effective_alg(prot_hdr, header)?
     let kind: JwsAlgKind = resolve_verify_alg(alg, opts.algorithms)?
     validate_jws_key(key, alg, kind, false)?
@@ -1040,52 +1079,44 @@ priv fn verify_jws_core(
     }
 
     let sig_bytes: Vec<u8> = jws_decode_sig(sig_b64)?
-    let verified: bool = match compact_signing_input {
-        .Some(raw_input) => jws_crypto_verify(kind, key, raw_input, sig_bytes.view_of())?,
+    let prot_str: view str = match protected_b64 {
+        .Some(s) => s,
+        .None => "",
+    }
+    let input: std.bytes.Bytes = match detached_payload {
+        .Some(raw) => {
+            if b64 {
+                let enc: str = b64url_encode(raw)
+                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+                    prot_str.len + 1u64 + enc.len,
+                )
+                if prot_str.len > 0u64 {
+                    b.push_str(prot_str)
+                }
+                b.push_byte(0x2eu8)
+                if enc.len > 0u64 {
+                    b.push_str(enc)
+                }
+                b
+            } else {
+                build_signing_input_bytes(prot_str, raw)
+            }
+        },
         .None => {
-            let prot_str: str = match protected_b64 {
-                .Some(s) => s,
-                .None => "",
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+                prot_str.len + 1u64 + payload_str.len,
+            )
+            if prot_str.len > 0u64 {
+                b.push_str(prot_str)
             }
-            let input: std.bytes.Bytes = match detached_payload {
-                .Some(raw) => {
-                    if b64 {
-                        let enc: str = b64url_encode(raw)
-                        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
-                            prot_str.len + 1u64 + enc.len,
-                        )
-                        if prot_str.len > 0u64 {
-                            b.push_str(prot_str)
-                        }
-                        b.push_byte(0x2eu8)
-                        if enc.len > 0u64 {
-                            b.push_str(enc)
-                        }
-                        b
-                    } else {
-                        build_signing_input_bytes(prot_str, raw)
-                    }
-                },
-                .None => {
-                    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
-                        prot_str.len + 1u64 + payload_str.len,
-                    )
-                    if prot_str.len > 0u64 {
-                        b.push_str(prot_str)
-                    }
-                    b.push_byte(0x2eu8)
-                    if payload_str.len > 0u64 {
-                        b.push_str(payload_str)
-                    }
-                    b
-                },
+            b.push_byte(0x2eu8)
+            if payload_str.len > 0u64 {
+                b.push_str(payload_str)
             }
-            if input.len() > MAX_TOKEN_BYTES {
-                fail JoseError.new(.JwsInvalid, "JWS signing input exceeds maximum allowed size")
-            }
-            jws_crypto_verify(kind, key, input.view_of(), sig_bytes.view_of())?
+            b
         },
     }
+    let verified: bool = jws_crypto_verify(kind, key, input.view_of(), sig_bytes.view_of())?
     if !verified {
         fail JoseError.new(
             .JwsSignatureVerificationFailed,
@@ -1145,7 +1176,9 @@ pub fn compact_sign(
     token
 }
 
-/// Verifies a Compact JWS string using zero-copy `.` byte slicing.
+/// Verifies a Compact JWS string, slicing segments as zero-copy views by `.` byte indices
+/// and copying only `<protected>.<payload>` into a signing-input buffer once after
+/// header, bounds, and key validation pass (never copying the signature into that buffer).
 pub fn compact_verify(
     jws: str,
     key: Key,
@@ -1155,17 +1188,15 @@ pub fn compact_verify(
     let prot_view: view str = jws[0u64..dot1]
     let payload_view: view str = jws[dot1 + 1u64..dot2]
     let sig_view: view str = jws[dot2 + 1u64..jws.len]
-    let raw_bytes: Vec<u8> = std.bytes.of_str(jws)
     verify_jws_core(
-        .Some(prot_view.to_owned()),
+        .Some(prot_view),
         .None,
         .None,
-        payload_view.to_owned(),
+        payload_view,
         .None,
-        sig_view.to_owned(),
+        sig_view,
         key,
         opts,
-        .Some(raw_bytes.view_of()[0u64..dot2]),
         true,
     )?
 }
@@ -1184,15 +1215,14 @@ pub fn compact_verify_detached(
     let prot_view: view str = jws[0u64..dot1]
     let sig_view: view str = jws[dot2 + 1u64..jws.len]
     verify_jws_core(
-        .Some(prot_view.to_owned()),
+        .Some(prot_view),
         .None,
         .None,
         "",
         .Some(payload),
-        sig_view.to_owned(),
+        sig_view,
         key,
         opts,
-        .None,
         true,
     )?
 }
@@ -1230,8 +1260,12 @@ pub fn flattened_verify(
     key: Key,
     opts: VerifyOptions,
 ) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    let prot_view: Option<view str> = match jws.protected {
+        .Some(s) => .Some(s),
+        .None => .None,
+    }
     verify_jws_core(
-        jws.protected,
+        prot_view,
         .None,
         jws.header,
         jws.payload,
@@ -1239,7 +1273,6 @@ pub fn flattened_verify(
         jws.signature,
         key,
         opts,
-        .None,
         false,
     )?
 }
@@ -1251,8 +1284,15 @@ pub fn flattened_verify_detached(
     key: Key,
     opts: VerifyOptions,
 ) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    if jws.payload.len != 0u64 {
+        fail JoseError.new(.JwsInvalid, "detached Flattened JWS payload must be empty")
+    }
+    let prot_view: Option<view str> = match jws.protected {
+        .Some(s) => .Some(s),
+        .None => .None,
+    }
     verify_jws_core(
-        jws.protected,
+        prot_view,
         .None,
         jws.header,
         "",
@@ -1260,7 +1300,6 @@ pub fn flattened_verify_detached(
         jws.signature,
         key,
         opts,
-        .None,
         false,
     )?
 }
@@ -1394,8 +1433,12 @@ pub fn general_verify(
     let c: u64 = 0u64
     while c < cand_indices.len() {
         let entry: GeneralJwsSignature = jws.signatures[cand_indices[c]]
+        let prot_view: Option<view str> = match entry.protected {
+            .Some(s) => .Some(s),
+            .None => .None,
+        }
         let attempt: Result<VerifyResult, JoseError> = try verify_jws_core(
-            entry.protected,
+            prot_view,
             cand_headers[c].clone(),
             entry.header,
             jws.payload,
@@ -1403,7 +1446,6 @@ pub fn general_verify(
             entry.signature,
             key,
             opts,
-            .None,
             false,
         )
         match attempt {

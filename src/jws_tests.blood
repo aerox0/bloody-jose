@@ -587,3 +587,116 @@ test "jws_crit_and_security_rejections" {
         jt_assert_verify_fails(hs_tok, sign_only_key, VerifyOptions.default(), .JwsInvalid, .JwsInvalid)
     }
 }
+
+test "jws_json_and_detached_reject_oversized_inputs_before_decode" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let key: Key = generate_secret("HS256")?
+        let valid_payload: Vec<u8> = std.bytes.of_str("ok")
+        let valid_flat: FlattenedJws = flattened_sign(
+            valid_payload.view_of(),
+            .Some(jt_header_alg("HS256")),
+            .None,
+            key,
+            SignOptions.default(),
+        )?
+
+        // Oversized sig_b64 (> MAX_TOKEN_BYTES) fails with ERR_JWS_INVALID.
+        let huge_sig_bytes: Vec<u8> = std.Vec.zeroed_u8(MAX_TOKEN_BYTES + 1u64)
+        let i: u64 = 0u64
+        while i < huge_sig_bytes.len() {
+            huge_sig_bytes[i] = 0x41u8
+            i += 1u64
+        }
+        let huge_sig: str = match try std.Vec.into_str(huge_sig_bytes) {
+            .Ok(s) => s,
+            .Err(_) => fail JoseError.new(.Generic, "failed to build test signature"),
+        }
+        jt_assert_flattened_verify_fails(
+            FlattenedJws {
+                payload: valid_flat.payload.clone(),
+                protected: valid_flat.protected.clone(),
+                header: .None,
+                signature: huge_sig,
+            },
+            key,
+            VerifyOptions.default(),
+            .JwsInvalid,
+            .JwsInvalid,
+        )
+
+        // Oversized detached payload (> 3/4 * MAX_TOKEN_BYTES for b64: true) fails with ERR_JWS_INVALID.
+        let prot_len: u64 = match valid_flat.protected {
+            .Some(s) => s.len,
+            .None => 0u64,
+        }
+        let max_b64_raw: u64 = max_raw_len_for_b64url(MAX_TOKEN_BYTES - prot_len - 1u64)
+        let huge_detached: Vec<u8> = std.Vec.zeroed_u8(max_b64_raw + 1u64)
+        let detached_b64_failed: bool = try {
+            let _ = flattened_verify_detached(
+                FlattenedJws {
+                    payload: "",
+                    protected: valid_flat.protected.clone(),
+                    header: .None,
+                    signature: valid_flat.signature.clone(),
+                },
+                huge_detached.view_of(),
+                key,
+                VerifyOptions.default(),
+            )?
+            false
+        } catch {
+            e => {
+                assert e.code == .JwsInvalid
+                true
+            },
+        }
+        assert detached_b64_failed
+
+        // Detached Flattened JWS with non-empty jws.payload fails with ERR_JWS_INVALID.
+        let non_empty_detached_failed: bool = try {
+            let _ = flattened_verify_detached(
+                valid_flat,
+                valid_payload.view_of(),
+                key,
+                VerifyOptions.default(),
+            )?
+            false
+        } catch {
+            e => {
+                assert e.code == .JwsInvalid
+                true
+            },
+        }
+        assert non_empty_detached_failed
+
+        // Oversized detached payload (> MAX_TOKEN_BYTES) for b64: false fails with ERR_JWS_INVALID.
+        let crit_b64: Vec<str> = Vec.new<str>()
+        crit_b64.push("b64")
+        let b64_hdr: JwsHeader = jt_header_alg("HS256")
+        b64_hdr.crit = .Some(crit_b64)
+        b64_hdr.b64 = .Some(false)
+        let flat_unenc: FlattenedJws = flattened_sign(
+            valid_payload.view_of(),
+            .Some(b64_hdr),
+            .None,
+            key,
+            SignOptions.default(),
+        )?
+        let huge_raw: Vec<u8> = std.Vec.zeroed_u8(MAX_TOKEN_BYTES + 1u64)
+        let detached_raw_failed: bool = try {
+            let _ = flattened_verify_detached(
+                flat_unenc,
+                huge_raw.view_of(),
+                key,
+                VerifyOptions { algorithms: .None, crit: Vec.new<str>(), allow_b64_false: true },
+            )?
+            false
+        } catch {
+            e => {
+                assert e.code == .JwsInvalid
+                true
+            },
+        }
+        assert detached_raw_failed
+    }
+}
