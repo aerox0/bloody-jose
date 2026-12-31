@@ -175,8 +175,18 @@ Routes **100% of JOSE algorithms** through `bloody_jose_awslc.Live` and fetches 
 blood pkg add github:aerox0/bloody-jose@v0.1.0 --path core --name bloody_jose --caps Clock,Random
 blood pkg add github:aerox0/bloody-jose@v0.1.0 --path remote --name bloody_jose_http --caps Clock,Fs,Net,Process,Random,Scheduler
 blood pkg add github:aerox0/bloody-jose@v0.1.0 --path awslc --name bloody_jose_awslc --allow-ffi --caps Clock,Random
+blood pkg add http --caps Clock,Fs,Net,Process,Random,Scheduler
 blood pkg add tls --caps Fs
 blood pkg add tls.awslc --allow-ffi --caps Fs,Random
+```
+
+Because `http` and `tls` are declared directly above, add only the transitive `schedule` and `tls.io` grants (omitting the direct `http` and `tls` entries shown in [Remote HTTP JWKS (optional)](#remote-http-jwks-optional)):
+
+```blood
+grants: [
+    Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+    Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
+]
 ```
 
 ```blood
