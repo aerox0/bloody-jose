@@ -1,0 +1,438 @@
+namespace bloody_jose_probe
+
+priv const MAX_LINE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+@derive(std.Json)
+priv struct ProbeErrorPayload {
+    code: str,
+    message: str,
+    claim: Option<str>,
+    reason: Option<str>,
+}
+
+@derive(std.Json)
+priv struct KeyPairResult {
+    publicJwk: str,
+    privateJwk: str,
+    spki: str,
+    pkcs8: str,
+}
+
+@derive(std.Json)
+priv struct SecretResult {
+    jwk: str,
+    length: u64,
+    alg: str,
+}
+
+@derive(std.Json)
+priv struct JwkRoundTripResult {
+    jwk: str,
+    spki: Option<str>,
+    pkcs8: Option<str>,
+}
+
+@derive(std.Json)
+priv struct SpkiResult {
+    pem: str,
+    jwk: str,
+}
+
+@derive(std.Json)
+priv struct Pkcs8Result {
+    pem: str,
+    jwk: str,
+}
+
+@derive(std.Json)
+priv struct X509Result {
+    spki: str,
+    jwk: str,
+}
+
+@derive(std.Json)
+priv struct RawPublicResult {
+    jwk: str,
+    spki: str,
+}
+
+@derive(std.Json)
+priv struct RawSeedResult {
+    jwk: str,
+    pkcs8: str,
+}
+
+@derive(std.Json)
+priv struct ThumbprintResult {
+    thumbprint: str,
+}
+
+@derive(std.Json)
+priv struct ThumbprintUriResult {
+    uri: str,
+}
+
+priv fn req_str(c: std.json.Cursor, key: str) -> str fails { bloody_jose.JoseError } {
+    try {
+        c.field(key).as_str()?
+    } catch {
+        _ => fail bloody_jose.JoseError.new(.Generic, "missing or invalid string parameter: ${key}"),
+    }
+}
+
+priv fn opt_str(c: std.json.Cursor, key: str) -> Option<str> fails { bloody_jose.JoseError } {
+    try {
+        c.opt_str(key)?
+    } catch {
+        _ => fail bloody_jose.JoseError.new(.Generic, "invalid optional string parameter: ${key}"),
+    }
+}
+
+priv fn opt_u64(c: std.json.Cursor, key: str) -> Option<u64> fails { bloody_jose.JoseError } {
+    try {
+        c.opt_u64(key)?
+    } catch {
+        _ => fail bloody_jose.JoseError.new(.Generic, "invalid optional integer parameter: ${key}"),
+    }
+}
+
+priv fn parse_thumbprint_digest(
+    params: std.json.Cursor,
+) -> bloody_jose.ThumbprintDigest fails { bloody_jose.JoseError } {
+    match opt_str(params, "digest")? {
+        .None => .Sha256,
+        .Some("sha256") | .Some("sha-256") => .Sha256,
+        .Some("sha384") | .Some("sha-384") => .Sha384,
+        .Some("sha512") | .Some("sha-512") => .Sha512,
+        .Some(_) => fail bloody_jose.JoseError.new(.NotSupported, "unsupported thumbprint digest"),
+    }
+}
+
+priv fn op_generate_key_pair(
+    params: std.json.Cursor,
+) -> str needs { bloody_jose.JoseCrypto, std.sys.Random } fails { bloody_jose.JoseError } {
+    let alg: str = req_str(params, "alg")?
+    let modulus_length: u64 = match opt_u64(params, "modulusLength")? {
+        .Some(n) => n,
+        .None => 2048u64,
+    }
+    let crv: Option<str> = opt_str(params, "crv")?
+    let opts: bloody_jose.GenerateKeyPairOptions = bloody_jose.GenerateKeyPairOptions {
+        modulus_length: modulus_length,
+        crv: crv,
+    }
+    let kp: bloody_jose.KeyPair = bloody_jose.generate_key_pair(alg, opts)?
+    std.json.encode(KeyPairResult {
+        publicJwk: bloody_jose.export_jwk(kp.public_key)?,
+        privateJwk: bloody_jose.export_jwk(kp.private_key)?,
+        spki: bloody_jose.export_spki(kp.public_key)?,
+        pkcs8: bloody_jose.export_pkcs8(kp.private_key)?,
+    })
+}
+
+priv fn op_generate_secret(
+    params: std.json.Cursor,
+) -> str needs { std.sys.Random } fails { bloody_jose.JoseError } {
+    let alg: str = req_str(params, "alg")?
+    let key: bloody_jose.Key = bloody_jose.generate_secret(alg)?
+    let length: u64 = match key.material {
+        .Symmetric { bytes } => bytes.len(),
+        _ => fail bloody_jose.JoseError.new(.Generic, "expected symmetric key"),
+    }
+    std.json.encode(SecretResult {
+        jwk: bloody_jose.export_jwk(key)?,
+        length: length,
+        alg: alg,
+    })
+}
+
+priv fn op_import_export_jwk(
+    params: std.json.Cursor,
+) -> str needs { bloody_jose.JoseCrypto } fails { bloody_jose.JoseError } {
+    let jwk_json: str = req_str(params, "jwk")?
+    let alg: Option<str> = opt_str(params, "alg")?
+    let key: bloody_jose.Key = bloody_jose.import_jwk(jwk_json, alg)?
+    let exported: str = bloody_jose.export_jwk(key)?
+    let spki: Option<str> = match key.material {
+        .RsaPublic { .. } | .EcPublic { .. } | .OkpPublic { .. } => {
+            .Some(bloody_jose.export_spki(key)?)
+        },
+        _ => .None,
+    }
+    let pkcs8: Option<str> = match key.material {
+        .RsaPrivate { key: rsa } => match (rsa.p, rsa.q, rsa.dp, rsa.dq, rsa.qi) {
+            (.Some(_), .Some(_), .Some(_), .Some(_), .Some(_)) => {
+                .Some(bloody_jose.export_pkcs8(key)?)
+            },
+            _ => .None,
+        },
+        .EcPrivate { .. } | .OkpPrivate { .. } => .Some(bloody_jose.export_pkcs8(key)?),
+        _ => .None,
+    }
+    std.json.encode(JwkRoundTripResult {
+        jwk: exported,
+        spki: spki,
+        pkcs8: pkcs8,
+    })
+}
+
+priv fn op_import_export_spki(params: std.json.Cursor) -> str fails { bloody_jose.JoseError } {
+    let pem: str = req_str(params, "pem")?
+    let alg: str = req_str(params, "alg")?
+    let key: bloody_jose.Key = bloody_jose.import_spki(pem, alg)?
+    std.json.encode(SpkiResult {
+        pem: bloody_jose.export_spki(key)?,
+        jwk: bloody_jose.export_jwk(key)?,
+    })
+}
+
+priv fn op_import_export_pkcs8(
+    params: std.json.Cursor,
+) -> str needs { bloody_jose.JoseCrypto } fails { bloody_jose.JoseError } {
+    let pem: str = req_str(params, "pem")?
+    let alg: str = req_str(params, "alg")?
+    let key: bloody_jose.Key = bloody_jose.import_pkcs8(pem, alg)?
+    std.json.encode(Pkcs8Result {
+        pem: bloody_jose.export_pkcs8(key)?,
+        jwk: bloody_jose.export_jwk(key)?,
+    })
+}
+
+priv fn op_import_x509(params: std.json.Cursor) -> str fails { bloody_jose.JoseError } {
+    let pem: str = req_str(params, "pem")?
+    let alg: str = req_str(params, "alg")?
+    let key: bloody_jose.Key = bloody_jose.import_x509(pem, alg)?
+    std.json.encode(X509Result {
+        spki: bloody_jose.export_spki(key)?,
+        jwk: bloody_jose.export_jwk(key)?,
+    })
+}
+
+priv fn op_import_raw_public(params: std.json.Cursor) -> str fails { bloody_jose.JoseError } {
+    let b64: str = req_str(params, "bytes")?
+    let alg: str = req_str(params, "alg")?
+    let crv: Option<str> = opt_str(params, "crv")?
+    let raw: Vec<u8> = bloody_jose.b64url_decode(b64)?
+    let key: bloody_jose.Key = bloody_jose.import_raw_public(raw.view_of(), alg, crv)?
+    std.json.encode(RawPublicResult {
+        jwk: bloody_jose.export_jwk(key)?,
+        spki: bloody_jose.export_spki(key)?,
+    })
+}
+
+priv fn op_import_raw_seed(
+    params: std.json.Cursor,
+) -> str needs { bloody_jose.JoseCrypto } fails { bloody_jose.JoseError } {
+    let b64: str = req_str(params, "bytes")?
+    let alg: str = req_str(params, "alg")?
+    let raw: Vec<u8> = bloody_jose.b64url_decode(b64)?
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    let key: bloody_jose.Key = bloody_jose.import_raw_seed(raw.view_of(), alg)?
+    std.json.encode(RawSeedResult {
+        jwk: bloody_jose.export_jwk(key)?,
+        pkcs8: bloody_jose.export_pkcs8(key)?,
+    })
+}
+
+priv fn op_jwk_thumbprint(params: std.json.Cursor) -> str fails { bloody_jose.JoseError } {
+    let jwk_json: str = req_str(params, "jwk")?
+    let digest: bloody_jose.ThumbprintDigest = parse_thumbprint_digest(params)?
+    let tp: str = bloody_jose.calculate_jwk_thumbprint(jwk_json, digest)?
+    std.json.encode(ThumbprintResult { thumbprint: tp })
+}
+
+priv fn op_jwk_thumbprint_uri(params: std.json.Cursor) -> str fails { bloody_jose.JoseError } {
+    let jwk_json: str = req_str(params, "jwk")?
+    let digest: bloody_jose.ThumbprintDigest = parse_thumbprint_digest(params)?
+    let uri: str = bloody_jose.calculate_jwk_thumbprint_uri(jwk_json, digest)?
+    std.json.encode(ThumbprintUriResult { uri: uri })
+}
+
+/// Dispatches a single NDJSON RPC operation. Extend this table as protocol modules land.
+priv fn dispatch_op(
+    op: str,
+    params: std.json.Cursor,
+) -> str needs { bloody_jose.JoseCrypto, std.sys.Random } fails { bloody_jose.JoseError } {
+    match op {
+        "generate_key_pair" => op_generate_key_pair(params)?,
+        "generate_secret" => op_generate_secret(params)?,
+        "import_export_jwk" => op_import_export_jwk(params)?,
+        "import_export_spki" => op_import_export_spki(params)?,
+        "import_export_pkcs8" => op_import_export_pkcs8(params)?,
+        "import_x509" => op_import_x509(params)?,
+        "import_raw_public" => op_import_raw_public(params)?,
+        "import_raw_seed" => op_import_raw_seed(params)?,
+        "jwk_thumbprint" => op_jwk_thumbprint(params)?,
+        "jwk_thumbprint_uri" => op_jwk_thumbprint_uri(params)?,
+        _ => fail bloody_jose.JoseError.new(.NotSupported, "unknown probe operation: ${op}"),
+    }
+}
+
+priv fn write_ok(id: u64, result_json: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out: str = "{\"id\":${id},\"ok\":true,\"result\":${result_json}}\n"
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn write_err(id: u64, err: bloody_jose.JoseError) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let payload: str = std.json.encode(ProbeErrorPayload {
+        code: bloody_jose.JoseErrorCode.as_str(err.code),
+        message: err.message.clone(),
+        claim: err.claim.clone(),
+        reason: err.reason.clone(),
+    })
+    let out: str = "{\"id\":${id},\"ok\":false,\"error\":${payload}}\n"
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn is_ascii_whitespace_line(line: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < line.len() {
+        let b: u8 = line[i]
+        if b != 0x20u8 && b != 0x09u8 && b != 0x0du8 && b != 0x0au8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn handle_line(
+    line: [u8],
+) needs { bloody_jose.JoseCrypto, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let end: u64 = line.len()
+    if end > 0u64 && line[end - 1u64] == 0x0du8 {
+        end -= 1u64
+    }
+    let trimmed: [u8] = line[0u64..end]
+    if is_ascii_whitespace_line(trimmed) {
+        return
+    }
+
+    let root: std.json.Cursor = std.json.Cursor.new(trimmed)
+    let id: u64 = try {
+        match root.opt_u64("id")? {
+            .Some(v) => v,
+            .None => {
+                write_err(0u64, bloody_jose.JoseError.new(.Generic, "invalid or missing request id"))?
+                return
+            },
+        }
+    } catch {
+        _ => {
+            write_err(0u64, bloody_jose.JoseError.new(.Generic, "invalid or missing request id"))?
+            return
+        },
+    }
+    let op: str = try {
+        let op_cur: std.json.Cursor = root.field("op")?
+        op_cur.as_str()?
+    } catch {
+        _ => {
+            write_err(id, bloody_jose.JoseError.new(.Generic, "invalid or missing request op"))?
+            return
+        },
+    }
+    let empty_obj: [u8; 2] = [0x7bu8, 0x7du8]
+    let params_cur: std.json.Cursor = try {
+        match root.opt_field("params")? {
+            .Some(p) => p,
+            .None => std.json.Cursor.new(empty_obj),
+        }
+    } catch {
+        _ => {
+            write_err(id, bloody_jose.JoseError.new(.Generic, "invalid request params"))?
+            return
+        },
+    }
+    let result: Result<str, bloody_jose.JoseError> = try dispatch_op(op, params_cur)
+    match result {
+        .Ok(result_json) => write_ok(id, result_json)?,
+        .Err(err) => write_err(id, err)?,
+    }
+}
+
+priv fn compact_pending(mut pending: std.bytes.Bytes, read_offset: u64) -> std.bytes.Bytes {
+    let rem: u64 = pending.len() - read_offset
+    let next: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem)
+    if rem > 0u64 {
+        next.push_bytes(pending.view_of()[read_offset..pending.len()])
+    }
+    next
+}
+
+priv fn run_loop() -> u8 needs { bloody_jose.JoseCrypto, std.sys.Random, std.sys.Stdio } {
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    let read_offset: u64 = 0u64
+    let scan_offset: u64 = 0u64
+
+    loop {
+        let view: [u8] = pending.view_of()
+        let found_nl: Option<u64> = .None
+        while scan_offset < view.len() {
+            if view[scan_offset] == 0x0au8 {
+                found_nl = .Some(scan_offset)
+                break
+            }
+            scan_offset += 1u64
+        }
+
+        match found_nl {
+            .Some(nl) => {
+                if nl - read_offset > MAX_LINE_BYTES {
+                    std.sys.Stdio.eprintln("bloody_jose_probe: request line exceeds maximum size")
+                    return 1u8
+                }
+                match try handle_line(view[read_offset..nl]) {
+                    .Ok(()) => {},
+                    .Err(_) => {
+                        std.sys.Stdio.eprintln("bloody_jose_probe: stdout write failed")
+                        return 1u8
+                    },
+                }
+                read_offset = nl + 1u64
+                scan_offset = read_offset
+                if read_offset == pending.len() {
+                    pending.clear()
+                    read_offset = 0u64
+                    scan_offset = 0u64
+                }
+            },
+            .None => {
+                if pending.len() - read_offset > MAX_LINE_BYTES {
+                    std.sys.Stdio.eprintln("bloody_jose_probe: request line exceeds maximum size")
+                    return 1u8
+                }
+                if read_offset > 65536u64 && read_offset * 2u64 >= pending.len() {
+                    pending = compact_pending(mut pending, read_offset)
+                    read_offset = 0u64
+                    scan_offset = pending.len()
+                }
+                let n: u64 = match try std.sys.Stdio.read_in(mut pending) {
+                    .Ok(count) => count,
+                    .Err(_) => {
+                        std.sys.Stdio.eprintln("bloody_jose_probe: stdin read failed")
+                        return 1u8
+                    },
+                }
+                if n == 0u64 {
+                    if read_offset < pending.len() {
+                        match try handle_line(pending.view_of()[read_offset..pending.len()]) {
+                            .Ok(()) => {},
+                            .Err(_) => {
+                                std.sys.Stdio.eprintln("bloody_jose_probe: stdout write failed")
+                                return 1u8
+                            },
+                        }
+                    }
+                    return 0u8
+                }
+            },
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, crypto.Unaudited, bloody_jose.PureCrypto } {
+        run_loop()
+    }
+}

@@ -1,4 +1,4 @@
 Workspace {
-    members: ["."]
+    members: [".", "compat/probes"]
     toolchain: "0.0.28"
 }
