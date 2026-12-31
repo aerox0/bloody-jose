@@ -118,8 +118,44 @@ priv fn has_duplicate_keys(keys: buf<str>) -> bool {
     false
 }
 
+priv const MAX_JSON_DEPTH: u64 = 64u64
+
+priv fn check_no_duplicate_keys_rec(value: std.json.Value, depth: u64) fails { JoseError } {
+    if depth > MAX_JSON_DEPTH {
+        fail JoseError.new(.Generic, "JSON nesting exceeds maximum allowed depth")
+    }
+    match value {
+        .Object { keys, values } => {
+            if has_duplicate_keys(keys) {
+                fail JoseError.new(.Generic, "duplicate JSON object key")
+            }
+            let vals: [std.json.Value] = std.buf.view_of(values)
+            let i: u64 = 0u64
+            while i < vals.len() {
+                check_no_duplicate_keys_rec(vals[i], depth + 1u64)?
+                i += 1u64
+            }
+        },
+        .List { items } => {
+            let elems: [std.json.Value] = std.buf.view_of(items)
+            let i: u64 = 0u64
+            while i < elems.len() {
+                check_no_duplicate_keys_rec(elems[i], depth + 1u64)?
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Recursively verifies that no object within `value` contains duplicate keys,
+/// enforcing a nesting depth cap of `MAX_JSON_DEPTH` (64).
+pub fn json_check_no_duplicate_keys(value: std.json.Value) fails { JoseError } {
+    check_no_duplicate_keys_rec(value, 0u64)?
+}
+
 /// Parses a JSON object strictly, enforcing `max_bytes` and rejecting
-/// non-object values and duplicate top-level keys.
+/// non-object values, duplicate keys at any nesting depth, and excessive depth.
 pub fn json_parse_object_strict(text: str, max_bytes: u64) -> std.json.Value fails { JoseError } {
     if text.len > max_bytes {
         fail JoseError.new(.Generic, "JSON input exceeds maximum allowed size")
@@ -130,11 +166,7 @@ pub fn json_parse_object_strict(text: str, max_bytes: u64) -> std.json.Value fai
         std.json.Bad { .. } => fail JoseError.new(.Generic, "invalid JSON"),
     }
     match parsed {
-        .Object { keys, .. } => {
-            if has_duplicate_keys(keys) {
-                fail JoseError.new(.Generic, "duplicate JSON object key")
-            }
-        },
+        .Object { .. } => json_check_no_duplicate_keys(parsed)?,
         _ => fail JoseError.new(.Generic, "expected JSON object"),
     }
     parsed

@@ -117,6 +117,16 @@ priv fn JwtClaimsState.from_value(claims: std.json.Value) -> JwtClaimsState fail
     state
 }
 
+priv fn JwtClaimsState.set_claim(mut state: JwtClaimsState, key: str, value: std.json.Value) {
+    match key {
+        "nbf" => state.nbf_time = .None,
+        "exp" => state.exp_time = .None,
+        "iat" => state.iat_time = .None,
+        _ => (),
+    }
+    state.claims.insert_str_view(key, value.clone())
+}
+
 priv fn JwtClaimsState.set_aud_list(mut state: JwtClaimsState, auds: [str]) {
     let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
     std.buf.reserve(mut items, auds.len())
@@ -816,7 +826,7 @@ pub fn SignJwt.set_issued_at_str(mut b: SignJwt, spec: str) {
 
 /// Sets an arbitrary claim on the JWT claims set.
 pub fn SignJwt.set_claim(mut b: SignJwt, key: str, value: std.json.Value) {
-    b.state.claims.insert_str_view(key, value.clone())
+    b.state.set_claim(key, value)
 }
 
 /// Signs the JWT into a Compact JWS string. Rejects unencoded payloads (`b64: false`).
@@ -934,7 +944,7 @@ pub fn EncryptJwt.set_issued_at_str(mut b: EncryptJwt, spec: str) {
 
 /// Sets an arbitrary claim on the JWT claims set.
 pub fn EncryptJwt.set_claim(mut b: EncryptJwt, key: str, value: std.json.Value) {
-    b.state.claims.insert_str_view(key, value.clone())
+    b.state.set_claim(key, value)
 }
 
 /// Replicates the `"iss"` claim into the JWE protected header (RFC 7519 §5.3).
@@ -1156,7 +1166,7 @@ pub fn UnsecuredJwt.set_issued_at_str(mut b: UnsecuredJwt, spec: str) {
 
 /// Sets an arbitrary claim on the JWT claims set.
 pub fn UnsecuredJwt.set_claim(mut b: UnsecuredJwt, key: str, value: std.json.Value) {
-    b.state.claims.insert_str_view(key, value.clone())
+    b.state.set_claim(key, value)
 }
 
 /// Encodes an Unsecured JWT (`{"alg":"none"}.<payload>.`).
@@ -1325,10 +1335,11 @@ pub fn decode_jwt(token: str) -> std.json.Value fails { JoseError } {
     match parsed {
         .Object { .. } => {
             try {
-                json_parse_object_strict(text, MAX_PLAINTEXT_BYTES)?
+                json_check_no_duplicate_keys(parsed)?
             } catch {
                 _ => fail JoseError.new(.JwtInvalid, "Invalid JWT Claims Set"),
             }
+            parsed
         },
         _ => fail JoseError.new(.JwtInvalid, "Invalid JWT Claims Set"),
     }

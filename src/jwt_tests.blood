@@ -449,3 +449,121 @@ test "jwt_rejects_unencoded_b64_false_payload" {
         assert verify_failed
     }
 }
+
+test "jwt_rejects_nested_duplicate_json_keys_and_excess_depth" {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let nested_dup: str = "{\"sub\":\"a\",\"cnf\":{\"jkt\":\"1\",\"jkt\":\"2\"}}"
+        let strict_failed: bool = try {
+            let _ = json_parse_object_strict(nested_dup, MAX_PLAINTEXT_BYTES)?
+            false
+        } catch {
+            e => {
+                assert e.code == .Generic
+                true
+            },
+        }
+        assert strict_failed
+
+        let list_dup: str = "{\"items\":[{\"a\":1,\"a\":2}]}"
+        let list_failed: bool = try {
+            let _ = json_parse_object_strict(list_dup, MAX_PLAINTEXT_BYTES)?
+            false
+        } catch {
+            e => {
+                assert e.code == .Generic
+                true
+            },
+        }
+        assert list_failed
+
+        // Verify jwt_verify and decode_jwt both reject nested duplicate keys.
+        let key: Key = jwtt_make_hmac_key()
+        let raw_payload: Vec<u8> = std.bytes.of_str(nested_dup)
+        let tok: str = compact_sign(raw_payload.view_of(), JwsHeader.with_alg("HS256"), key, SignOptions.default())?
+        let verify_failed: bool = try {
+            let _ = jwtt_verify_no_random(tok, key, JwtVerifyOptions.default())?
+            false
+        } catch {
+            e => {
+                assert e.code == .JwtInvalid
+                true
+            },
+        }
+        assert verify_failed
+
+        let decode_failed: bool = try {
+            let _ = jwtt_decode_jwt_pure(tok)?
+            false
+        } catch {
+            e => {
+                assert e.code == .JwtInvalid
+                true
+            },
+        }
+        assert decode_failed
+
+        // Nesting beyond MAX_JSON_DEPTH (64) is rejected.
+        let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < 66u64 {
+            deep.push_str("{\"a\":")
+            i += 1u64
+        }
+        deep.push_byte(0x31u8)
+        let j: u64 = 0u64
+        while j < 66u64 {
+            deep.push_byte(0x7du8)
+            j += 1u64
+        }
+        let deep_str: str = std.bytes.Bytes.into_str(deep)?
+        let deep_failed: bool = try {
+            let _ = json_parse_object_strict(deep_str, MAX_PLAINTEXT_BYTES)?
+            false
+        } catch {
+            e => {
+                assert e.code == .Generic
+                true
+            },
+        }
+        assert deep_failed
+    }
+}
+
+test "jwt_set_claim_overrides_typed_time_setters" {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let key: Key = jwtt_make_hmac_key()
+        let sb: SignJwt = SignJwt.new()
+        sb.set_protected_header(JwsHeader.with_alg("HS256"))
+        sb.set_expiration_time(9999)
+        sb.set_not_before_str("1h")
+        sb.set_issued_at()
+        sb.set_claim("exp", std.json.Value.from_i64(4242))
+        sb.set_claim("nbf", std.json.Value.from_i64(10))
+        sb.set_claim("iat", std.json.Value.from_i64(5))
+        let st: str = sb.sign(key)?
+        let sp: std.json.Value = jwtt_decode_jwt_pure(st)?
+        assert sp.get_view("exp").get()?.as_i64() == .Some(4242)
+        assert sp.get_view("nbf").get()?.as_i64() == .Some(10)
+        assert sp.get_view("iat").get()?.as_i64() == .Some(5)
+
+        let eb: EncryptJwt = EncryptJwt.new()
+        let eh: JweHeader = JweHeader.new()
+        eh.alg = .Some("dir")
+        eh.enc = .Some("A256GCM")
+        eb.set_protected_header(eh)
+        eb.set_expiration_time(9999)
+        eb.set_claim("exp", std.json.Value.from_i64(7777))
+        let et: str = jwtt_encrypt_effects(eb, key)?
+        let eo: JwtDecryptOptions = JwtDecryptOptions.default()
+        eo.claims.current_date = .Some(100)
+        let er: JwtDecryptResult = jwtt_decrypt_no_random(et, key, eo)?
+        assert er.payload.get_view("exp").get()?.as_i64() == .Some(7777)
+
+        let ub: UnsecuredJwt = UnsecuredJwt.new()
+        ub.set_expiration_time_str("2h")
+        ub.set_claim("exp", std.json.Value.from_i64(3333))
+        let ut: str = ub.encode()?
+        let up: std.json.Value = jwtt_decode_jwt_pure(ut)?
+        assert up.get_view("exp").get()?.as_i64() == .Some(3333)
+    }
+}
