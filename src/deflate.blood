@@ -1,0 +1,680 @@
+namespace bloody_jose
+
+priv const DEFLATE_WINDOW_SIZE: u64 = 32_768u64
+priv const DEFLATE_WINDOW_MASK: u64 = 32_767u64
+priv const DEFLATE_MIN_MATCH: u64 = 3u64
+priv const DEFLATE_MAX_MATCH: u64 = 258u64
+priv const DEFLATE_HASH_SIZE: u64 = 4_096u64
+priv const DEFLATE_HASH_MASK: u32 = 0x0fffu32
+priv const DEFLATE_MAX_CHAIN: u32 = 32u32
+priv const DEFLATE_MAX_STORED_BLOCK: u64 = 65_535u64
+priv const DEFLATE_MAX_COMPRESS_INPUT: u64 = 0xffff_ffffu64
+priv const DEFLATE_INIT_CAP_MAX: u64 = 65_536u64
+
+priv const DEFLATE_LEN_BASES: [u16; 29] = [
+    3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16, 11u16, 13u16, 15u16,
+    17u16, 19u16, 23u16, 27u16, 31u16, 35u16, 43u16, 51u16, 59u16, 67u16,
+    83u16, 99u16, 115u16, 131u16, 163u16, 195u16, 227u16, 258u16,
+]
+
+priv const DEFLATE_LEN_EXTRA: [u8; 29] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 2u8, 2u8,
+    2u8, 2u8, 3u8, 3u8, 3u8, 3u8, 4u8, 4u8, 4u8, 4u8, 5u8, 5u8, 5u8, 5u8,
+    0u8,
+]
+
+priv const DEFLATE_DIST_BASES: [u16; 30] = [
+    1u16, 2u16, 3u16, 4u16, 5u16, 7u16, 9u16, 13u16, 17u16, 25u16, 33u16,
+    49u16, 65u16, 97u16, 129u16, 193u16, 257u16, 385u16, 513u16, 769u16,
+    1025u16, 1537u16, 2049u16, 3073u16, 4097u16, 6145u16, 8193u16,
+    12289u16, 16385u16, 24577u16,
+]
+
+priv const DEFLATE_DIST_EXTRA: [u8; 30] = [
+    0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8, 4u8, 4u8, 5u8, 5u8,
+    6u8, 6u8, 7u8, 7u8, 8u8, 8u8, 9u8, 9u8, 10u8, 10u8, 11u8, 11u8, 12u8,
+    12u8, 13u8, 13u8,
+]
+
+priv const DEFLATE_CLEN_ORDER: [u64; 19] = [
+    16u64, 17u64, 18u64, 0u64, 8u64, 7u64, 9u64, 6u64, 10u64, 5u64, 11u64,
+    4u64, 12u64, 3u64, 13u64, 2u64, 14u64, 1u64, 15u64,
+]
+
+@derive(Copy, Eq)
+struct BitReader {
+    pub pos: u64,
+    pub bitbuf: u64,
+    pub bitcount: u32,
+}
+
+@derive(Copy, Eq)
+struct BitWriter {
+    pub bitbuf: u64,
+    pub bitcount: u32,
+}
+
+struct HuffTable {
+    pub counts: [u16; 16],
+    pub first_code: [u32; 16],
+    pub first_sym: [u16; 16],
+    pub symbols: [u16; 288],
+    pub max_bits: u32,
+}
+
+priv fn br_fill(data: [u8], mut br: BitReader) {
+    // Keep bitcount <= 63 so every shift into bitbuf stays strictly below 64.
+    while br.bitcount <= 55u32 && br.pos < data.len() {
+        br.bitbuf = br.bitbuf | (data[br.pos].to_u64() << br.bitcount.to_u64())
+        br.pos += 1u64
+        br.bitcount += 8u32
+    }
+}
+
+priv fn br_read_bits(data: [u8], mut br: BitReader, n: u32) -> u32 fails { JoseError } {
+    if n == 0u32 {
+        return 0u32
+    }
+    if br.bitcount < n {
+        br_fill(data, mut br)
+    }
+    if br.bitcount < n {
+        fail JoseError.new(.JweInvalid, "truncated DEFLATE bitstream")
+    }
+    let mask: u64 = (1u64 << n.to_u64()) - 1u64
+    let val: u32 = (br.bitbuf & mask).to_u32()
+    br.bitbuf = br.bitbuf >> n.to_u64()
+    br.bitcount -= n
+    val
+}
+
+priv fn br_align_byte(mut br: BitReader) {
+    let drop: u32 = br.bitcount & 7u32
+    br.bitbuf = br.bitbuf >> drop.to_u64()
+    br.bitcount -= drop
+    let back: u64 = (br.bitcount / 8u32).to_u64()
+    br.pos -= back
+    br.bitbuf = 0u64
+    br.bitcount = 0u32
+}
+
+priv fn br_expect_end(data: [u8], br: BitReader) fails { JoseError } {
+    if br.pos < data.len() || br.bitcount >= 8u32 {
+        fail JoseError.new(.JweInvalid, "trailing bytes after DEFLATE stream")
+    }
+}
+
+priv fn bw_write_bits(mut out: Vec<u8>, mut bw: BitWriter, val: u32, n: u32) {
+    bw.bitbuf = bw.bitbuf | (val.to_u64() << bw.bitcount.to_u64())
+    bw.bitcount += n
+    while bw.bitcount >= 8u32 {
+        out.push((bw.bitbuf & 0xffu64).to_u8())
+        bw.bitbuf = bw.bitbuf >> 8u64
+        bw.bitcount -= 8u32
+    }
+}
+
+priv fn bw_flush(mut out: Vec<u8>, mut bw: BitWriter) {
+    if bw.bitcount > 0u32 {
+        out.push((bw.bitbuf & 0xffu64).to_u8())
+        bw.bitbuf = 0u64
+        bw.bitcount = 0u32
+    }
+}
+
+priv fn reverse_bits(code: u32, len: u32) -> u32 {
+    let src: u32 = code
+    let dst: u32 = 0u32
+    let i: u32 = 0u32
+    while i < len {
+        dst = (dst << 1u32) | (src & 1u32)
+        src = src >> 1u32
+        i += 1u32
+    }
+    dst
+}
+
+priv fn build_huff(
+    lengths: [u8],
+    start: u64,
+    num_syms: u64,
+    allow_empty: bool,
+    allow_single_code: bool,
+) -> HuffTable fails { JoseError } {
+    if num_syms > 288u64 || start > lengths.len() || num_syms > lengths.len() - start {
+        fail JoseError.new(.JweInvalid, "invalid Huffman alphabet size")
+    }
+    let counts: [u16; 16] = [0u16; 16]
+    let max_bits: u32 = 0u32
+    let i: u64 = 0u64
+    while i < num_syms {
+        let len: u8 = lengths[start + i]
+        if len > 15u8 {
+            fail JoseError.new(.JweInvalid, "Huffman code length exceeds 15 bits")
+        }
+        let lu: u64 = len.to_u64()
+        counts[lu] = counts[lu] + 1u16
+        if len.to_u32() > max_bits {
+            max_bits = len.to_u32()
+        }
+        i += 1u64
+    }
+
+    let first_code: [u32; 16] = [0u32; 16]
+    let first_sym: [u16; 16] = [0u16; 16]
+    let symbols: [u16; 288] = [0u16; 288]
+
+    if max_bits == 0u32 {
+        if allow_empty {
+            return HuffTable {
+                counts: counts,
+                first_code: first_code,
+                first_sym: first_sym,
+                symbols: symbols,
+                max_bits: 0u32,
+            }
+        }
+        fail JoseError.new(.JweInvalid, "empty Huffman tree")
+    }
+
+    let left: i32 = 1i32
+    let code: u32 = 0u32
+    let sym_idx: u16 = 0u16
+    let bit_len: u64 = 1u64
+    while bit_len <= 15u64 {
+        first_code[bit_len] = code
+        first_sym[bit_len] = sym_idx
+        let c: u32 = counts[bit_len].to_u32()
+        left = (left << 1i32) - c.to_i32()
+        if left < 0i32 {
+            fail JoseError.new(.JweInvalid, "oversubscribed Huffman tree")
+        }
+        code = (code + c) << 1u32
+        sym_idx = sym_idx + counts[bit_len]
+        bit_len += 1u64
+    }
+    if left != 0i32 && !(allow_single_code && max_bits == 1u32 && counts[1u64] == 1u16) {
+        fail JoseError.new(.JweInvalid, "incomplete Huffman tree")
+    }
+
+    let offs: [u16; 16] = first_sym
+    i = 0u64
+    while i < num_syms {
+        let len: u64 = lengths[start + i].to_u64()
+        if len != 0u64 {
+            let at: u64 = offs[len].to_u64()
+            symbols[at] = i.to_u16()
+            offs[len] = offs[len] + 1u16
+        }
+        i += 1u64
+    }
+
+    HuffTable {
+        counts: counts,
+        first_code: first_code,
+        first_sym: first_sym,
+        symbols: symbols,
+        max_bits: max_bits,
+    }
+}
+
+priv fn decode_symbol(data: [u8], mut br: BitReader, h: HuffTable) -> u16 fails { JoseError } {
+    if h.max_bits == 0u32 {
+        fail JoseError.new(.JweInvalid, "invalid DEFLATE Huffman symbol")
+    }
+    let code: u32 = 0u32
+    let bit_len: u32 = 1u32
+    while bit_len <= h.max_bits {
+        if br.bitcount == 0u32 {
+            br_fill(data, mut br)
+        }
+        if br.bitcount == 0u32 {
+            fail JoseError.new(.JweInvalid, "truncated DEFLATE bitstream")
+        }
+        let bit: u32 = (br.bitbuf & 1u64).to_u32()
+        br.bitbuf = br.bitbuf >> 1u64
+        br.bitcount -= 1u32
+        code = (code << 1u32) | bit
+
+        let idx: u64 = bit_len.to_u64()
+        let count: u32 = h.counts[idx].to_u32()
+        let first: u32 = h.first_code[idx]
+        if count != 0u32 && code >= first && code - first < count {
+            let sym_at: u64 = h.first_sym[idx].to_u64() + (code - first).to_u64()
+            return h.symbols[sym_at]
+        }
+        bit_len += 1u32
+    }
+    fail JoseError.new(.JweInvalid, "invalid DEFLATE Huffman code")
+}
+
+priv fn build_fixed_tables() -> (HuffTable, HuffTable) fails { JoseError } {
+    let lit_lengths: [u8; 288] = [0u8; 288]
+    let i: u64 = 0u64
+    while i < 288u64 {
+        if i <= 143u64 {
+            lit_lengths[i] = 8u8
+        } else if i <= 255u64 {
+            lit_lengths[i] = 9u8
+        } else if i <= 279u64 {
+            lit_lengths[i] = 7u8
+        } else {
+            lit_lengths[i] = 8u8
+        }
+        i += 1u64
+    }
+    let dist_lengths: [u8; 32] = [5u8; 32]
+    let lit: HuffTable = build_huff(lit_lengths, 0u64, 288u64, false, false)?
+    let dist: HuffTable = build_huff(dist_lengths, 0u64, 32u64, false, false)?
+    (lit, dist)
+}
+
+priv fn read_dynamic_tables(data: [u8], mut br: BitReader) -> (HuffTable, HuffTable) fails { JoseError } {
+    let hlit: u64 = br_read_bits(data, mut br, 5u32)?.to_u64() + 257u64
+    let hdist: u64 = br_read_bits(data, mut br, 5u32)?.to_u64() + 1u64
+    let hclen: u64 = br_read_bits(data, mut br, 4u32)?.to_u64() + 4u64
+    if hlit > 286u64 || hdist > 30u64 {
+        fail JoseError.new(.JweInvalid, "invalid DEFLATE dynamic Huffman table sizes")
+    }
+
+    let code_lengths: [u8; 19] = [0u8; 19]
+    let i: u64 = 0u64
+    while i < hclen {
+        code_lengths[DEFLATE_CLEN_ORDER[i]] = br_read_bits(data, mut br, 3u32)?.to_u8()
+        i += 1u64
+    }
+    let code_huff: HuffTable = build_huff(code_lengths, 0u64, 19u64, false, false)?
+
+    let total: u64 = hlit + hdist
+    let lengths: [u8; 316] = [0u8; 316]
+    let count: u64 = 0u64
+    while count < total {
+        let sym: u16 = decode_symbol(data, mut br, code_huff)?
+        if sym < 16u16 {
+            lengths[count] = sym.to_u8()
+            count += 1u64
+        } else {
+            let fill_val: u8 = 0u8
+            let repeat: u64 = 0u64
+            if sym == 16u16 {
+                if count == 0u64 {
+                    fail JoseError.new(.JweInvalid, "DEFLATE repeat code has no previous length")
+                }
+                fill_val = lengths[count - 1u64]
+                repeat = br_read_bits(data, mut br, 2u32)?.to_u64() + 3u64
+            } else if sym == 17u16 {
+                repeat = br_read_bits(data, mut br, 3u32)?.to_u64() + 3u64
+            } else if sym == 18u16 {
+                repeat = br_read_bits(data, mut br, 7u32)?.to_u64() + 11u64
+            } else {
+                fail JoseError.new(.JweInvalid, "invalid DEFLATE code-length symbol")
+            }
+            if repeat > total - count {
+                fail JoseError.new(.JweInvalid, "DEFLATE code-length repeat overflows table")
+            }
+            let j: u64 = 0u64
+            while j < repeat {
+                lengths[count] = fill_val
+                count += 1u64
+                j += 1u64
+            }
+        }
+    }
+
+    if lengths[256u64] == 0u8 {
+        fail JoseError.new(.JweInvalid, "DEFLATE dynamic table missing end-of-block symbol")
+    }
+    let lit: HuffTable = build_huff(lengths, 0u64, hlit, false, true)?
+    let dist: HuffTable = build_huff(lengths, hlit, hdist, true, true)?
+    (lit, dist)
+}
+
+priv fn push_checked(mut out: Vec<u8>, b: u8, max_out: u64) fails { JoseError } {
+    if out.len() >= max_out {
+        fail JoseError.new(.JweInvalid, "DEFLATE output exceeds maximum size")
+    }
+    out.push(b)
+}
+
+priv fn decode_stored_block(
+    data: [u8],
+    mut br: BitReader,
+    mut out: Vec<u8>,
+    max_out: u64,
+) fails { JoseError } {
+    br_align_byte(mut br)
+    if data.len() - br.pos < 4u64 {
+        fail JoseError.new(.JweInvalid, "truncated stored DEFLATE block header")
+    }
+    let len_val: u32 = data[br.pos].to_u32() | (data[br.pos + 1u64].to_u32() << 8u32)
+    let nlen_val: u32 = data[br.pos + 2u64].to_u32() | (data[br.pos + 3u64].to_u32() << 8u32)
+    br.pos += 4u64
+    if (len_val ^ 0xffffu32) != nlen_val {
+        fail JoseError.new(.JweInvalid, "invalid stored DEFLATE block length complement")
+    }
+    let copy_len: u64 = len_val.to_u64()
+    if copy_len > max_out - out.len() {
+        fail JoseError.new(.JweInvalid, "DEFLATE output exceeds maximum size")
+    }
+    if copy_len > data.len() - br.pos {
+        fail JoseError.new(.JweInvalid, "truncated stored DEFLATE block")
+    }
+    let i: u64 = 0u64
+    while i < copy_len {
+        push_checked(mut out, data[br.pos + i], max_out)?
+        i += 1u64
+    }
+    br.pos += copy_len
+}
+
+priv fn decode_huffman_block(
+    data: [u8],
+    mut br: BitReader,
+    mut out: Vec<u8>,
+    max_out: u64,
+    lit: HuffTable,
+    dist: HuffTable,
+) fails { JoseError } {
+    loop {
+        let sym: u16 = decode_symbol(data, mut br, lit)?
+        if sym < 256u16 {
+            push_checked(mut out, sym.to_u8(), max_out)?
+            continue
+        }
+        if sym == 256u16 {
+            return ()
+        }
+        if sym > 285u16 {
+            fail JoseError.new(.JweInvalid, "invalid DEFLATE length symbol")
+        }
+        let len_idx: u64 = (sym - 257u16).to_u64()
+        let extra_len: u32 = DEFLATE_LEN_EXTRA[len_idx].to_u32()
+        let copy_len: u64 =
+            DEFLATE_LEN_BASES[len_idx].to_u64() + br_read_bits(data, mut br, extra_len)?.to_u64()
+
+        let dsym: u16 = decode_symbol(data, mut br, dist)?
+        if dsym > 29u16 {
+            fail JoseError.new(.JweInvalid, "invalid DEFLATE distance symbol")
+        }
+        let dist_idx: u64 = dsym.to_u64()
+        let extra_dist: u32 = DEFLATE_DIST_EXTRA[dist_idx].to_u32()
+        let distance: u64 =
+            DEFLATE_DIST_BASES[dist_idx].to_u64() + br_read_bits(data, mut br, extra_dist)?.to_u64()
+        if distance == 0u64 || distance > out.len() {
+            fail JoseError.new(.JweInvalid, "invalid DEFLATE back-reference distance")
+        }
+        if copy_len > max_out - out.len() {
+            fail JoseError.new(.JweInvalid, "DEFLATE output exceeds maximum size")
+        }
+        let copied: u64 = 0u64
+        while copied < copy_len {
+            let b: u8 = out[out.len() - distance]
+            push_checked(mut out, b, max_out)?
+            copied += 1u64
+        }
+    }
+}
+
+/// Inflates a raw RFC 1951 DEFLATE stream (stored, fixed Huffman, and dynamic
+/// Huffman blocks), enforcing `max_output_bytes` on every emitted byte and
+/// rejecting malformed trees, bad back-references, truncation, and trailing bytes.
+pub fn inflate_raw(input: [u8], max_output_bytes: u64) -> Vec<u8> fails { JoseError } {
+    if input.len() == 0u64 {
+        fail JoseError.new(.JweInvalid, "empty DEFLATE stream")
+    }
+    let init_cap: u64 = input.len()
+    if init_cap > max_output_bytes {
+        init_cap = max_output_bytes
+    }
+    if init_cap > DEFLATE_INIT_CAP_MAX {
+        init_cap = DEFLATE_INIT_CAP_MAX
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(init_cap)
+    let br: BitReader = BitReader { pos: 0u64, bitbuf: 0u64, bitcount: 0u32 }
+    let is_final: bool = false
+    while !is_final {
+        is_final = br_read_bits(input, mut br, 1u32)? == 1u32
+        let btype: u32 = br_read_bits(input, mut br, 2u32)?
+        if btype == 0u32 {
+            decode_stored_block(input, mut br, mut out, max_output_bytes)?
+        } else if btype == 1u32 {
+            let tables: (HuffTable, HuffTable) = build_fixed_tables()?
+            decode_huffman_block(input, mut br, mut out, max_output_bytes, tables.0, tables.1)?
+        } else if btype == 2u32 {
+            let tables: (HuffTable, HuffTable) = read_dynamic_tables(input, mut br)?
+            decode_huffman_block(input, mut br, mut out, max_output_bytes, tables.0, tables.1)?
+        } else {
+            fail JoseError.new(.JweInvalid, "reserved DEFLATE block type")
+        }
+    }
+    br_expect_end(input, br)?
+    out
+}
+
+priv fn stored_stream_len(input_len: u64) -> u64 {
+    let blocks: u64 = if input_len == 0u64 {
+        1u64
+    } else {
+        (input_len + DEFLATE_MAX_STORED_BLOCK - 1u64) / DEFLATE_MAX_STORED_BLOCK
+    }
+    input_len + blocks * 5u64
+}
+
+priv fn encode_stored_blocks(input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(stored_stream_len(input.len()))
+    if input.len() == 0u64 {
+        out.push(0x01u8)
+        out.push(0x00u8)
+        out.push(0x00u8)
+        out.push(0xffu8)
+        out.push(0xffu8)
+        return out
+    }
+    let offset: u64 = 0u64
+    while offset < input.len() {
+        let remaining: u64 = input.len() - offset
+        let chunk: u64 = if remaining > DEFLATE_MAX_STORED_BLOCK {
+            DEFLATE_MAX_STORED_BLOCK
+        } else {
+            remaining
+        }
+        let is_final: bool = offset + chunk >= input.len()
+        out.push(if is_final { 0x01u8 } else { 0x00u8 })
+        let len16: u16 = chunk.to_u16()
+        let nlen16: u16 = len16 ^ 0xffffu16
+        out.push((len16 & 0xffu16).to_u8())
+        out.push(((len16 >> 8u16) & 0xffu16).to_u8())
+        out.push((nlen16 & 0xffu16).to_u8())
+        out.push(((nlen16 >> 8u16) & 0xffu16).to_u8())
+        let i: u64 = 0u64
+        while i < chunk {
+            out.push(input[offset + i])
+            i += 1u64
+        }
+        offset += chunk
+    }
+    out
+}
+
+priv fn write_fixed_lit(mut out: Vec<u8>, mut bw: BitWriter, sym: u32) {
+    let code: u32 = 0u32
+    let len: u32 = 0u32
+    if sym <= 143u32 {
+        code = 0x30u32 + sym
+        len = 8u32
+    } else if sym <= 255u32 {
+        code = 0x190u32 + (sym - 144u32)
+        len = 9u32
+    } else if sym <= 279u32 {
+        code = sym - 256u32
+        len = 7u32
+    } else {
+        code = 0xc0u32 + (sym - 280u32)
+        len = 8u32
+    }
+    bw_write_bits(mut out, mut bw, reverse_bits(code, len), len)
+}
+
+priv fn encode_len_sym(match_len: u64) -> (u32, u32, u32) {
+    if match_len == DEFLATE_MAX_MATCH {
+        return (285u32, 0u32, 0u32)
+    }
+    let i: u64 = 27u64
+    loop {
+        let base: u64 = DEFLATE_LEN_BASES[i].to_u64()
+        if match_len >= base {
+            return (
+                (257u64 + i).to_u32(),
+                (match_len - base).to_u32(),
+                DEFLATE_LEN_EXTRA[i].to_u32(),
+            )
+        }
+        i -= 1u64
+    }
+}
+
+priv fn encode_dist_sym(distance: u64) -> (u32, u32, u32) {
+    let i: u64 = 29u64
+    loop {
+        let base: u64 = DEFLATE_DIST_BASES[i].to_u64()
+        if distance >= base {
+            return (
+                i.to_u32(),
+                (distance - base).to_u32(),
+                DEFLATE_DIST_EXTRA[i].to_u32(),
+            )
+        }
+        i -= 1u64
+    }
+}
+
+priv fn hash3(input: [u8], pos: u64) -> u64 {
+    let h: u32 = ((input[pos].to_u32() << 10u32)
+        ^ (input[pos + 1u64].to_u32() << 5u32)
+        ^ input[pos + 2u64].to_u32())
+        & DEFLATE_HASH_MASK
+    h.to_u64()
+}
+
+priv fn hash_insert(input: [u8], pos: u64, mut head: Vec<u32>, mut prev: Vec<u32>) -> u32 {
+    let h: u64 = hash3(input, pos)
+    let old: u32 = head[h]
+    prev[pos & DEFLATE_WINDOW_MASK] = old
+    head[h] = (pos + 1u64).to_u32()
+    old
+}
+
+priv fn make_zero_u32_vec(count: u64) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity<u32>(count)
+    let i: u64 = 0u64
+    while i < count {
+        v.push(0u32)
+        i += 1u64
+    }
+    v
+}
+
+priv fn encode_fixed_lz77(input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(input.len() + 8u64)
+    let bw: BitWriter = BitWriter { bitbuf: 0u64, bitcount: 0u32 }
+    // BFINAL=1, BTYPE=01 (fixed Huffman).
+    bw_write_bits(mut out, mut bw, 1u32, 1u32)
+    bw_write_bits(mut out, mut bw, 1u32, 2u32)
+
+    let n: u64 = input.len()
+    if n < DEFLATE_MIN_MATCH {
+        let i: u64 = 0u64
+        while i < n {
+            write_fixed_lit(mut out, mut bw, input[i].to_u32())
+            i += 1u64
+        }
+        write_fixed_lit(mut out, mut bw, 256u32)
+        bw_flush(mut out, mut bw)
+        return out
+    }
+
+    let head: Vec<u32> = make_zero_u32_vec(DEFLATE_HASH_SIZE)
+    let prev_size: u64 = if n < DEFLATE_WINDOW_SIZE { n } else { DEFLATE_WINDOW_SIZE }
+    let prev: Vec<u32> = make_zero_u32_vec(prev_size)
+
+    let pos: u64 = 0u64
+    while pos < n {
+        let best_len: u64 = 0u64
+        let best_dist: u64 = 0u64
+        if pos + DEFLATE_MIN_MATCH <= n {
+            let cand_enc: u32 = hash_insert(input, pos, mut head, mut prev)
+            let max_len: u64 = n - pos
+            if max_len > DEFLATE_MAX_MATCH {
+                max_len = DEFLATE_MAX_MATCH
+            }
+            let steps: u32 = 0u32
+            while cand_enc != 0u32 && steps < DEFLATE_MAX_CHAIN {
+                let cand_pos: u64 = cand_enc.to_u64() - 1u64
+                if cand_pos >= pos || pos - cand_pos > DEFLATE_WINDOW_SIZE {
+                    break
+                }
+                let match_len: u64 = 0u64
+                while match_len < max_len && input[cand_pos + match_len] == input[pos + match_len] {
+                    match_len += 1u64
+                }
+                if match_len >= DEFLATE_MIN_MATCH && match_len > best_len {
+                    best_len = match_len
+                    best_dist = pos - cand_pos
+                    if best_len == max_len {
+                        break
+                    }
+                }
+                cand_enc = prev[cand_pos & DEFLATE_WINDOW_MASK]
+                steps += 1u32
+            }
+        }
+
+        if best_len >= DEFLATE_MIN_MATCH {
+            let lenc: (u32, u32, u32) = encode_len_sym(best_len)
+            write_fixed_lit(mut out, mut bw, lenc.0)
+            if lenc.2 > 0u32 {
+                bw_write_bits(mut out, mut bw, lenc.1, lenc.2)
+            }
+            let denc: (u32, u32, u32) = encode_dist_sym(best_dist)
+            bw_write_bits(mut out, mut bw, reverse_bits(denc.0, 5u32), 5u32)
+            if denc.2 > 0u32 {
+                bw_write_bits(mut out, mut bw, denc.1, denc.2)
+            }
+            let skip: u64 = 1u64
+            while skip < best_len {
+                let sp: u64 = pos + skip
+                if sp + DEFLATE_MIN_MATCH <= n {
+                    let _ = hash_insert(input, sp, mut head, mut prev)
+                }
+                skip += 1u64
+            }
+            pos += best_len
+        } else {
+            write_fixed_lit(mut out, mut bw, input[pos].to_u32())
+            pos += 1u64
+        }
+    }
+
+    write_fixed_lit(mut out, mut bw, 256u32)
+    bw_flush(mut out, mut bw)
+    out
+}
+
+/// Compresses `input` into a raw RFC 1951 DEFLATE stream using LZ77 with a
+/// fixed Huffman block, falling back to stored blocks when incompressible.
+pub fn deflate_raw(input: [u8]) -> Vec<u8> fails { JoseError } {
+    if input.len() > DEFLATE_MAX_COMPRESS_INPUT {
+        fail JoseError.new(.JweInvalid, "DEFLATE input exceeds maximum encodable length")
+    }
+    if input.len() == 0u64 {
+        let out: Vec<u8> = Vec.with_capacity<u8>(2u64)
+        out.push(0x03u8)
+        out.push(0x00u8)
+        return out
+    }
+    let fixed: Vec<u8> = encode_fixed_lz77(input)
+    if fixed.len() <= stored_stream_len(input.len()) {
+        return fixed
+    }
+    encode_stored_blocks(input)
+}

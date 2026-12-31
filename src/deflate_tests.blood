@@ -1,0 +1,241 @@
+namespace bloody_jose
+
+priv const DT_CLAIMS_JSON: str = "{\"iss\":\"https://issuer.example.com\",\"sub\":\"user-1234567890\",\"aud\":[\"https://api.example.com\",\"https://admin.example.com\"],\"iat\":1735689600,\"exp\":1735693200,\"scope\":\"openid profile email offline_access read:data write:data\",\"roles\":[\"reader\",\"writer\",\"reader\",\"writer\",\"reader\",\"writer\"],\"note\":\"repeated repeated repeated repeated repeated repeated repeated repeated\"}"
+
+priv fn dt_hex_vec(hex: str) -> Vec<u8> fails { JoseError } {
+    try {
+        std.enc.hex_decode_vec(hex)?
+    } catch {
+        _ => fail JoseError.new(.Generic, "invalid test hex"),
+    }
+}
+
+priv fn dt_str_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len)
+    let i: u64 = 0u64
+    while i < s.len {
+        out.push(s.byte(i))
+        i += 1u64
+    }
+    out
+}
+
+priv fn dt_prng_bytes(count: u64, seed: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(count)
+    let state: u32 = seed
+    let i: u64 = 0u64
+    while i < count {
+        state = state.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        out.push(((state >> 16u32) & 0xffu32).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn dt_repeat_byte(value: u8, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(value)
+        i += 1u64
+    }
+    out
+}
+
+priv fn dt_assert_inflate_fails(input: [u8], max_output_bytes: u64) {
+    let failed: bool = try {
+        let _ = inflate_raw(input, max_output_bytes)?
+        false
+    } catch {
+        e => {
+            assert e.code == .JweInvalid
+            true
+        },
+    }
+    assert failed
+}
+
+priv fn dt_assert_round_trip(input: [u8], max_output_bytes: u64) fails { JoseError } {
+    let compressed: Vec<u8> = deflate_raw(input)?
+    assert compressed.len() > 0u64
+    let restored: Vec<u8> = inflate_raw(compressed.view_of(), max_output_bytes)?
+    assert ct_eq_bytes(restored.view_of(), input)
+}
+
+test "deflate_round_trips_empty_short_claims_rle_and_random_16k" {
+    let empty: Vec<u8> = Vec.new<u8>()
+    let empty_comp: Vec<u8> = deflate_raw(empty.view_of())?
+    assert empty_comp.len() == 2u64
+    assert empty_comp[0u64] == 0x03u8
+    assert empty_comp[1u64] == 0x00u8
+    assert inflate_raw(empty_comp.view_of(), 0u64)?.len() == 0u64
+
+    let one: [u8; 1] = [0x42u8]
+    dt_assert_round_trip(one, MAX_INFLATED_BYTES)?
+
+    let two: [u8; 2] = [0x41u8, 0x42u8]
+    dt_assert_round_trip(two, MAX_INFLATED_BYTES)?
+
+    let short_msg: Vec<u8> = dt_str_bytes("Hello, bloody_jose RFC 1951!")
+    dt_assert_round_trip(short_msg.view_of(), MAX_INFLATED_BYTES)?
+
+    let claims: Vec<u8> = dt_str_bytes(DT_CLAIMS_JSON)
+    let claims_comp: Vec<u8> = deflate_raw(claims.view_of())?
+    // Repetitive JSON claims must actually compress with LZ77 + fixed Huffman.
+    assert claims_comp.len() < claims.len()
+    let claims_restored: Vec<u8> = inflate_raw(claims_comp.view_of(), MAX_INFLATED_BYTES)?
+    assert ct_eq_bytes(claims_restored.view_of(), claims.view_of())
+
+    // Overlapping back-reference round-trip (length > distance).
+    let rle: Vec<u8> = dt_repeat_byte(0x41u8, 4096u64)
+    let rle_comp: Vec<u8> = deflate_raw(rle.view_of())?
+    assert rle_comp.len() < 128u64
+    let rle_restored: Vec<u8> = inflate_raw(rle_comp.view_of(), MAX_INFLATED_BYTES)?
+    assert ct_eq_bytes(rle_restored.view_of(), rle.view_of())
+
+    // Pseudo-random 16 KiB bytes should not expand beyond stored-block framing.
+    let rand16k: Vec<u8> = dt_prng_bytes(16_384u64, 0xdead_beefu32)
+    let rand16k_comp: Vec<u8> = deflate_raw(rand16k.view_of())?
+    assert rand16k_comp.len() == 16_384u64 + 5u64
+    let rand16k_restored: Vec<u8> = inflate_raw(rand16k_comp.view_of(), MAX_INFLATED_BYTES)?
+    assert ct_eq_bytes(rand16k_restored.view_of(), rand16k.view_of())
+
+    // Multi-block stored payload (> 65535 bytes).
+    let rand70k: Vec<u8> = dt_prng_bytes(70_000u64, 0x1234_5678u32)
+    let rand70k_comp: Vec<u8> = deflate_raw(rand70k.view_of())?
+    assert rand70k_comp.len() == 70_000u64 + 10u64
+    let rand70k_restored: Vec<u8> = inflate_raw(rand70k_comp.view_of(), MAX_INFLATED_BYTES)?
+    assert ct_eq_bytes(rand70k_restored.view_of(), rand70k.view_of())
+}
+
+test "inflate_node_zlib_stored_fixed_and_dynamic_fixtures" {
+    // node:zlib deflateRawSync(Buffer.alloc(0))
+    let empty_fixed: Vec<u8> = dt_hex_vec("0300")?
+    assert inflate_raw(empty_fixed.view_of(), 0u64)?.len() == 0u64
+
+    // node:zlib deflateRawSync(Buffer.alloc(0), { level: 0 })
+    let empty_stored: Vec<u8> = dt_hex_vec("010000ffff")?
+    assert inflate_raw(empty_stored.view_of(), 0u64)?.len() == 0u64
+
+    // node:zlib deflateRawSync(Buffer.from("Stored block test payload 0123456789abcdef"), { level: 0 })
+    let stored: Vec<u8> = dt_hex_vec(
+        "012a00d5ff53746f72656420626c6f636b2074657374207061796c6f61642030313233343536373839616263646566",
+    )?
+    let stored_expected: Vec<u8> = dt_str_bytes("Stored block test payload 0123456789abcdef")
+    let stored_out: Vec<u8> = inflate_raw(stored.view_of(), stored_expected.len())?
+    assert ct_eq_bytes(stored_out.view_of(), stored_expected.view_of())
+    dt_assert_inflate_fails(stored.view_of(), stored_expected.len() - 1u64)
+
+    // node:zlib deflateRawSync(Buffer.from([0x42]))
+    let one_fixed: Vec<u8> = dt_hex_vec("730200")?
+    let one_out: Vec<u8> = inflate_raw(one_fixed.view_of(), 1u64)?
+    assert one_out.len() == 1u64
+    assert one_out[0u64] == 0x42u8
+    dt_assert_inflate_fails(one_fixed.view_of(), 0u64)
+
+    // node:zlib deflateRawSync(Buffer.from("Hello, RFC 1951 DEFLATE from node:zlib!"))
+    let hello_fixed: Vec<u8> = dt_hex_vec(
+        "f348cdc9c9d7510872735630b4343554707175f3710c7155482bcacf55c8cb4f49b5aacac94c520400",
+    )?
+    let hello_expected: Vec<u8> = dt_str_bytes("Hello, RFC 1951 DEFLATE from node:zlib!")
+    assert ct_eq_bytes(inflate_raw(hello_fixed.view_of(), MAX_INFLATED_BYTES)?.view_of(), hello_expected.view_of())
+
+    // node:zlib deflateRawSync(Buffer.from("abcabcabcabcabcabc"), { strategy: Z_FIXED, level: 9 })
+    let lz77_fixed: Vec<u8> = dt_hex_vec("4b4c4a4e444500")?
+    let lz77_expected: Vec<u8> = dt_str_bytes("abcabcabcabcabcabc")
+    assert ct_eq_bytes(inflate_raw(lz77_fixed.view_of(), MAX_INFLATED_BYTES)?.view_of(), lz77_expected.view_of())
+
+    // node:zlib deflateRawSync(claims, { strategy: Z_FIXED, level: 9 })
+    let claims_expected: Vec<u8> = dt_str_bytes(DT_CLAIMS_JSON)
+    let claims_fixed: Vec<u8> = dt_hex_vec(
+        "ab56ca2c2e56b252ca28292928b6d2d7cf2c2e2e4d2dd24bad48cc2dc849d54bcecf55d2512a2e4d52b2522a2d4e2dd235343236313533b7b03450d2514a2c4d51b28a86eb4d2cc844d3089749c9cdcc43918bd551ca4c2c51b23234373635b3b0343330d0514aad28800a581a1b81048a93f30b5295ac94f20b52f33253140a8af2d332735215527313337314f2d3d27232f352e3139393538b8b158a521353ac52124b1215ca8b324b52c14c251da5a2fc9cd462902341f2a9454a3a4a60691083b048ac8e525e7e09c80545a905a98925a9290a9431946a01",
+    )?
+    assert ct_eq_bytes(inflate_raw(claims_fixed.view_of(), MAX_INFLATED_BYTES)?.view_of(), claims_expected.view_of())
+
+    // node:zlib deflateRawSync(claims, { level: 9 }) -- dynamic Huffman (BTYPE=2)
+    let claims_dynamic: Vec<u8> = dt_hex_vec(
+        "a58ec18ac23014457f25dc75d46ac76af32b22c3b379651ea44dc84b5118e6df878808e3c6c5ec0ee770e17e4354e1f0554a52b7d988eac279cd379a52e0f5102758e87281c3a29c57db5dfbb1ef0ec7be81052d1eeef4dc529297e1b3f849e63fed6c2154e0b68776df1dfbae692cf8961ea26f7755e81013c321269ec59b94e328810d4f24c1c4710c32f3270d03ab9acce49da742e69aa5f01d61916360ad276be70c8b7baef0de9c2de658ea83cc89a9b037ff03fcfc02",
+    )?
+    assert ct_eq_bytes(inflate_raw(claims_dynamic.view_of(), MAX_INFLATED_BYTES)?.view_of(), claims_expected.view_of())
+
+    // node:zlib deflateRawSync(Buffer.alloc(1000, 0x41), { strategy: Z_FIXED, level: 9 }) -- overlapping RLE dist=1
+    let rle_fixed: Vec<u8> = dt_hex_vec("73741c05a360140c770000")?
+    let rle_expected: Vec<u8> = dt_repeat_byte(0x41u8, 1000u64)
+    assert ct_eq_bytes(inflate_raw(rle_fixed.view_of(), 1000u64)?.view_of(), rle_expected.view_of())
+    dt_assert_inflate_fails(rle_fixed.view_of(), 999u64)
+
+    // node:zlib deflateRawSync(30032-byte buffer with 32-byte seed at 0 and 30000) -- distance code 29
+    let dist_expected: Vec<u8> = dt_repeat_byte(0u8, 30_032u64)
+    let seed: Vec<u8> = dt_str_bytes("0123456789ABCDEFghijklmnopqrstuv")
+    let i: u64 = 0u64
+    while i < seed.len() {
+        dist_expected[i] = seed[i]
+        dist_expected[30_000u64 + i] = seed[i]
+        i += 1u64
+    }
+    let dist_dyn: Vec<u8> = dt_hex_vec(
+        "eddd4701820000004023219ba7205461abccfc44900077452e7886519ca4595ebccaea5d376dd70fe3347fbebf65ddf6e37c0000000000000000000000000000000000000000000000000000000000dc14fcf9522f",
+    )?
+    assert ct_eq_bytes(inflate_raw(dist_dyn.view_of(), MAX_INFLATED_BYTES)?.view_of(), dist_expected.view_of())
+}
+
+test "inflate_rejects_2mib_zero_zip_bomb_at_output_cap" {
+    // Exact node:zlib deflateRawSync(Buffer.alloc(2 * 1024 * 1024, 0), { level: 9 }) (2049 bytes).
+    let bomb: Vec<u8> = dt_repeat_byte(0u8, 2049u64)
+    let head: Vec<u8> = dt_hex_vec("edc13101000000c2a0f54f6d0c1fa0")?
+    let i: u64 = 0u64
+    while i < head.len() {
+        bomb[i] = head[i]
+        i += 1u64
+    }
+    bomb[2047u64] = 0xbeu8
+    bomb[2048u64] = 0x06u8
+
+    dt_assert_inflate_fails(bomb.view_of(), 65_536u64)
+    dt_assert_inflate_fails(bomb.view_of(), MAX_INFLATED_BYTES)
+}
+
+test "inflate_rejects_malformed_huffman_bad_distances_truncation_and_trailing_garbage" {
+    let empty: Vec<u8> = Vec.new<u8>()
+    dt_assert_inflate_fails(empty.view_of(), MAX_INFLATED_BYTES)
+
+    // Reserved block type (BTYPE=3).
+    dt_assert_inflate_fails(dt_hex_vec("07")?.view_of(), MAX_INFLATED_BYTES)
+
+    // Truncated stored block header, invalid NLEN complement, truncated stored payload.
+    dt_assert_inflate_fails(dt_hex_vec("0100")?.view_of(), MAX_INFLATED_BYTES)
+    dt_assert_inflate_fails(dt_hex_vec("010400000061626364")?.view_of(), MAX_INFLATED_BYTES)
+    dt_assert_inflate_fails(dt_hex_vec("010400fbff6162")?.view_of(), MAX_INFLATED_BYTES)
+
+    // Truncated fixed Huffman block and extra bits.
+    dt_assert_inflate_fails(dt_hex_vec("73")?.view_of(), MAX_INFLATED_BYTES)
+    dt_assert_inflate_fails(dt_hex_vec("730402")?.view_of(), MAX_INFLATED_BYTES)
+    dt_assert_inflate_fails(dt_hex_vec("734402")?.view_of(), MAX_INFLATED_BYTES)
+
+    // Invalid fixed literal/length code (286), distance code (30), and out-of-range back-reference.
+    dt_assert_inflate_fails(dt_hex_vec("1b0300")?.view_of(), MAX_INFLATED_BYTES)
+    dt_assert_inflate_fails(dt_hex_vec("033e00")?.view_of(), MAX_INFLATED_BYTES)
+    dt_assert_inflate_fails(dt_hex_vec("030200")?.view_of(), MAX_INFLATED_BYTES)
+
+    // Invalid dynamic Huffman headers and trees (cross-checked with node:zlib).
+    dt_assert_inflate_fails(dt_hex_vec("f50000")?.view_of(), MAX_INFLATED_BYTES)       // HLIT=287
+    dt_assert_inflate_fails(dt_hex_vec("051e00")?.view_of(), MAX_INFLATED_BYTES)       // HDIST=31
+    dt_assert_inflate_fails(dt_hex_vec("05009200")?.view_of(), MAX_INFLATED_BYTES)     // oversubscribed clen
+    dt_assert_inflate_fails(dt_hex_vec("05000200")?.view_of(), MAX_INFLATED_BYTES)     // incomplete clen
+    dt_assert_inflate_fails(dt_hex_vec("05008200")?.view_of(), MAX_INFLATED_BYTES)     // repeat 16 first
+    dt_assert_inflate_fails(dt_hex_vec("050080e4ff1f")?.view_of(), MAX_INFLATED_BYTES) // repeat overflow
+    dt_assert_inflate_fails(dt_hex_vec("050080e47f1b")?.view_of(), MAX_INFLATED_BYTES) // missing EOB (256)
+    dt_assert_inflate_fails(dt_hex_vec("05c0850000000000a0c35f1a")?.view_of(), MAX_INFLATED_BYTES) // oversubscribed lit
+    dt_assert_inflate_fails(dt_hex_vec("0580810800000080f6a73e")?.view_of(), MAX_INFLATED_BYTES)   // incomplete lit
+
+    // Trailing garbage bytes after stored, fixed Huffman, and dynamic Huffman streams.
+    dt_assert_inflate_fails(dt_hex_vec("010000ffff00")?.view_of(), MAX_INFLATED_BYTES)
+    dt_assert_inflate_fails(dt_hex_vec("030000")?.view_of(), MAX_INFLATED_BYTES)
+    dt_assert_inflate_fails(dt_hex_vec("730200dead")?.view_of(), MAX_INFLATED_BYTES)
+    dt_assert_inflate_fails(
+        dt_hex_vec(
+            "a58ec18ac23014457f25dc75d46ac76af32b22c3b379651ea44dc84b5118e6df878808e3c6c5ec0ee770e17e4354e1f0554a52b7d988eac279cd379a52e0f5102758e87281c3a29c57db5dfbb1ef0ec7be81052d1eeef4dc529297e1b3f849e63fed6c2154e0b68776df1dfbae692cf8961ea26f7755e81013c321269ec59b94e328810d4f24c1c4710c32f3270d03ab9acce49da742e69aa5f01d61916360ad276be70c8b7baef0de9c2de658ea83cc89a9b037ff03fcfc0200",
+        )?.view_of(),
+        MAX_INFLATED_BYTES,
+    )
+}
