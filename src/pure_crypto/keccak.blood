@@ -1,0 +1,314 @@
+//! FIPS 202 Keccak-f[1600] sponge construction providing `SHA3-256`,
+//! `SHA3-384`, `SHA3-512`, and streaming `SHAKE128` / `SHAKE256`.
+namespace bloody_jose
+
+priv const KECCAK_RC: [u64; 24] = [
+    0x0000000000000001u64, 0x0000000000008082u64, 0x800000000000808au64, 0x8000000080008000u64,
+    0x000000000000808bu64, 0x0000000080000001u64, 0x8000000080008081u64, 0x8000000000008009u64,
+    0x000000000000008au64, 0x0000000000000088u64, 0x0000000080008009u64, 0x000000008000000au64,
+    0x000000008000808bu64, 0x800000000000008bu64, 0x8000000000008089u64, 0x8000000000008003u64,
+    0x8000000000008002u64, 0x8000000000000080u64, 0x000000000000800au64, 0x800000008000000au64,
+    0x8000000080008081u64, 0x8000000000008080u64, 0x0000000080000001u64, 0x8000000080008008u64,
+]
+
+priv const KECCAK_ROTC: [u64; 24] = [
+    1u64, 3u64, 6u64, 10u64, 15u64, 21u64, 28u64, 36u64,
+    45u64, 55u64, 2u64, 14u64, 27u64, 41u64, 56u64, 8u64,
+    25u64, 43u64, 62u64, 18u64, 39u64, 61u64, 20u64, 44u64,
+]
+
+priv const KECCAK_PILN: [u64; 24] = [
+    10u64, 7u64, 11u64, 17u64, 18u64, 3u64, 5u64, 16u64,
+    8u64, 21u64, 24u64, 4u64, 15u64, 23u64, 19u64, 13u64,
+    12u64, 2u64, 20u64, 14u64, 22u64, 9u64, 6u64, 1u64,
+]
+
+priv const KECCAK_DOMAIN_SHA3: u8 = 0x06u8
+priv const KECCAK_DOMAIN_SHAKE: u8 = 0x1fu8
+priv const SHA3_256_RATE: u64 = 136u64
+priv const SHA3_384_RATE: u64 = 104u64
+priv const SHA3_512_RATE: u64 = 72u64
+priv const SHAKE128_RATE: u64 = 168u64
+priv const SHAKE256_RATE: u64 = 136u64
+
+@inline(always)
+@overflow(wrap)
+priv fn keccak_rotl64(x: u64, n: u64) -> u64 {
+    (x << n) | (x >> (64u64 - n))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn keccak_load_u64_le(data: [u8], offset: u64) -> u64 {
+    data[offset].to_u64()
+        | (data[offset + 1u64].to_u64() << 8u64)
+        | (data[offset + 2u64].to_u64() << 16u64)
+        | (data[offset + 3u64].to_u64() << 24u64)
+        | (data[offset + 4u64].to_u64() << 32u64)
+        | (data[offset + 5u64].to_u64() << 40u64)
+        | (data[offset + 6u64].to_u64() << 48u64)
+        | (data[offset + 7u64].to_u64() << 56u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn keccak_store_u64_le(mut out: [u8], offset: u64, value: u64) {
+    out[offset] = (value & 0xffu64).to_u8()
+    out[offset + 1u64] = ((value >> 8u64) & 0xffu64).to_u8()
+    out[offset + 2u64] = ((value >> 16u64) & 0xffu64).to_u8()
+    out[offset + 3u64] = ((value >> 24u64) & 0xffu64).to_u8()
+    out[offset + 4u64] = ((value >> 32u64) & 0xffu64).to_u8()
+    out[offset + 5u64] = ((value >> 40u64) & 0xffu64).to_u8()
+    out[offset + 6u64] = ((value >> 48u64) & 0xffu64).to_u8()
+    out[offset + 7u64] = ((value >> 56u64) & 0xffu64).to_u8()
+}
+
+/// Applies the 24-round Keccak-f[1600] permutation to `st`.
+@overflow(wrap)
+priv fn keccak_f1600(mut st: [u64; 25]) {
+    let bc: [u64; 5] = [0u64; 5]
+    let r: u64 = 0u64
+    while r < 24u64 {
+        // Theta
+        let i: u64 = 0u64
+        while i < 5u64 {
+            bc[i] = st[i] ^ st[i + 5u64] ^ st[i + 10u64] ^ st[i + 15u64] ^ st[i + 20u64]
+            i += 1u64
+        }
+        i = 0u64
+        while i < 5u64 {
+            let t: u64 = bc[(i + 4u64) % 5u64] ^ keccak_rotl64(bc[(i + 1u64) % 5u64], 1u64)
+            let j: u64 = 0u64
+            while j < 25u64 {
+                st[j + i] = st[j + i] ^ t
+                j += 5u64
+            }
+            i += 1u64
+        }
+        // Rho + Pi
+        let t: u64 = st[1u64]
+        i = 0u64
+        while i < 24u64 {
+            let j: u64 = KECCAK_PILN[i]
+            bc[0u64] = st[j]
+            st[j] = keccak_rotl64(t, KECCAK_ROTC[i])
+            t = bc[0u64]
+            i += 1u64
+        }
+        // Chi
+        let j: u64 = 0u64
+        while j < 25u64 {
+            i = 0u64
+            while i < 5u64 {
+                bc[i] = st[j + i]
+                i += 1u64
+            }
+            i = 0u64
+            while i < 5u64 {
+                let not_next: u64 = bc[(i + 1u64) % 5u64] ^ 0xffffffffffffffffu64
+                st[j + i] = st[j + i] ^ (not_next & bc[(i + 2u64) % 5u64])
+                i += 1u64
+            }
+            j += 5u64
+        }
+        // Iota
+        st[0u64] = st[0u64] ^ KECCAK_RC[r]
+        r += 1u64
+    }
+}
+
+/// Keccak-f[1600] sponge state over 25 `u64` lanes.
+pub struct KeccakState {
+    lanes: [u64; 25],
+    rate: u64,
+    pos: u64,
+    finalized: bool,
+}
+
+/// Creates a fresh `KeccakState` for the given byte `rate`.
+pub fn KeccakState.new(rate: u64) -> KeccakState {
+    KeccakState {
+        lanes: [0u64; 25],
+        rate: rate,
+        pos: 0u64,
+        finalized: false,
+    }
+}
+
+/// Absorbs `data` into the sponge prior to finalization.
+@overflow(wrap)
+pub fn KeccakState.absorb(mut st: KeccakState, data: [u8]) {
+    assert !st.finalized
+    let i: u64 = 0u64
+    let n: u64 = data.len()
+    while i < n {
+        if (st.pos & 7u64) == 0u64 && (i + 8u64) <= n && (st.pos + 8u64) <= st.rate {
+            let idx: u64 = st.pos >> 3u64
+            st.lanes[idx] = st.lanes[idx] ^ keccak_load_u64_le(data, i)
+            st.pos += 8u64
+            i += 8u64
+        } else {
+            let idx: u64 = st.pos >> 3u64
+            let shift: u64 = (st.pos & 7u64) << 3u64
+            st.lanes[idx] = st.lanes[idx] ^ (data[i].to_u64() << shift)
+            st.pos += 1u64
+            i += 1u64
+        }
+        if st.pos == st.rate {
+            keccak_f1600(mut st.lanes)
+            st.pos = 0u64
+        }
+    }
+}
+
+/// Applies FIPS 202 `pad10*1` with domain separation byte `domain` and permutes.
+@overflow(wrap)
+pub fn KeccakState.finalize(mut st: KeccakState, domain: u8) {
+    if st.finalized {
+        return
+    }
+    let idx: u64 = st.pos >> 3u64
+    let shift: u64 = (st.pos & 7u64) << 3u64
+    st.lanes[idx] = st.lanes[idx] ^ (domain.to_u64() << shift)
+
+    let last: u64 = st.rate - 1u64
+    let last_idx: u64 = last >> 3u64
+    let last_shift: u64 = (last & 7u64) << 3u64
+    st.lanes[last_idx] = st.lanes[last_idx] ^ (0x80u64 << last_shift)
+
+    keccak_f1600(mut st.lanes)
+    st.pos = 0u64
+    st.finalized = true
+}
+
+/// Squeezes `out.len()` bytes from a finalized sponge state.
+@overflow(wrap)
+pub fn KeccakState.squeeze(mut st: KeccakState, mut out: [u8]) {
+    assert st.finalized
+    let i: u64 = 0u64
+    let n: u64 = out.len()
+    while i < n {
+        if st.pos == st.rate {
+            keccak_f1600(mut st.lanes)
+            st.pos = 0u64
+        }
+        if (st.pos & 7u64) == 0u64 && (i + 8u64) <= n && (st.pos + 8u64) <= st.rate {
+            let word: u64 = st.lanes[st.pos >> 3u64]
+            keccak_store_u64_le(mut out, i, word)
+            st.pos += 8u64
+            i += 8u64
+        } else {
+            let word: u64 = st.lanes[st.pos >> 3u64]
+            let shift: u64 = (st.pos & 7u64) << 3u64
+            out[i] = ((word >> shift) & 0xffu64).to_u8()
+            st.pos += 1u64
+            i += 1u64
+        }
+    }
+}
+
+/// Zeroes all sponge lanes using a volatile wipe and resets cursor state.
+pub fn KeccakState.wipe(mut st: KeccakState) {
+    std.mem.volatile_zero_slice(mut st.lanes)
+    st.pos = 0u64
+    st.finalized = false
+}
+
+/// Streaming FIPS 202 `SHAKE128` extendable-output function (rate 168, domain `0x1f`).
+pub struct Shake128 {
+    state: KeccakState,
+}
+
+/// Creates a fresh `Shake128` XOF instance.
+pub fn Shake128.new() -> Shake128 {
+    Shake128 { state: KeccakState.new(SHAKE128_RATE) }
+}
+
+/// Absorbs `data` into the `Shake128` sponge.
+pub fn Shake128.absorb(mut xof: Shake128, data: [u8]) {
+    xof.state.absorb(data)
+}
+
+/// Finalizes absorption on the `Shake128` sponge.
+pub fn Shake128.finalize(mut xof: Shake128) {
+    xof.state.finalize(KECCAK_DOMAIN_SHAKE)
+}
+
+/// Squeezes `out.len()` bytes from the `Shake128` sponge.
+pub fn Shake128.squeeze(mut xof: Shake128, mut out: [u8]) {
+    if !xof.state.finalized {
+        xof.state.finalize(KECCAK_DOMAIN_SHAKE)
+    }
+    xof.state.squeeze(mut out)
+}
+
+/// Zeroes the `Shake128` sponge state.
+pub fn Shake128.wipe(mut xof: Shake128) {
+    xof.state.wipe()
+}
+
+/// Streaming FIPS 202 `SHAKE256` extendable-output function (rate 136, domain `0x1f`).
+pub struct Shake256 {
+    state: KeccakState,
+}
+
+/// Creates a fresh `Shake256` XOF instance.
+pub fn Shake256.new() -> Shake256 {
+    Shake256 { state: KeccakState.new(SHAKE256_RATE) }
+}
+
+/// Absorbs `data` into the `Shake256` sponge.
+pub fn Shake256.absorb(mut xof: Shake256, data: [u8]) {
+    xof.state.absorb(data)
+}
+
+/// Finalizes absorption on the `Shake256` sponge.
+pub fn Shake256.finalize(mut xof: Shake256) {
+    xof.state.finalize(KECCAK_DOMAIN_SHAKE)
+}
+
+/// Squeezes `out.len()` bytes from the `Shake256` sponge.
+pub fn Shake256.squeeze(mut xof: Shake256, mut out: [u8]) {
+    if !xof.state.finalized {
+        xof.state.finalize(KECCAK_DOMAIN_SHAKE)
+    }
+    xof.state.squeeze(mut out)
+}
+
+/// Zeroes the `Shake256` sponge state.
+pub fn Shake256.wipe(mut xof: Shake256) {
+    xof.state.wipe()
+}
+
+/// Computes the FIPS 202 `SHA3-256` digest of `data`.
+pub fn sha3_256(data: [u8]) -> [u8; 32] {
+    let st: KeccakState = KeccakState.new(SHA3_256_RATE)
+    defer st.wipe()
+    st.absorb(data)
+    st.finalize(KECCAK_DOMAIN_SHA3)
+    let out: [u8; 32] = [0u8; 32]
+    st.squeeze(mut out)
+    out
+}
+
+/// Computes the FIPS 202 `SHA3-384` digest of `data`.
+pub fn sha3_384(data: [u8]) -> [u8; 48] {
+    let st: KeccakState = KeccakState.new(SHA3_384_RATE)
+    defer st.wipe()
+    st.absorb(data)
+    st.finalize(KECCAK_DOMAIN_SHA3)
+    let out: [u8; 48] = [0u8; 48]
+    st.squeeze(mut out)
+    out
+}
+
+/// Computes the FIPS 202 `SHA3-512` digest of `data`.
+pub fn sha3_512(data: [u8]) -> [u8; 64] {
+    let st: KeccakState = KeccakState.new(SHA3_512_RATE)
+    defer st.wipe()
+    st.absorb(data)
+    st.finalize(KECCAK_DOMAIN_SHA3)
+    let out: [u8; 64] = [0u8; 64]
+    st.squeeze(mut out)
+    out
+}

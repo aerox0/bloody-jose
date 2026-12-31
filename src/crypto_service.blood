@@ -72,6 +72,41 @@ pub fn EcCurve.coord_len(crv: EcCurve) -> u64 {
     }
 }
 
+/// FIPS 204 ML-DSA parameter sets supported by `JoseCrypto`.
+@derive(Copy, Eq, Hash, Show)
+pub enum MldsaAlg {
+    MlDsa44,
+    MlDsa65,
+    MlDsa87,
+}
+
+/// Returns the FIPS 204 encoded public key length in bytes for `alg`.
+pub fn MldsaAlg.pub_len(alg: MldsaAlg) -> u64 {
+    match alg {
+        .MlDsa44 => 1312u64,
+        .MlDsa65 => 1952u64,
+        .MlDsa87 => 2592u64,
+    }
+}
+
+/// Returns the FIPS 204 encoded signature length in bytes for `alg`.
+pub fn MldsaAlg.sig_len(alg: MldsaAlg) -> u64 {
+    match alg {
+        .MlDsa44 => 2420u64,
+        .MlDsa65 => 3309u64,
+        .MlDsa87 => 4627u64,
+    }
+}
+
+/// Returns the canonical JOSE algorithm identifier for `alg`.
+pub fn MldsaAlg.alg_name(alg: MldsaAlg) -> str {
+    match alg {
+        .MlDsa44 => "ML-DSA-44",
+        .MlDsa65 => "ML-DSA-65",
+        .MlDsa87 => "ML-DSA-87",
+    }
+}
+
 /// Raw big-endian coordinates and private scalar for a generated NIST EC key pair.
 ///
 /// Omits `Show` to avoid accidentally formatting private key material.
@@ -267,4 +302,13 @@ pub shareable service JoseCrypto {
         hash: HashAlg,
         cipher: [u8],
     ) -> Vec<u8> fails { JoseError }
+
+    /// Derives the FIPS 204 ML-DSA public key bytes from a 32-byte seed `xi`.
+    fn mldsa_public(alg: MldsaAlg, seed: [u8; 32]) -> Vec<u8> fails { JoseError }
+
+    /// Signs `msg` with pure FIPS 204 ML-DSA (empty context, hedged randomness).
+    fn mldsa_sign(alg: MldsaAlg, seed: [u8; 32], msg: [u8]) -> Vec<u8> fails { JoseError }
+
+    /// Strictly verifies a pure FIPS 204 ML-DSA signature (empty context), failing closed to `false`.
+    fn mldsa_verify(alg: MldsaAlg, pub_key: [u8], msg: [u8], sig: [u8]) -> bool
 }

@@ -130,6 +130,15 @@ priv layer AlwaysTrueRsaVerify: JoseCrypto {
     fn rsa_oaep_decrypt(_priv_key: RsaRawPrivate, _hash: HashAlg, _cipher: [u8]) -> Vec<u8> fails { JoseError } {
         fail JoseError.new(.NotSupported, "stub")
     }
+    fn mldsa_public(_alg: MldsaAlg, _seed: [u8; 32]) -> Vec<u8> fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn mldsa_sign(_alg: MldsaAlg, _seed: [u8; 32], _msg: [u8]) -> Vec<u8> fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
+    fn mldsa_verify(_alg: MldsaAlg, _pub_key: [u8], _msg: [u8], _sig: [u8]) -> bool {
+        false
+    }
 }
 
 priv fn rt_make_rsa_pub_with_bits(byte_len: u64, msb: u8) -> Key {

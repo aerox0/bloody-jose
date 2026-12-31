@@ -373,4 +373,25 @@ pub layer PureCrypto: JoseCrypto needs { crypto.Crypto, std.sys.Random } {
     ) -> Vec<u8> fails { JoseError } {
         pure_rsa_oaep_decrypt(priv_key, hash, cipher)?
     }
+
+    fn mldsa_public(alg: MldsaAlg, seed: [u8; 32]) -> Vec<u8> fails { JoseError } {
+        mldsa_public_from_seed(alg, seed)
+    }
+
+    fn mldsa_sign(alg: MldsaAlg, seed: [u8; 32], msg: [u8]) -> Vec<u8> fails { JoseError } {
+        let rnd_vec: Vec<u8> = pure_random_bytes(32u64)?
+        defer std.crypto.Wipe.wipe_in_place(mut rnd_vec)
+        let rnd: [u8; 32] = [0u8; 32]
+        defer std.mem.volatile_zero_slice(mut rnd)
+        let i: u64 = 0u64
+        while i < 32u64 {
+            rnd[i] = rnd_vec[i]
+            i += 1u64
+        }
+        mldsa_sign_pure(alg, seed, msg, rnd)?
+    }
+
+    fn mldsa_verify(alg: MldsaAlg, pub_key: [u8], msg: [u8], sig: [u8]) -> bool {
+        mldsa_verify_pure(alg, pub_key, msg, sig)
+    }
 }
