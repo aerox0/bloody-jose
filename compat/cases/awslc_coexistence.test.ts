@@ -29,9 +29,9 @@ describe.skipIf(!runCoexistence)("AWS-LC multi-package coexistence", () => {
     () => {
       const repoRoot = resolve(import.meta.dir, "..", "..");
       const tempDir = mkdtempSync(join(tmpdir(), "bloody-jose-coexist-"));
-      const bloodEnv = {
+      const bloodEnv: Record<string, string> = {
         BLOOD_PKG_ALLOW_LOCAL: "1",
-        BLOOD_CC: process.env.BLOOD_CC ?? "/root/.cache/kd-swift/usr/bin/clang-17",
+        ...(process.env.BLOOD_CC ? { BLOOD_CC: process.env.BLOOD_CC } : {}),
       };
 
       try {
@@ -90,7 +90,7 @@ priv fn run_all() -> u8 needs {
     match step_res {
         .Ok(_) => {},
         .Err(_) => {
-            // An empty TrustStore or handshake error still exercised tls.awslc.Live natively.
+            // ClientHello generation is expected to succeed; .Err(_) is an unexpected failure.
             std.sys.Stdio.write_out("STEP2_TLS_ERR\\n")?
             return 2u8
         },
