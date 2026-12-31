@@ -4,13 +4,13 @@ A [Blood](https://github.com/anomalyco/blood) `0.0.28` JOSE library (`RFC 7515`�
 
 **`bloody_jose`** (`aerox0/bloody-jose` root) is **100% pure Blood, zero FFI, zero `http`/`tls` dependencies**, requiring only `caps: [.Clock, .Random]` and zero transitive `Grant` entries. It implements the complete classic + post-quantum (`ML-DSA-44/65/87`) JWS, JWE, JWT, JWK, JWKS, PEM/DER/X.509, DEFLATE, and error surface over a swappable `JoseCrypto` DI service (`PureCrypto` included, or plug in Blood's built-in `crypto.awslc`), alongside two optional companion repositories installed directly from their root URLs:
 
-- **`bloody_jose` (`aerox0/bloody-jose`, this repository):** 100% pure-Blood core with `PureCrypto` (`caps: [.Clock, .Random]`, `allow_ffi: false`), including pure-Blood FIPS 202 Keccak/SHA3/SHAKE and FIPS 204 `ML-DSA-44/65/87`.
-- **`bloody_jose_awslc` ([`aerox0/bloody-jose-awslc`](https://github.com/aerox0/bloody-jose-awslc)):** Optional native AWS-LC `JoseCrypto` provider (`allow_ffi: true`) linking Blood `0.0.28`'s exact pinned `anomalyco/awslc` (`v5.19.0-1`) static archives across RSA, EC, X25519, AES-CBC, AES-KW, AES-GCM, HMAC, Ed25519, and `ML-DSA-44/65/87` (`25 blood_jose_*` C11 symbols, zero `std.Unsafe`).
+- **`bloody_jose_awslc` ([`aerox0/bloody-jose-awslc`](https://github.com/aerox0/bloody-jose-awslc)) — Recommended:** Native AWS-LC `JoseCrypto` provider (`allow_ffi: true`) linking Blood `0.0.28`'s exact pinned `anomalyco/awslc` (`v5.19.0-1`) static archives across RSA, EC, X25519, AES-CBC, AES-KW, AES-GCM, HMAC, Ed25519, and `ML-DSA-44/65/87` (`25 blood_jose_*` C11 symbols, zero `std.Unsafe`). **Use this for production workloads and best performance.**
+- **`bloody_jose` (`aerox0/bloody-jose`, this repository):** 100% pure-Blood core with `PureCrypto` (`caps: [.Clock, .Random]`, `allow_ffi: false`), including pure-Blood FIPS 202 Keccak/SHA3/SHAKE and FIPS 204 `ML-DSA-44/65/87` for zero-FFI / offline environments.
 - **`bloody_jose_http` ([`aerox0/bloody-jose-http`](https://github.com/aerox0/bloody-jose-http)):** Optional pure-Blood `http.Client`-backed `JwksFetcher` layer for `create_remote_jwk_set` (HTTPS-only by default; works with `tls.awslc` or `tls.Unaudited`).
 
-> **Credit & Attribution:** Bloody JOSE is a Blood-language implementation aligned with and differentially tested against [**`panva/jose`**](https://github.com/panva/jose) (`v6.3.1`) by Filip Skokan and contributors (MIT License).
+> **Recommended Backend (`bloody_jose_awslc`):** For production deployments, always wire **`bloody_jose_awslc.Live`** (and `tls.awslc` when fetching remote JWKS) at your application's `main()` entrypoint. It provides AWS-LC's audited, constant-time side-channel-hardened assembly (AVX2, AES-NI, ADX/BMI2) across **100% of classic and post-quantum JOSE algorithms** (`5x–90x` faster than `PureCrypto` on EC, AES-CBC/KW, and ML-DSA). Blood `0.0.28`'s default `crypto.Unaudited` / `tls.Unaudited` and `bloody_jose.PureCrypto` are **unaudited** pure-Blood fallbacks intended for zero-FFI environments, prototyping, and tests (see [Security Model & Backend Guidance](#security-model--backend-guidance)).
 
-> **Security & Pre-Alpha Status Notice:** Blood `0.0.28`'s default `crypto.Unaudited` / `tls.Unaudited` providers are **unaudited pre-alpha software**. `bloody_jose.PureCrypto` is a pragmatic pure-Blood provider (see [Security Model & Backend Guidance](#security-model--backend-guidance)) and has not yet undergone independent cryptographic audit. For production workloads requiring constant-time side-channel-hardened RSA/EC/AES-CBC and native assembly performance across every JOSE algorithm, wire `bloody_jose_awslc.Live` (and `tls.awslc` when fetching remote JWKS) at your application's `main()` entrypoint.
+> **Credit & Attribution:** Bloody JOSE is a Blood-language implementation aligned with and differentially tested against [**`panva/jose`**](https://github.com/panva/jose) (`v6.3.1`) by Filip Skokan and contributors (MIT License).
 
 ## Contents
 
@@ -38,33 +38,29 @@ A [Blood](https://github.com/anomalyco/blood) `0.0.28` JOSE library (`RFC 7515`�
 
 Blood uses Git-based package management targeting **Blood `0.0.28`**. The root `package.lock` locks only `crypto` (100% FFI-free, zero `http`/`tls`). All 3 repositories install directly from their root URLs with **zero `--path` flags**:
 
-### Core (offline, 100% pure Blood, zero `http`/`tls`/`ffi`, zero `Grant` entries)
+### Recommended (Production & Best Performance — Full AWS-LC)
+
+Installs `bloody_jose` + native AWS-LC acceleration across **every** algorithm (RSA, EC, X25519, AES-CBC/KW/GCM, HMAC, Ed25519, and post-quantum `ML-DSA-44/65/87`):
+
+```sh
+blood pkg add github:aerox0/bloody-jose@v0.2.0 --name bloody_jose --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose-awslc@v0.2.0 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
+```
+
+### Pure Blood Only (Zero FFI / Offline, Unaudited)
 
 ```sh
 blood pkg add github:aerox0/bloody-jose@v0.2.0 --name bloody_jose --caps Clock,Random
 ```
 
-### Built-in Blood AWS-LC (`crypto.awslc` — zero extra repo needed)
+### Built-in Blood AWS-LC (`crypto.awslc` — Subset Acceleration, No Companion Repo)
 
-Accelerate HMAC, PBKDF2-SHA-256, Ed25519, and AES-128/256-GCM with Blood's built-in `crypto.awslc`:
+Accelerates HMAC, PBKDF2-SHA-256, Ed25519, and AES-128/256-GCM only (keeps RSA, EC, X25519, AES-CBC/KW, and ML-DSA in `PureCrypto`):
 
 ```sh
 blood pkg add github:aerox0/bloody-jose@v0.2.0 --name bloody_jose --caps Clock,Random
 blood pkg add crypto
 blood pkg add crypto.awslc --allow-ffi
-```
-
-### Full AWS-LC across RSA / EC / X25519 / AES-CBC / KW / ML-DSA (optional companion repo)
-
-```sh
-blood pkg add github:aerox0/bloody-jose-awslc@v0.2.0 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
-```
-
-Install `bloody_jose` alongside `bloody_jose_awslc` when importing `bloody_jose.*` directly:
-
-```sh
-blood pkg add github:aerox0/bloody-jose@v0.2.0 --name bloody_jose --caps Clock,Random
-blood pkg add github:aerox0/bloody-jose-awslc@v0.2.0 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
 ```
 
 ### HTTP Remote JWKS Fetcher (optional companion repo)
