@@ -49,7 +49,7 @@ jobs:
           path: |
             ~/.blood
             ~/.cache/blood
-          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-pure-${{ hashFiles('package.lock', 'core/package.blood', 'workspace.blood', 'core/src/**/*.blood', 'remote/**/*.blood') }}
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-pure-${{ hashFiles('package.lock', 'core/package.blood', 'workspace.blood', 'core/src/**/*.blood', 'remote/**/*.blood', 'compat/probes_common/**/*.blood', 'compat/probes/**/*.blood') }}
           restore-keys: |
             blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-pure-
             blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
@@ -88,11 +88,15 @@ jobs:
             exit 1
           fi
 
-      - name: Blood workspace check (Pure)
-        run: blood check
+      - name: Blood workspace check (Pure & probe packages)
+        run: |
+          blood check core
+          blood check remote
+          blood check compat/probes_common
+          blood check compat/probes
 
       - name: Blood unit tests (Pure)
-        run: blood test
+        run: blood test core remote
 
   awslc-tests:
     name: AWS-LC check & unit tests
@@ -112,7 +116,7 @@ jobs:
           path: |
             ~/.blood
             ~/.cache/blood
-          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-awslc-${{ hashFiles('awslc/package.lock', 'awslc/package.blood', 'awslc/workspace.blood', 'awslc/jose_shim.c', 'awslc/src/**/*.blood', 'core/src/**/*.blood') }}
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-awslc-${{ hashFiles('package.lock', 'awslc/package.blood', 'workspace.blood', 'awslc/jose_shim.c', 'awslc/src/**/*.blood', 'core/src/**/*.blood', 'compat/probes_awslc/**/*.blood') }}
           restore-keys: |
             blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-awslc-
             blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
@@ -142,16 +146,13 @@ jobs:
           "$HOME/.blood/bin/blood" --version
 
       - name: Fetch locked Blood packages (AWS-LC)
-        working-directory: awslc
         run: blood pkg fetch
 
-      - name: Blood workspace check (AWS-LC)
-        working-directory: awslc
-        run: blood check
+      - name: Blood check (AWS-LC probe)
+        run: blood check compat/probes_awslc
 
       - name: Blood unit tests (AWS-LC)
-        working-directory: awslc
-        run: blood test
+        run: blood test awslc
 
   compat:
     name: Differential compat (Pure & AWS-LC vs jose@6.3.1)
@@ -178,7 +179,7 @@ jobs:
           path: |
             ~/.blood
             ~/.cache/blood
-          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-awslc-${{ hashFiles('package.lock', 'awslc/package.lock') }}
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-awslc-${{ hashFiles('package.lock', 'workspace.blood') }}
           restore-keys: |
             blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
 
@@ -215,8 +216,8 @@ jobs:
       - name: Fetch Blood packages and build Pure & AWS-LC probes
         run: |
           blood pkg fetch
-          blood build compat/probes
-          (cd awslc && blood pkg fetch && blood build ../compat/probes_awslc)
+          blood build compat/probes -o .blood/bloody_jose_probe
+          blood build compat/probes_awslc -o .blood/bloody_jose_probe_awslc
 
       - name: Install compat dependencies
         if: steps.compat-cache.outputs.cache-hit != 'true'
@@ -225,8 +226,8 @@ jobs:
 
       - name: Run differential compat suite (PureCrypto)
         working-directory: compat
-        run: bun test
+        run: bun run test:pure
 
       - name: Run differential compat suite (AWS-LC)
         working-directory: compat
-        run: BLOODY_JOSE_PROBE_BIN=../awslc/.blood/bloody-jose-probe-awslc bun test
+        run: bun run test:awslc

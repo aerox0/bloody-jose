@@ -3,7 +3,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "bun test"
+    "test": "bun test",
+    "test:pure": "BLOODY_JOSE_PROBE_BIN=../.blood/bloody_jose_probe bun test",
+    "test:awslc": "BLOODY_JOSE_PROBE_BIN=../.blood/bloody_jose_probe_awslc bun test",
+    "test:all": "bun run test:pure && bun run test:awslc"
   },
   "dependencies": {
     "jose": "6.3.1"
