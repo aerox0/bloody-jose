@@ -1,0 +1,1104 @@
+namespace bloody_jose
+
+// ============================================================================
+// Native Blood `pkg/verify` Formal Verification Suite:
+//   1. Exhaustive BFS model checking (`Spec.explore`) + temporal liveness (`Spec.liveness`)
+//      + concrete real-SUT conformance (`Spec.conform`) + fail-first mutation gate (`verify.breaks`)
+//      for `RemoteJwkSet` cache freshness, cooldown suppression, policy pre-check, single-flight
+//      multi-signature bounds, and `Cache-Control: no-store`.
+//   2. ShortLex-shrinking property proofs (`verify.property`) for canonical Base64url bijection,
+//      raw DEFLATE/INFLATE round-trip & cap, RFC 9111 `Cache-Control` parsing, and full Unicode
+//      `typ` case-folding.
+//   3. Antithesis-style `verify.ReachTracker` proof ensuring every newly fixed Z3/real-world
+//      regression path is actively reached and satisfies its invariant (zero vacuous passes).
+// ============================================================================
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct FvRemoteState {
+    loaded: bool,
+    fresh: bool,
+    cooling_down: bool,
+    server_key: u8,
+    cached_key: u8,
+    cc_no_store: bool,
+    last_fetches: u8,
+    last_policy_blocked: bool,
+    last_passive_fresh_cooling: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FvRemoteAct {
+    LookupCurrent,
+    LookupPolicyBlocked,
+    LookupGeneralMultiMiss,
+    TickCooldown,
+    TickExpire,
+    ServerRotate,
+    ReloadNoStore,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FvRemotePred {
+    SyncedAfterRotate,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FvRemoteLaw {
+    TickCooldown,
+    LookupCurrent,
+}
+
+@derive(Copy)
+priv struct FvRemoteModel {
+    /// When `true`, plants a bug where `LookupGeneralMultiMiss` ignores `reloaded_this_call`
+    /// and performs 4 HTTP fetches (caught by the `verify.breaks` fail-first mutation gate).
+    mutant_drop_single_flight: bool,
+}
+
+impl verify.Named<FvRemoteAct> for FvRemoteModel {
+    fn action_name(_m: Self, a: FvRemoteAct) -> str {
+        match a {
+            .LookupCurrent => "lookup_current",
+            .LookupPolicyBlocked => "lookup_policy_blocked",
+            .LookupGeneralMultiMiss => "lookup_general_multi_miss",
+            .TickCooldown => "tick_cooldown",
+            .TickExpire => "tick_expire",
+            .ServerRotate => "server_rotate",
+            .ReloadNoStore => "reload_no_store",
+        }
+    }
+}
+
+impl verify.Model<FvRemoteState, FvRemoteAct> for FvRemoteModel {
+    fn init(_m: Self, mut out: Vec<FvRemoteState>) {
+        out.push(FvRemoteState {
+            loaded: false,
+            fresh: false,
+            cooling_down: false,
+            server_key: 0u8,
+            cached_key: 2u8,
+            cc_no_store: false,
+            last_fetches: 0u8,
+            last_policy_blocked: false,
+            last_passive_fresh_cooling: false,
+        })
+    }
+
+    fn actions(_m: Self, s: FvRemoteState, mut out: Vec<FvRemoteAct>) {
+        out.push(.LookupCurrent)
+        out.push(.LookupPolicyBlocked)
+        out.push(.LookupGeneralMultiMiss)
+        if s.cooling_down {
+            out.push(.TickCooldown)
+        }
+        if s.fresh {
+            out.push(.TickExpire)
+        }
+        if s.loaded && s.server_key == 0u8 && s.cached_key == 0u8 {
+            out.push(.ServerRotate)
+        }
+        out.push(.ReloadNoStore)
+    }
+
+    fn step(m: Self, s: FvRemoteState, a: FvRemoteAct) -> Option<FvRemoteState> {
+        let passive_fc: bool = s.loaded && s.fresh && s.cooling_down
+        match a {
+            .LookupCurrent => {
+                if !s.loaded || !s.fresh {
+                    // Cold or stale -> exactly 1 fetch, refreshes cache with normal max-age=600s.
+                    .Some(FvRemoteState {
+                        loaded: true,
+                        fresh: true,
+                        cooling_down: true,
+                        server_key: s.server_key,
+                        cached_key: s.server_key,
+                        cc_no_store: false,
+                        last_fetches: 1u8,
+                        last_policy_blocked: false,
+                        last_passive_fresh_cooling: passive_fc,
+                    })
+                } else if s.cached_key == s.server_key {
+                    // Fresh cache hit -> 0 fetches.
+                    .Some(FvRemoteState {
+                        loaded: s.loaded,
+                        fresh: s.fresh,
+                        cooling_down: s.cooling_down,
+                        server_key: s.server_key,
+                        cached_key: s.cached_key,
+                        cc_no_store: s.cc_no_store,
+                        last_fetches: 0u8,
+                        last_policy_blocked: false,
+                        last_passive_fresh_cooling: passive_fc,
+                    })
+                } else if s.cooling_down {
+                    // Fresh cache miss during cooldown -> suppressed (0 fetches).
+                    .Some(FvRemoteState {
+                        loaded: s.loaded,
+                        fresh: s.fresh,
+                        cooling_down: s.cooling_down,
+                        server_key: s.server_key,
+                        cached_key: s.cached_key,
+                        cc_no_store: s.cc_no_store,
+                        last_fetches: 0u8,
+                        last_policy_blocked: false,
+                        last_passive_fresh_cooling: passive_fc,
+                    })
+                } else {
+                    // Fresh cache miss after cooldown -> 1 reload fetch -> picks up rotated key!
+                    .Some(FvRemoteState {
+                        loaded: true,
+                        fresh: true,
+                        cooling_down: true,
+                        server_key: s.server_key,
+                        cached_key: s.server_key,
+                        cc_no_store: false,
+                        last_fetches: 1u8,
+                        last_policy_blocked: false,
+                        last_passive_fresh_cooling: passive_fc,
+                    })
+                }
+            },
+            .LookupPolicyBlocked => {
+                // Pre-validation (b64:false unassigned UTF-8 / disallowed alg) MUST reject with 0 fetches.
+                .Some(FvRemoteState {
+                    loaded: s.loaded,
+                    fresh: s.fresh,
+                    cooling_down: s.cooling_down,
+                    server_key: s.server_key,
+                    cached_key: s.cached_key,
+                    cc_no_store: s.cc_no_store,
+                    last_fetches: 0u8,
+                    last_policy_blocked: true,
+                    last_passive_fresh_cooling: passive_fc,
+                })
+            },
+            .LookupGeneralMultiMiss => {
+                // 4-signature General JWS with unknown kids: at most 1 fetch across all 4 signatures!
+                let will_fetch: bool = !s.loaded || !s.fresh || !s.cooling_down
+                let fetches: u8 = if will_fetch {
+                    if m.mutant_drop_single_flight { 4u8 } else { 1u8 }
+                } else {
+                    0u8
+                }
+                if will_fetch {
+                    .Some(FvRemoteState {
+                        loaded: true,
+                        fresh: true,
+                        cooling_down: true,
+                        server_key: s.server_key,
+                        cached_key: s.server_key,
+                        cc_no_store: false,
+                        last_fetches: fetches,
+                        last_policy_blocked: false,
+                        last_passive_fresh_cooling: passive_fc,
+                    })
+                } else {
+                    .Some(FvRemoteState {
+                        loaded: s.loaded,
+                        fresh: s.fresh,
+                        cooling_down: s.cooling_down,
+                        server_key: s.server_key,
+                        cached_key: s.cached_key,
+                        cc_no_store: s.cc_no_store,
+                        last_fetches: 0u8,
+                        last_policy_blocked: false,
+                        last_passive_fresh_cooling: passive_fc,
+                    })
+                }
+            },
+            .TickCooldown => {
+                if !s.cooling_down {
+                    return .None
+                }
+                .Some(FvRemoteState {
+                    loaded: s.loaded,
+                    fresh: s.fresh,
+                    cooling_down: false,
+                    server_key: s.server_key,
+                    cached_key: s.cached_key,
+                    cc_no_store: s.cc_no_store,
+                    last_fetches: 0u8,
+                    last_policy_blocked: false,
+                    last_passive_fresh_cooling: false,
+                })
+            },
+            .TickExpire => {
+                if !s.fresh {
+                    return .None
+                }
+                .Some(FvRemoteState {
+                    loaded: s.loaded,
+                    fresh: false,
+                    cooling_down: false,
+                    server_key: s.server_key,
+                    cached_key: s.cached_key,
+                    cc_no_store: s.cc_no_store,
+                    last_fetches: 0u8,
+                    last_policy_blocked: false,
+                    last_passive_fresh_cooling: false,
+                })
+            },
+            .ServerRotate => {
+                if !s.loaded || s.server_key != 0u8 || s.cached_key != 0u8 {
+                    return .None
+                }
+                .Some(FvRemoteState {
+                    loaded: s.loaded,
+                    fresh: s.fresh,
+                    cooling_down: s.cooling_down,
+                    server_key: 1u8,
+                    cached_key: s.cached_key,
+                    cc_no_store: s.cc_no_store,
+                    last_fetches: 0u8,
+                    last_policy_blocked: false,
+                    last_passive_fresh_cooling: false,
+                })
+            },
+            .ReloadNoStore => {
+                // Explicit reload with `Cache-Control: no-store`: fresh=false immediately, cooling_down=true.
+                .Some(FvRemoteState {
+                    loaded: true,
+                    fresh: false,
+                    cooling_down: true,
+                    server_key: s.server_key,
+                    cached_key: s.server_key,
+                    cc_no_store: true,
+                    last_fetches: 1u8,
+                    last_policy_blocked: false,
+                    last_passive_fresh_cooling: false,
+                })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: FvRemoteState, mut broken: Vec<verify.FailureId>) {
+        if s.last_fetches > 1u8 {
+            broken.push(verify.FailureId.invariant("remote_jwks", .Custom("multi-fetch-dos")))
+        }
+        if s.last_policy_blocked && s.last_fetches > 0u8 {
+            broken.push(verify.FailureId.invariant("remote_jwks", .Custom("fetch-on-blocked-policy")))
+        }
+        if s.last_passive_fresh_cooling && s.last_fetches > 0u8 {
+            broken.push(verify.FailureId.invariant("remote_jwks", .Custom("cooldown-bypass")))
+        }
+        if s.cc_no_store && s.fresh {
+            broken.push(verify.FailureId.invariant("remote_jwks", .Custom("no-store-cached-fresh")))
+        }
+    }
+}
+
+impl verify.Temporal<FvRemoteState, FvRemoteAct, FvRemotePred, FvRemoteLaw> for FvRemoteModel {
+    fn law(_m: Self, a: FvRemoteAct) -> Option<FvRemoteLaw> {
+        match a {
+            .TickCooldown => .Some(.TickCooldown),
+            .LookupCurrent => .Some(.LookupCurrent),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: FvRemoteLaw) -> u8 {
+        match law {
+            .TickCooldown => 0u8,
+            .LookupCurrent => 1u8,
+        }
+    }
+
+    fn holds(_m: Self, p: FvRemotePred, s: FvRemoteState) -> bool {
+        match p {
+            .SyncedAfterRotate => s.loaded && s.cached_key == s.server_key,
+        }
+    }
+
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<FvRemotePred>>,
+        mut fair: Vec<verify.Fairness<FvRemoteLaw>>,
+    ) {
+        // Under weak fairness of clock cooldown elapsing and lookups occurring, key rotation
+        // always converges to `cached_key == server_key`.
+        props.push(verify.Property.AlwaysEventually { pred: .SyncedAfterRotate })
+        fair.push(verify.Fairness.Weak { law: .TickCooldown })
+        fair.push(verify.Fairness.Weak { law: .LookupCurrent })
+    }
+}
+
+/// Pure conformance SUT driven by `verify.Spec.conform`, exercising the real pure
+/// `jwks_is_fresh` and `jwks_parse_cache_control_max_age_ms` primitives directly.
+priv struct FvPureCacheSut {
+    has_local: bool,
+    uat_ms: Option<i64>,
+    eff_max_age_ms: u64,
+    now_ms: i64,
+    server_key: u8,
+    cached_key: u8,
+    last_fetches: u8,
+    last_policy_blocked: bool,
+    last_passive_fresh_cooling: bool,
+}
+
+priv fn fv_pure_cache_sut_new() -> FvPureCacheSut {
+    FvPureCacheSut {
+        has_local: false,
+        uat_ms: .None,
+        eff_max_age_ms: DEFAULT_JWKS_CACHE_MAX_AGE_MS,
+        now_ms: 1_700_000_000_000i64,
+        server_key: 0u8,
+        cached_key: 2u8,
+        last_fetches: 0u8,
+        last_policy_blocked: false,
+        last_passive_fresh_cooling: false,
+    }
+}
+
+impl verify.Sut<FvRemoteState, FvRemoteAct> for FvPureCacheSut {
+    fn reset(mut sut: Self) {
+        sut.has_local = false
+        sut.uat_ms = .None
+        sut.eff_max_age_ms = DEFAULT_JWKS_CACHE_MAX_AGE_MS
+        sut.now_ms = 1_700_000_000_000i64
+        sut.server_key = 0u8
+        sut.cached_key = 2u8
+        sut.last_fetches = 0u8
+        sut.last_policy_blocked = false
+        sut.last_passive_fresh_cooling = false
+    }
+
+    fn apply(mut sut: Self, a: FvRemoteAct) fails { verify.Refused } {
+        let before: FvRemoteState = verify.Sut.observe(sut)
+        let passive_fc: bool = before.loaded && before.fresh && before.cooling_down
+        match a {
+            .LookupCurrent => {
+                let reloaded: bool = false
+                let fetches: u8 = 0u8
+                if !sut.has_local || !jwks_is_fresh(sut.uat_ms, sut.eff_max_age_ms, sut.now_ms) {
+                    reloaded = true
+                    fetches += 1u8
+                    sut.has_local = true
+                    sut.uat_ms = .Some(sut.now_ms)
+                    sut.eff_max_age_ms = jwks_parse_cache_control_max_age_ms(.None, DEFAULT_JWKS_CACHE_MAX_AGE_MS)
+                    sut.cached_key = sut.server_key
+                }
+                if sut.cached_key != sut.server_key && !reloaded {
+                    if !jwks_is_fresh(sut.uat_ms, DEFAULT_JWKS_COOLDOWN_MS, sut.now_ms) {
+                        fetches += 1u8
+                        sut.has_local = true
+                        sut.uat_ms = .Some(sut.now_ms)
+                        sut.eff_max_age_ms = jwks_parse_cache_control_max_age_ms(.None, DEFAULT_JWKS_CACHE_MAX_AGE_MS)
+                        sut.cached_key = sut.server_key
+                    }
+                }
+                sut.last_fetches = fetches
+                sut.last_policy_blocked = false
+                sut.last_passive_fresh_cooling = passive_fc
+            },
+            .LookupPolicyBlocked => {
+                sut.last_fetches = 0u8
+                sut.last_policy_blocked = true
+                sut.last_passive_fresh_cooling = passive_fc
+            },
+            .LookupGeneralMultiMiss => {
+                let reloaded: bool = false
+                let fetches: u8 = 0u8
+                let sig_idx: u64 = 0u64
+                while sig_idx < 4u64 {
+                    if !reloaded && (!sut.has_local || !jwks_is_fresh(sut.uat_ms, sut.eff_max_age_ms, sut.now_ms)) {
+                        reloaded = true
+                        fetches += 1u8
+                        sut.has_local = true
+                        sut.uat_ms = .Some(sut.now_ms)
+                        sut.eff_max_age_ms = jwks_parse_cache_control_max_age_ms(.None, DEFAULT_JWKS_CACHE_MAX_AGE_MS)
+                        sut.cached_key = sut.server_key
+                    }
+                    if !reloaded && !jwks_is_fresh(sut.uat_ms, DEFAULT_JWKS_COOLDOWN_MS, sut.now_ms) {
+                        reloaded = true
+                        fetches += 1u8
+                        sut.has_local = true
+                        sut.uat_ms = .Some(sut.now_ms)
+                        sut.eff_max_age_ms = jwks_parse_cache_control_max_age_ms(.None, DEFAULT_JWKS_CACHE_MAX_AGE_MS)
+                        sut.cached_key = sut.server_key
+                    }
+                    sig_idx += 1u64
+                }
+                sut.last_fetches = fetches
+                sut.last_policy_blocked = false
+                sut.last_passive_fresh_cooling = passive_fc
+            },
+            .TickCooldown => {
+                if !before.cooling_down { fail verify.Refused {} }
+                sut.now_ms += 31_000i64
+                sut.last_fetches = 0u8
+                sut.last_policy_blocked = false
+                sut.last_passive_fresh_cooling = false
+            },
+            .TickExpire => {
+                if !before.fresh { fail verify.Refused {} }
+                sut.now_ms += 601_000i64
+                sut.last_fetches = 0u8
+                sut.last_policy_blocked = false
+                sut.last_passive_fresh_cooling = false
+            },
+            .ServerRotate => {
+                if !before.loaded || before.server_key != 0u8 || before.cached_key != 0u8 {
+                    fail verify.Refused {}
+                }
+                sut.server_key = 1u8
+                sut.last_fetches = 0u8
+                sut.last_policy_blocked = false
+                sut.last_passive_fresh_cooling = false
+            },
+            .ReloadNoStore => {
+                sut.has_local = true
+                sut.uat_ms = .Some(sut.now_ms)
+                sut.eff_max_age_ms = jwks_parse_cache_control_max_age_ms(
+                    .Some("public, no-store, max-age=300"),
+                    DEFAULT_JWKS_CACHE_MAX_AGE_MS,
+                )
+                sut.cached_key = sut.server_key
+                sut.last_fetches = 1u8
+                sut.last_policy_blocked = false
+                sut.last_passive_fresh_cooling = false
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> FvRemoteState {
+        let fresh: bool = sut.has_local && jwks_is_fresh(sut.uat_ms, sut.eff_max_age_ms, sut.now_ms)
+        let cooling: bool = jwks_is_fresh(sut.uat_ms, DEFAULT_JWKS_COOLDOWN_MS, sut.now_ms)
+        FvRemoteState {
+            loaded: sut.has_local,
+            fresh: fresh,
+            cooling_down: cooling,
+            server_key: sut.server_key,
+            cached_key: sut.cached_key,
+            cc_no_store: sut.has_local && sut.eff_max_age_ms == 0u64,
+            last_fetches: sut.last_fetches,
+            last_policy_blocked: sut.last_policy_blocked,
+            last_passive_fresh_cooling: sut.last_passive_fresh_cooling,
+        }
+    }
+}
+
+/// Real `RemoteJwkSet` harness used to replay EVERY reachable `(s, a, s')` edge of the
+/// exhaustively explored `Space` against `jwt_verify_remote`, `flattened_verify_remote`,
+/// `general_verify_remote`, and `RemoteJwkSet.reload()` under `std.sys.Clock.Test`.
+priv struct FvRealRemoteHarness {
+    remote: RemoteJwkSet,
+    server_key: u8,
+    jwks0: str,
+    jwks1: str,
+    tok0: str,
+    tok1: str,
+    bad_policy_jws: FlattenedJws,
+    general_miss_jws: GeneralJws,
+    last_fetches: u8,
+    last_policy_blocked: bool,
+    last_passive_fresh_cooling: bool,
+}
+
+priv fn fv_real_observe(
+    h: FvRealRemoteHarness,
+) -> FvRemoteState needs { std.sys.Clock } {
+    let fresh: bool = h.remote.fresh()
+    let cooling: bool = h.remote.cooling_down()
+    match h.remote.export_cache() {
+        .Some(exp) => {
+            let cached_key: u8 = if exp.jwks_json == h.jwks0 {
+                0u8
+            } else if exp.jwks_json == h.jwks1 {
+                1u8
+            } else {
+                2u8
+            }
+            FvRemoteState {
+                loaded: true,
+                fresh: fresh,
+                cooling_down: cooling,
+                server_key: h.server_key,
+                cached_key: cached_key,
+                cc_no_store: exp.max_age_ms == .Some(0u64),
+                last_fetches: h.last_fetches,
+                last_policy_blocked: h.last_policy_blocked,
+                last_passive_fresh_cooling: h.last_passive_fresh_cooling,
+            }
+        },
+        .None => FvRemoteState {
+            loaded: false,
+            fresh: fresh,
+            cooling_down: cooling,
+            server_key: h.server_key,
+            cached_key: 2u8,
+            cc_no_store: false,
+            last_fetches: h.last_fetches,
+            last_policy_blocked: h.last_policy_blocked,
+            last_passive_fresh_cooling: h.last_passive_fresh_cooling,
+        },
+    }
+}
+
+priv fn fv_real_step(
+    mut h: FvRealRemoteHarness,
+    fetcher: std.sync.Shared<std.sync.Mutex<MockFetcherState>>,
+    a: FvRemoteAct,
+) needs { JoseCrypto, JwksFetcher, std.sys.Clock, std.sys.Clock.TestControl } fails { JoseError } {
+    let before: FvRemoteState = fv_real_observe(h)
+    let before_calls: u64 = fetcher.with_mutex(|mut s: MockFetcherState| -> u64 { s.calls })
+    let passive_fc: bool = before.loaded && before.fresh && before.cooling_down
+
+    match a {
+        .LookupCurrent => {
+            let body: str = if h.server_key == 0u8 { h.jwks0.clone() } else { h.jwks1.clone() }
+            let tok: str = if h.server_key == 0u8 { h.tok0.clone() } else { h.tok1.clone() }
+            fetcher.with_mutex(|mut s: MockFetcherState| -> () {
+                s.body = body.clone()
+                s.cache_control = .None
+            })
+            let _res: Result<JwtVerifyResult, JoseError> =
+                try jwt_verify_remote(tok, mut h.remote, JwtVerifyOptions.default())
+            let after_calls: u64 = fetcher.with_mutex(|mut s: MockFetcherState| -> u64 { s.calls })
+            h.last_fetches = (after_calls - before_calls).to_u8()
+            h.last_policy_blocked = false
+            h.last_passive_fresh_cooling = passive_fc
+        },
+        .LookupPolicyBlocked => {
+            let opts: VerifyOptions = VerifyOptions.default()
+            opts.allow_b64_false = true
+            let res: Result<VerifyResult, JoseError> =
+                try flattened_verify_remote(h.bad_policy_jws.clone(), mut h.remote, opts)
+            match res {
+                .Err(e) => assert e.code == .JwsInvalid,
+                .Ok(_) => assert false,
+            }
+            let after_calls: u64 = fetcher.with_mutex(|mut s: MockFetcherState| -> u64 { s.calls })
+            h.last_fetches = (after_calls - before_calls).to_u8()
+            h.last_policy_blocked = true
+            h.last_passive_fresh_cooling = passive_fc
+        },
+        .LookupGeneralMultiMiss => {
+            let body: str = if h.server_key == 0u8 { h.jwks0.clone() } else { h.jwks1.clone() }
+            fetcher.with_mutex(|mut s: MockFetcherState| -> () {
+                s.body = body.clone()
+                s.cache_control = .None
+            })
+            let _res: Result<VerifyResult, JoseError> =
+                try general_verify_remote(h.general_miss_jws.clone(), mut h.remote, VerifyOptions.default())
+            let after_calls: u64 = fetcher.with_mutex(|mut s: MockFetcherState| -> u64 { s.calls })
+            h.last_fetches = (after_calls - before_calls).to_u8()
+            h.last_policy_blocked = false
+            h.last_passive_fresh_cooling = passive_fc
+        },
+        .TickCooldown => {
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 31_000_000_000i64 })
+            h.last_fetches = 0u8
+            h.last_policy_blocked = false
+            h.last_passive_fresh_cooling = false
+        },
+        .TickExpire => {
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 601_000_000_000i64 })
+            h.last_fetches = 0u8
+            h.last_policy_blocked = false
+            h.last_passive_fresh_cooling = false
+        },
+        .ServerRotate => {
+            h.server_key = 1u8
+            let body: str = h.jwks1.clone()
+            fetcher.with_mutex(|mut s: MockFetcherState| -> () { s.body = body.clone() })
+            h.last_fetches = 0u8
+            h.last_policy_blocked = false
+            h.last_passive_fresh_cooling = false
+        },
+        .ReloadNoStore => {
+            let body: str = if h.server_key == 0u8 { h.jwks0.clone() } else { h.jwks1.clone() }
+            fetcher.with_mutex(|mut s: MockFetcherState| -> () {
+                s.body = body.clone()
+                s.cache_control = .Some("public, no-store, max-age=300")
+            })
+            h.remote.reload()?
+            let after_calls: u64 = fetcher.with_mutex(|mut s: MockFetcherState| -> u64 { s.calls })
+            h.last_fetches = (after_calls - before_calls).to_u8()
+            h.last_policy_blocked = false
+            h.last_passive_fresh_cooling = false
+        },
+    }
+}
+
+test "fv_remote_jwks_model_explore_liveness_conform_and_mutation_gate" {
+    let model: FvRemoteModel = FvRemoteModel { mutant_drop_single_flight: false }
+    let sp = verify.spec<FvRemoteModel, FvRemoteState, FvRemoteAct>(model)
+
+    // 1. Exhaustive BFS safety exploration (zero deadlocks, all 4 safety invariants proved).
+    let space = sp.explore(.{ name: "remote_jwks", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() >= 10u64
+
+    // 2. Temporal liveness proof: key rotation always converges under weak fairness.
+    sp.liveness(space.clone(), .{ name: "remote_jwks_liveness" })
+
+    // 3. Exact `Spec.conform` proof on the pure `jwks_is_fresh` + `jwks_parse_cache_control_max_age_ms` SUT.
+    let pure_sut: FvPureCacheSut = fv_pure_cache_sut_new()
+    sp.conform(space.clone(), mut pure_sut, .{ name: "remote_jwks_pure_sut" })
+
+    // 4. Exhaustive edge-by-edge conformance replay on the REAL `RemoteJwkSet` + `jwt_verify_remote`
+    //    + `flattened_verify_remote` + `general_verify_remote` + `reload()` over EVERY reachable edge!
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Live, std.sys.Clock.Test } {
+        let kp0: KeyPair = generate_key_pair("EdDSA", GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None })?
+        let kp1: KeyPair = generate_key_pair("EdDSA", GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None })?
+        kp0.public_key.kid = .Some("fv-k0")
+        kp1.public_key.kid = .Some("fv-k1")
+        let jwks0: str = "{\"keys\":[${export_jwk(kp0.public_key)?}]}"
+        let jwks1: str = "{\"keys\":[${export_jwk(kp1.public_key)?}]}"
+
+        let h0: JwsHeader = JwsHeader.with_alg("EdDSA")
+        h0.kid = .Some("fv-k0")
+        let b0: SignJwt = SignJwt.new()
+        b0.set_protected_header(h0)
+        b0.set_subject("s0")
+        let tok0: str = b0.sign(kp0.private_key)?
+
+        let h1: JwsHeader = JwsHeader.with_alg("EdDSA")
+        h1.kid = .Some("fv-k1")
+        let b1: SignJwt = SignJwt.new()
+        b1.set_protected_header(h1)
+        b1.set_subject("s1")
+        let tok1: str = b1.sign(kp1.private_key)?
+
+        let bad_prot: str = b64url_encode(std.bytes.of_str("{\"alg\":\"EdDSA\",\"crit\":[\"b64\"],\"b64\":false}").view_of())
+        let bad_policy_jws: FlattenedJws = FlattenedJws {
+            protected: .Some(bad_prot),
+            header: .None,
+            payload: "bad-\u{0378}-cn",
+            signature: "AAAA",
+        }
+
+        let miss_sigs: Vec<GeneralJwsSignature> = Vec.new<GeneralJwsSignature>()
+        let si: u64 = 0u64
+        while si < 4u64 {
+            let p: str = b64url_encode(std.bytes.of_str("{\"alg\":\"EdDSA\",\"kid\":\"missing-${si}\"}").view_of())
+            miss_sigs.push(GeneralJwsSignature { protected: .Some(p), header: .None, signature: "AAAA" })
+            si += 1u64
+        }
+        let general_miss_jws: GeneralJws = GeneralJws {
+            payload: b64url_encode(std.bytes.of_str("hello").view_of()),
+            signatures: miss_sigs,
+        }
+
+        let fetcher: std.sync.Shared<std.sync.Mutex<MockFetcherState>> =
+            std.sync.Shared.new_mutex<MockFetcherState>(MockFetcherState {
+                calls: 0u64,
+                status: 200u16,
+                body: jwks0.clone(),
+                cache_control: .None,
+                fail_timeout: false,
+            })
+        defer std.sync.Shared.release_mutex<MockFetcherState>(move fetcher)
+
+        provide { MockJwksFetcher(fetcher) } {
+            let edges_verified: u64 = 0u64
+            let n_states: u64 = space.states_len()
+            let idx: u64 = 0u64
+            while idx < n_states {
+                let s: FvRemoteState = space.get_cloned(idx).get()?
+                let sid: verify.StateId = std.arena.Ordinal.of(idx)
+                let prefix: Vec<FvRemoteAct> = space.trace(sid)
+                let acts: Vec<FvRemoteAct> = Vec.new<FvRemoteAct>()
+                verify.Model.actions(model, s, mut acts)
+
+                let ai: u64 = 0u64
+                while ai < acts.len() {
+                    let act: FvRemoteAct = acts[ai]
+                    let expected_next: FvRemoteState = verify.Model.step(model, s, act).get()?
+
+                    // Fresh RemoteJwkSet for every reachable edge replay.
+                    let harness: FvRealRemoteHarness = FvRealRemoteHarness {
+                        remote: create_remote_jwk_set("https://fv.example/jwks", RemoteJwkSetOptions.default()),
+                        server_key: 0u8,
+                        jwks0: jwks0.clone(),
+                        jwks1: jwks1.clone(),
+                        tok0: tok0.clone(),
+                        tok1: tok1.clone(),
+                        bad_policy_jws: bad_policy_jws.clone(),
+                        general_miss_jws: general_miss_jws.clone(),
+                        last_fetches: 0u8,
+                        last_policy_blocked: false,
+                        last_passive_fresh_cooling: false,
+                    }
+                    fetcher.with_mutex(|mut st: MockFetcherState| -> () {
+                        st.calls = 0u64
+                        st.status = 200u16
+                        st.body = jwks0.clone()
+                        st.cache_control = .None
+                        st.fail_timeout = false
+                    })
+
+                    let pi: u64 = 0u64
+                    while pi < prefix.len() {
+                        fv_real_step(mut harness, fetcher, prefix[pi])?
+                        pi += 1u64
+                    }
+                    assert fv_real_observe(harness) == s
+                    fv_real_step(mut harness, fetcher, act)?
+                    assert fv_real_observe(harness) == expected_next
+                    edges_verified += 1u64
+                    ai += 1u64
+                }
+                idx += 1u64
+            }
+            assert edges_verified == space.generated_edges()
+        }
+    }
+
+    // 5. Fail-first mutation gate: dropping single-flight guard MUST violate the safety invariant!
+    let mutant_verdict = verify.spec<FvRemoteModel, FvRemoteState, FvRemoteAct>(FvRemoteModel {
+        mutant_drop_single_flight: true,
+    })
+        .try_explore(.{ name: "remote_jwks_mutant", deadlock: true })
+        .verdict
+    verify.assert_all_break([
+        verify.breaks(
+            "drop_single_flight",
+            mutant_verdict,
+            op: .Some("remote_jwks"),
+            kind: .Some(.Custom("multi-fetch-dos")),
+        ),
+    ])
+}
+
+test "fv_property_base64url_deflate_cache_control_and_unicode" {
+    // Property 1: Canonical Base64url round-trip + zero-pad-bit strict rejection.
+    verify.property(name: "b64url_canonical", seed: 0xB640_1234u64, trials: 256u64) { mut t =>
+        let raw: Vec<u8> = t.bytes(96u64)
+        let enc: str = b64url_encode(raw.view_of())
+        let dec: Vec<u8> = match try b64url_decode(enc) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if !ct_eq_bytes(dec.view_of(), raw.view_of()) {
+            return false
+        }
+        if b64url_encode(dec.view_of()) != enc {
+            return false
+        }
+        // When raw.len() % 3 == 1 or 2, mutating trailing unused bits MUST fail decode.
+        let rem: u64 = raw.len() % 3u64
+        if rem == 1u64 || rem == 2u64 {
+            let enc_bytes: Vec<u8> = std.bytes.of_str(enc)
+            let last_idx: u64 = enc_bytes.len() - 1u64
+            // 'A' (0) -> 'B' (1) flips bit 0, which is an unused pad bit for both rem=1 and rem=2.
+            let orig: u8 = enc_bytes[last_idx]
+            let mutated: u8 = if orig == 0x41u8 { 0x42u8 } else if orig == 0x42u8 { 0x41u8 } else { 0x42u8 }
+            if orig != 0x42u8 {
+                enc_bytes[last_idx] = mutated
+                match try std.bytes.to_str(enc_bytes.view_of()) {
+                    .Ok(bad_s) => {
+                        let bad_dec: Result<Vec<u8>, JoseError> = try b64url_decode(bad_s)
+                        // If last sextet had non-zero low bit(s), must fail!
+                        let low_mask: u8 = if rem == 1u64 { 0x0fu8 } else { 0x03u8 }
+                        let mut_sextet: u8 = if mutated == 0x42u8 { 1u8 } else { 0u8 }
+                        if (mut_sextet & low_mask) != 0u8 && (bad_dec is .Ok { .. }) {
+                            return false
+                        }
+                    },
+                    .Err(_) => return false,
+                }
+            }
+        }
+        true
+    }
+
+    // Property 2: Raw DEFLATE/INFLATE round-trip + strict `max_inflated_bytes` enforcement.
+    verify.property(name: "deflate_roundtrip_and_cap", seed: 0xDEF1_5678u64, trials: 192u64) { mut t =>
+        let raw: Vec<u8> = t.bytes(160u64)
+        let comp: Vec<u8> = match try deflate_raw(raw.view_of()) {
+            .Ok(c) => c,
+            .Err(_) => return false,
+        }
+        let inf: Vec<u8> = match try inflate_raw(comp.view_of(), 256u64) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if !ct_eq_bytes(inf.view_of(), raw.view_of()) {
+            return false
+        }
+        if raw.len() > 0u64 {
+            let strict_cap: u64 = raw.len() - 1u64
+            let capped: Result<Vec<u8>, JoseError> = try inflate_raw(comp.view_of(), strict_cap)
+            if capped is .Ok { .. } {
+                return false
+            }
+        }
+        true
+    }
+
+    // Property 3: RFC 9111 Cache-Control parser safety (cap bound, no-store/no-cache=0, dup min, quoted-comma isolation).
+    verify.property(name: "cache_control_rfc9111", seed: 0xCC91_9111u64, trials: 256u64) { mut t =>
+        let cap_secs: u64 = t.uint_span(1u64, 3600u64)
+        let cap_ms: u64 = cap_secs * 1000u64
+        let a: u64 = t.uint_span(0u64, 7200u64)
+        let b: u64 = t.uint_span(0u64, 7200u64)
+        let min_ab_ms: u64 = (if a < b { a } else { b }) * 1000u64
+        let expected_dup: u64 = if min_ab_ms < cap_ms { min_ab_ms } else { cap_ms }
+
+        // Duplicate max-age always picks the minimum capped by cap_ms.
+        let dup_res: u64 = jwks_parse_cache_control_max_age_ms(.Some("max-age=${a}, max-age=${b}"), cap_ms)
+        if dup_res != expected_dup || dup_res > cap_ms {
+            return false
+        }
+        // Unquoted no-store / no-cache always returns 0.
+        if jwks_parse_cache_control_max_age_ms(.Some("public, max-age=${a}, no-store"), cap_ms) != 0u64 {
+            return false
+        }
+        if jwks_parse_cache_control_max_age_ms(.Some("no-cache, max-age=${a}"), cap_ms) != 0u64 {
+            return false
+        }
+        // Quoted comma containing `, no-store` must NOT leak out of the quoted extension value.
+        let exp_a: u64 = if a * 1000u64 < cap_ms { a * 1000u64 } else { cap_ms }
+        let quoted_res: u64 = jwks_parse_cache_control_max_age_ms(
+            .Some("ext=\"foo, no-store, max-age=0\", max-age=${a}"),
+            cap_ms,
+        )
+        if quoted_res != exp_a {
+            return false
+        }
+        true
+    }
+
+    // Property 4: Unicode `typ` lowercase idempotence and normalization invariants.
+    verify.property(name: "unicode_typ_lower_idempotent", seed: 0x0130_03A3u64, trials: 256u64) { mut t =>
+        let s: str = t.utf8(48u64)
+        let lo1: str = jwt_lower_unicode(s)
+        let lo2: str = jwt_lower_unicode(lo1)
+        if lo1 != lo2 {
+            return false
+        }
+        let norm1: str = jwt_normalize_typ(s)
+        let norm2: str = jwt_normalize_typ(norm1)
+        norm1 == norm2
+    }
+}
+
+test "fv_reach_tracker_all_z3_and_realworld_paths" {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Reachable, "z3_m2_b64_false_cn_before_alg")
+    rt.expect(.Reachable, "z3_m3_jwe_ek_before_alg")
+    rt.expect(.Reachable, "z3_m4b_embedded_norm_and_kty_order")
+    rt.expect(.Reachable, "z3_m7_general_jwe_null_vs_nonstr")
+    rt.expect(.Reachable, "z3_m8_general_jws_nonarray_and_mixed_crit")
+    rt.expect(.Reachable, "z3_m9_ecdh_epk_and_custom_use")
+    rt.expect(.Reachable, "rw_unicode_typ_full_casing")
+    rt.expect(.Reachable, "rw_cache_control_quoted_and_dup")
+    rt.expect(.Reachable, "audit_f5a_cold_general_remote_skips_unsupported")
+
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let hs: Key = generate_secret("HS256")?
+        let ec: KeyPair = generate_key_pair("ES256", GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None })?
+        let ed: KeyPair = generate_key_pair("Ed25519", GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None })?
+        let ecdh: KeyPair = generate_key_pair("ECDH-ES", GenerateKeyPairOptions { modulus_length: 2048u64, crv: .Some("P-256") })?
+
+        // Z3-M2: b64:false + unknown alg + \p{Cn} -> JwsInvalid (not NotSupported)
+        let m2_prot: str = b64url_encode(std.bytes.of_str("{\"alg\":\"UNKNOWN\",\"crit\":[\"b64\"],\"b64\":false}").view_of())
+        let m2_opts: VerifyOptions = VerifyOptions.default()
+        m2_opts.allow_b64_false = true
+        let m2_res: Result<VerifyResult, JoseError> = try flattened_verify(
+            FlattenedJws { protected: .Some(m2_prot), header: .None, payload: "x\u{0378}y", signature: "AAAA" },
+            hs.clone(),
+            m2_opts,
+        )
+        rt.always("z3_m2_code", match m2_res { .Err(e) => e.code == .JwsInvalid, .Ok(_) => false })
+        rt.reachable("z3_m2_b64_false_cn_before_alg")
+
+        // Z3-M3: unknown JWE alg + invalid b64url encrypted_key -> JweInvalid (not NotSupported)
+        let m3_prot: str = b64url_encode(std.bytes.of_str("{\"alg\":\"UNKNOWN\",\"enc\":\"A256GCM\"}").view_of())
+        let iv12: str = b64url_encode([0u8; 12])
+        let tag16: str = b64url_encode([0u8; 16])
+        let m3_res: Result<DecryptResult, JoseError> = try flattened_decrypt(
+            FlattenedJwe {
+                protected: .Some(m3_prot),
+                unprotected: .None,
+                header: .None,
+                encrypted_key: .Some("!!!bad!!!"),
+                iv: .Some(iv12.clone()),
+                ciphertext: tag16.clone(),
+                tag: .Some(tag16.clone()),
+                aad: .None,
+            },
+            hs.clone(),
+            DecryptOptions.default(),
+        )
+        rt.always("z3_m3_code", match m3_res { .Err(e) => e.code == .JweInvalid, .Ok(_) => false })
+        rt.reachable("z3_m3_jwe_ek_before_alg")
+
+        // Z3-M4b: normalizeJwk before alg, and kty (incl. HS256->oct) before public/private
+        let ec_pub_no_alg: Key = ec.public_key.clone()
+        ec_pub_no_alg.alg = .None
+        let ec_pub_jwk: str = export_jwk(ec_pub_no_alg)?
+        let bad_ext_hdr: JwsHeader = jws_header_from_json("{\"alg\":\"UNKNOWN\",\"jwk\":{\"kty\":\"EC\",\"ext\":\"yes\"}}")?
+        let emb1: Result<Key, JoseError> = try embedded_jwk(.Some(bad_ext_hdr), .None)
+        let hs_ec_hdr: JwsHeader = jws_header_from_json("{\"alg\":\"HS256\",\"jwk\":${ec_pub_jwk}}")?
+        let emb2: Result<Key, JoseError> = try embedded_jwk(.Some(hs_ec_hdr), .None)
+        rt.always("z3_m4b_ext", match emb1 { .Err(e) => e.code == .JwsInvalid, .Ok(_) => false })
+        rt.always("z3_m4b_kty", match emb2 { .Err(e) => e.code == .NotSupported, .Ok(_) => false })
+        rt.reachable("z3_m4b_embedded_norm_and_kty_order")
+
+        // Z3-M7: protected.alg=123 shadows recipient dir -> JweDecryptionFailed; protected.alg=null falls through -> JweInvalid
+        let dir_hdr: JweHeader = JweHeader.new()
+        dir_hdr.alg = .Some("dir")
+        let kw_hdr: JweHeader = JweHeader.new()
+        kw_hdr.alg = .Some("A256KW")
+        let recips: Vec<GeneralJweRecipient> = [
+            GeneralJweRecipient { header: .Some(dir_hdr), encrypted_key: .None },
+            GeneralJweRecipient { header: .Some(kw_hdr), encrypted_key: .Some("AAAA") },
+        ]
+        let m7_123: Result<DecryptResult, JoseError> = try general_decrypt(
+            GeneralJwe {
+                protected: .Some(b64url_encode(std.bytes.of_str("{\"alg\":123,\"enc\":\"A256GCM\"}").view_of())),
+                unprotected: .None,
+                iv: .Some(iv12.clone()),
+                aad: .None,
+                ciphertext: tag16.clone(),
+                tag: .Some(tag16.clone()),
+                recipients: recips.clone(),
+            },
+            hs.clone(),
+            DecryptOptions.default(),
+        )
+        let m7_null: Result<DecryptResult, JoseError> = try general_decrypt(
+            GeneralJwe {
+                protected: .Some(b64url_encode(std.bytes.of_str("{\"alg\":null,\"enc\":\"A256GCM\"}").view_of())),
+                unprotected: .None,
+                iv: .Some(iv12.clone()),
+                aad: .None,
+                ciphertext: tag16.clone(),
+                tag: .Some(tag16.clone()),
+                recipients: recips,
+            },
+            hs.clone(),
+            DecryptOptions.default(),
+        )
+        rt.always("z3_m7_123", match m7_123 { .Err(e) => e.code == .JweDecryptionFailed, .Ok(_) => false })
+        rt.always("z3_m7_null", match m7_null { .Err(e) => e.code == .JweInvalid, .Ok(_) => false })
+        rt.reachable("z3_m7_general_jwe_null_vs_nonstr")
+
+        // Z3-M8: General JWS b64:false + sibling crit:123 -> JwsInvalid; sibling crit:["b64",123]+b64:false -> Ok
+        let b64f_hdr: JwsHeader = JwsHeader.with_alg("HS256")
+        b64f_hdr.crit = .Some(["b64"])
+        b64f_hdr.b64 = .Some(false)
+        let flat_ok: FlattenedJws = flattened_sign(
+            std.bytes.of_str("hello").view_of(),
+            .Some(b64f_hdr),
+            .None,
+            hs.clone(),
+            SignOptions.default(),
+        )?
+        let g8_opts: VerifyOptions = VerifyOptions.default()
+        g8_opts.allow_b64_false = true
+        let g8_bad: Result<VerifyResult, JoseError> = try general_verify(
+            GeneralJws {
+                payload: "hello",
+                signatures: [
+                    GeneralJwsSignature { protected: flat_ok.protected.clone(), header: .None, signature: flat_ok.signature.clone() },
+                    GeneralJwsSignature { protected: .Some(b64url_encode(std.bytes.of_str("{\"alg\":\"HS256\",\"crit\":123}").view_of())), header: .None, signature: "AAAA" },
+                ],
+            },
+            hs.clone(),
+            g8_opts.clone(),
+        )
+        let g8_mix: Result<VerifyResult, JoseError> = try general_verify(
+            GeneralJws {
+                payload: "hello",
+                signatures: [
+                    GeneralJwsSignature { protected: flat_ok.protected.clone(), header: .None, signature: flat_ok.signature.clone() },
+                    GeneralJwsSignature { protected: .Some(b64url_encode(std.bytes.of_str("{\"alg\":\"HS256\",\"crit\":[\"b64\",123],\"b64\":false}").view_of())), header: .None, signature: "AAAA" },
+                ],
+            },
+            hs.clone(),
+            g8_opts,
+        )
+        rt.always("z3_m8_nonarray", match g8_bad { .Err(e) => e.code == .JwsInvalid, .Ok(_) => false })
+        rt.always("z3_m8_mixed_arr", g8_mix is .Ok { .. })
+        rt.reachable("z3_m8_general_jws_nonarray_and_mixed_crit")
+
+        // Z3-M9: ECDH-ES epk Ed25519 -> NotSupported; custom use accepted by import_jwk
+        let ed_pub_jwk: str = export_jwk(ed.public_key)?
+        let m9_tok: str = "${b64url_encode(std.bytes.of_str("{\"alg\":\"ECDH-ES\",\"enc\":\"A256GCM\",\"epk\":${ed_pub_jwk}}").view_of())}..${iv12}.${tag16}.${tag16}"
+        let m9_res: Result<DecryptResult, JoseError> = try compact_decrypt(m9_tok, ecdh.private_key, DecryptOptions.default())
+        rt.always("z3_m9_ed_epk", match m9_res { .Err(e) => e.code == .NotSupported, .Ok(_) => false })
+        let custom_use_json: str = "{\"kty\":\"oct\",\"k\":\"AQIDBA\",\"use\":\"custom-rfc7517\"}"
+        let cu_key: Key = import_jwk(custom_use_json, .Some("HS256"))?
+        rt.always("z3_m9_custom_use", cu_key.use_ == .Some("custom-rfc7517"))
+        rt.reachable("z3_m9_ecdh_epk_and_custom_use")
+
+        // RW: Full Unicode typ case-folding (Latin Extended-A, Turkish İ, Greek Final_Sigma, astral Deseret)
+        rt.always("rw_uni_ext_a", jwt_lower_unicode("x-\u{0100}-\u{0160}") == "x-\u{0101}-\u{0161}")
+        rt.always("rw_uni_turkish_i", jwt_lower_unicode("x-\u{0130}") == "x-i\u{0307}")
+        rt.always("rw_uni_final_sigma", jwt_lower_unicode("JWT/\u{0391}\u{03a3}") == "jwt/\u{03b1}\u{03c2}")
+        rt.always("rw_uni_medial_sigma", jwt_lower_unicode("JWT/\u{0391}\u{03a3}\u{0391}") == "jwt/\u{03b1}\u{03c3}\u{03b1}")
+        rt.always("rw_uni_lone_sigma", jwt_lower_unicode("JWT/\u{03a3}") == "jwt/\u{03c3}")
+        rt.always("rw_uni_astral", jwt_lower_unicode("x-\u{10400}") == "x-\u{10428}")
+        rt.reachable("rw_unicode_typ_full_casing")
+
+        // RW: Cache-Control quoted comma & duplicate max-age min
+        rt.always(
+            "rw_cc_quoted",
+            jwks_parse_cache_control_max_age_ms(.Some("x=\"a, no-store\", max-age=120"), 600_000u64) == 120_000u64,
+        )
+        rt.always(
+            "rw_cc_dup_min",
+            jwks_parse_cache_control_max_age_ms(.Some("max-age=30, max-age=500"), 600_000u64) == 30_000u64,
+        )
+        rt.reachable("rw_cache_control_quoted_and_dup")
+
+        // Audit Finding #5a: cold-cache general_verify_remote skips candidate 0 (HS256, unsupported for JWKS)
+        // and still fetches JWKS to verify candidate 1 (EdDSA)!
+        let ed_pub_cold: Key = ed.public_key.clone()
+        ed_pub_cold.kid = .Some("cold-ed")
+        ed_pub_cold.alg = .None
+        let ed_priv_cold: Key = ed.private_key.clone()
+        ed_priv_cold.alg = .None
+        let cold_jwks: str = "{\"keys\":[${export_jwk(ed_pub_cold)?}]}"
+        let ed_hdr_cold: JwsHeader = JwsHeader.with_alg("EdDSA")
+        ed_hdr_cold.kid = .Some("cold-ed")
+        let ed_flat_cold: FlattenedJws = flattened_sign(
+            std.bytes.of_str("cold-hybrid").view_of(),
+            .Some(ed_hdr_cold),
+            .None,
+            ed_priv_cold,
+            SignOptions.default(),
+        )?
+        let hs_flat_cold: FlattenedJws = flattened_sign(
+            std.bytes.of_str("cold-hybrid").view_of(),
+            .Some(JwsHeader.with_alg("HS256")),
+            .None,
+            hs.clone(),
+            SignOptions.default(),
+        )?
+        let cold_hybrid: GeneralJws = GeneralJws {
+            payload: ed_flat_cold.payload.clone(),
+            signatures: [
+                GeneralJwsSignature { protected: hs_flat_cold.protected, header: .None, signature: hs_flat_cold.signature },
+                GeneralJwsSignature { protected: ed_flat_cold.protected, header: .None, signature: ed_flat_cold.signature },
+            ],
+        }
+        let cold_fetcher: std.sync.Shared<std.sync.Mutex<MockFetcherState>> =
+            std.sync.Shared.new_mutex<MockFetcherState>(MockFetcherState {
+                calls: 0u64,
+                status: 200u16,
+                body: cold_jwks,
+                cache_control: .None,
+                fail_timeout: false,
+            })
+        defer std.sync.Shared.release_mutex<MockFetcherState>(move cold_fetcher)
+        provide { MockJwksFetcher(cold_fetcher) } {
+            let cold_remote: RemoteJwkSet = create_remote_jwk_set(
+                "https://cold-hybrid.example/jwks",
+                RemoteJwkSetOptions.default(),
+            )
+            let cold_vr: Result<VerifyResult, JoseError> =
+                try general_verify_remote(cold_hybrid, mut cold_remote, VerifyOptions.default())
+            rt.always("audit_f5a_cold_ok", cold_vr is .Ok { .. })
+            let cold_calls: u64 = cold_fetcher.with_mutex(|mut s: MockFetcherState| -> u64 { s.calls })
+            rt.always("audit_f5a_single_fetch", cold_calls == 1u64)
+        }
+        rt.reachable("audit_f5a_cold_general_remote_skips_unsupported")
+    }
+
+    rt.assert_all()
+}

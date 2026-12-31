@@ -937,26 +937,32 @@ pub fn import_jwk(jwk_json: str, alg: Option<str>) -> Key needs { JoseCrypto } f
     let kty: str = json_req_str(obj, "kty")?
     let kid: Option<str> = json_opt_str(obj, "kid")?
     let jwk_alg: Option<str> = json_opt_str(obj, "alg")?
+    // RFC 7517 §4.2 ("Other values MAY be used") & `panva/jose` v6.3.1: allow arbitrary string
+    // `use` values on JWK import; operation-level checks (`validate_jws_key`, `validate_jwe_key`,
+    // `LocalJwkSet`, `embedded_jwk`) enforce `"sig"` / `"enc"` when consuming the key.
     let use_: Option<str> = json_opt_str(obj, "use")?
-    match use_.clone() {
-        .Some(u) => if u != "sig" && u != "enc" {
-            fail JoseError.new(.JwkInvalid, "invalid JWK use parameter")
-        },
-        .None => (),
-    }
     let key_ops: Option<Vec<str>> = json_opt_key_ops(obj)?
     let ext: Option<bool> = json_opt_bool(obj, "ext")?
 
-    let eff_alg: Option<str> = match (jwk_alg.clone(), alg.clone()) {
-        (.Some(a), .Some(b)) => {
-            if a != b {
-                fail JoseError.new(.JwkInvalid, "JWK alg does not match requested algorithm")
-            }
-            .Some(a)
-        },
-        (.Some(a), .None) => .Some(a),
-        (.None, .Some(b)) => .Some(b),
-        (.None, .None) => .None,
+    // Matching `panva/jose` v6.3.1 (`key/import.ts:302-340`): for AKP keys (RFC 9964 §3),
+    // `jwk.alg` is required and must match an explicit `alg` argument; for other key types,
+    // an explicit `alg` argument overrides `jwk.alg` (defaulting to `jwk.alg` when absent).
+    let eff_alg: Option<str> = if kty == "AKP" {
+        match (jwk_alg.clone(), alg.clone()) {
+            (.Some(a), .Some(b)) => {
+                if a != b {
+                    fail JoseError.new(.JwkInvalid, "JWK alg does not match requested algorithm")
+                }
+                .Some(a)
+            },
+            (.Some(a), .None) => .Some(a),
+            (.None, _) => .None,
+        }
+    } else {
+        match alg.clone() {
+            .Some(b) => .Some(b),
+            .None => jwk_alg.clone(),
+        }
     }
 
     let material: KeyMaterial = match kty {

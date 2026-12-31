@@ -706,6 +706,18 @@ pub fn embedded_jwk(
     } catch {
         _ => fail JoseError.new(.JwsInvalid, "Invalid Embedded JWK"),
     }
+    // Matching `panva/jose` v6.3.1 (`jwk/embedded.ts:56-63`): normalize `ext` and `key_ops`
+    // BEFORE `jwsAlgorithm(alg)`.
+    let _norm_ext: Option<bool> = try {
+        json_opt_bool(obj, "ext")?
+    } catch {
+        _ => fail JoseError.new(.JwsInvalid, "Invalid Embedded JWK"),
+    }
+    let _norm_ops: Option<Vec<str>> = try {
+        json_opt_key_ops(obj)?
+    } catch {
+        _ => fail JoseError.new(.JwsInvalid, "Invalid Embedded JWK"),
+    }
     let alg: str = match hdr.alg {
         .Some(a) => a,
         .None => fail JoseError.new(.NotSupported, "missing JWS alg for Embedded JWK"),
@@ -735,44 +747,39 @@ pub fn embedded_jwk(
             .None => fail JoseError.new(.JwsInvalid, "Invalid Embedded JWK"),
         },
     }
+    // Matching `panva/jose` v6.3.1 (`lib/key.ts:297`): `jwkToKey` checks `!entry.kty.includes(jwk.kty)`
+    // (including `"oct"` for `HS256`/`HS384`/`HS512`) BEFORE checking `key.type !== 'public'`.
+    let expected_kty: str = match jwks_jws_alg_filter(alg) {
+        .Some(filter) => filter.kty,
+        .None => "oct",
+    }
     let jwk_kty: str = match obj.get_view("kty") {
         .Some(v) => match v.as_str_view() {
             .Some(s) => s.to_owned(),
-            .None => fail JoseError.new(.JwsInvalid, "Invalid Embedded JWK"),
+            .None => fail JoseError.new(.NotSupported, "Unsupported \"jwk\" key type for JWS algorithm ${alg}"),
         },
-        .None => fail JoseError.new(.JwsInvalid, "Invalid Embedded JWK"),
+        .None => fail JoseError.new(.NotSupported, "Unsupported \"jwk\" key type for JWS algorithm ${alg}"),
     }
-    if obj.get_view("d").is_some()
+    if jwk_kty != expected_kty {
+        fail JoseError.new(
+            .NotSupported,
+            "Unsupported \"jwk\" key type for JWS algorithm ${alg}",
+        )
+    }
+    if expected_kty == "oct"
+        || obj.get_view("d").is_some()
         || obj.get_view("priv").is_some()
         || obj.get_view("p").is_some()
         || obj.get_view("q").is_some()
         || obj.get_view("dp").is_some()
         || obj.get_view("dq").is_some()
         || obj.get_view("qi").is_some()
+        || obj.get_view("oth").is_some()
     {
         fail JoseError.new(
             .JwsInvalid,
             "\"jwk\" (JSON Web Key) Header Parameter must be a public key",
         )
-    }
-    match jwks_jws_alg_filter(alg) {
-        .None => {
-            // Symmetric JWS alg (`HS256`/`HS384`/`HS512`): EmbeddedJWK rejects non-public keys with `ERR_JWS_INVALID`.
-            fail JoseError.new(
-                .JwsInvalid,
-                "\"jwk\" (JSON Web Key) Header Parameter must be a public key",
-            )
-        },
-        .Some(filter) => {
-            // Asymmetric JWS alg: mismatched `kty` (including `kty: "oct"`) fails `ERR_JOSE_NOT_SUPPORTED`
-            // matching `panva/jose` v6.3.1 `EmbeddedJWK` (`test/jwk/embedded.test.ts:157-172`).
-            if jwk_kty != filter.kty {
-                fail JoseError.new(
-                    .NotSupported,
-                    "Unsupported \"jwk\" key type for JWS algorithm ${alg}",
-                )
-            }
-        },
     }
     let key: Key = try {
         import_jwk(jwk_json, .Some(alg))?
@@ -897,8 +904,30 @@ priv fn jwks_parse_cache_control_max_age_ms(
     let start: u64 = 0u64
     let i: u64 = 0u64
     let n: u64 = header.len
+    let in_quotes: bool = false
+    let escaped: bool = false
     while i <= n {
-        if i == n || header.byte(i) == 0x2cu8 {
+        let is_split: bool = if i == n {
+            true
+        } else {
+            let b: u8 = header.byte(i)
+            if in_quotes {
+                if escaped {
+                    escaped = false
+                } else if b == 0x5cu8 {
+                    escaped = true
+                } else if b == 0x22u8 {
+                    in_quotes = false
+                }
+                false
+            } else if b == 0x22u8 {
+                in_quotes = true
+                false
+            } else {
+                b == 0x2cu8
+            }
+        }
+        if is_split {
             let part: view str = jwks_trim_ows(header[start..i])
             let lower: str = jwks_ascii_lower(part)
             if lower == "no-store" || lower == "no-cache" {
@@ -940,7 +969,12 @@ priv fn jwks_parse_cache_control_max_age_ms(
                         } else {
                             secs * 1000u64
                         }
-                        parsed_max_age = .Some(ms)
+                        // Conservative RFC 9111 merge: when duplicate `max-age` directives appear,
+                        // keep the minimum so trailing headers can never extend cache lifetime.
+                        parsed_max_age = match parsed_max_age {
+                            .Some(prev) => .Some(if ms < prev { ms } else { prev }),
+                            .None => .Some(ms),
+                        }
                     }
                 }
             }
@@ -1176,7 +1210,15 @@ priv fn jwks_peek_compact_jws_header(
         fail JoseError.new(.JwsInvalid, "Invalid Compact JWS")
     }
     let prot: JwsHeader = jwks_decode_jws_header_b64(jws[0u64..dots[0u64]])?
-    jws_prevalidate_headers_and_policy(.Some(prot.clone()), .None, opts, allow_b64_false_override)?
+    let payload_view: view str = jws[dots[0u64] + 1u64..dots[1u64]]
+    jws_prevalidate_headers_and_policy(
+        .Some(prot.clone()),
+        .None,
+        .Some(payload_view),
+        true,
+        opts,
+        allow_b64_false_override,
+    )?
     (prot.clone(), JoseHeader.from_jws(prot))
 }
 
@@ -1206,7 +1248,15 @@ priv fn jwks_peek_flattened_jws_header(
         .Some(encoded) => .Some(jwks_decode_jws_header_b64(encoded)?),
         .None => .None,
     }
-    jws_prevalidate_headers_and_policy(prot.clone(), jws.header, opts, false)?
+    let payload_view: view str = jws.payload
+    jws_prevalidate_headers_and_policy(
+        prot.clone(),
+        jws.header,
+        .Some(payload_view),
+        false,
+        opts,
+        false,
+    )?
     (prot.clone(), merge_jws_jose_header(prot, jws.header))
 }
 
@@ -1387,23 +1437,6 @@ priv fn jwks_decrypt_jwt_candidates(
     fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed")
 }
 
-priv fn jwks_general_b64_mode(ph: JwsHeader) -> u8 {
-    match ph.crit {
-        .Some(crit_list) => {
-            if jwks_str_vec_contains(crit_list.view_of(), "b64") {
-                match ph.b64 {
-                    .Some(true) => 1u8,
-                    .Some(false) => 2u8,
-                    .None => 0u8,
-                }
-            } else {
-                1u8
-            }
-        },
-        .None => if ph.extra.contains_str("crit") { 0u8 } else { 1u8 },
-    }
-}
-
 priv fn jwks_prepare_general_jws(
     jws: GeneralJws,
 ) -> Vec<(u64, JoseHeader)> fails { JoseError } {
@@ -1431,7 +1464,7 @@ priv fn jwks_prepare_general_jws(
         match prot_res {
             .Ok(ph_opt) => {
                 let mode: u8 = match ph_opt.clone() {
-                    .Some(ph) => jwks_general_b64_mode(ph),
+                    .Some(ph) => general_candidate_b64_mode(ph),
                     .None => 1u8,
                 }
                 modes = modes | mode
@@ -1466,20 +1499,28 @@ priv fn jwks_prepare_general_jwe(
     if jwe.recipients.len() > MAX_RECIPIENTS {
         fail JoseError.new(.JweInvalid, "JWE exceeds maximum allowed recipient count")
     }
-    let prot: Option<JweHeader> = match jwe.protected {
-        .Some(encoded) => match try jwks_decode_jwe_header_b64(encoded) {
-            .Ok(h) => .Some(h),
-            .Err(_) => fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed"),
-        },
-        .None => .None,
+    let prot_view: Option<view str> = match jwe.protected { .Some(s) => .Some(s), .None => .None }
+    let iv_view: Option<view str> = match jwe.iv { .Some(s) => .Some(s), .None => .None }
+    let tag_view: Option<view str> = match jwe.tag { .Some(s) => .Some(s), .None => .None }
+    let aad_view: Option<view str> = match jwe.aad { .Some(s) => .Some(s), .None => .None }
+    let shared: SharedDecodedJwe = match try decode_shared_jwe_parts(
+        prot_view,
+        jwe.ciphertext,
+        iv_view,
+        tag_view,
+        aad_view,
+    ) {
+        .Ok(s) => s,
+        .Err(_) => fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed"),
     }
+    let prot: Option<JweHeader> = shared.protected_header
     let out: Vec<(u64, JoseHeader)> = Vec.new<(u64, JoseHeader)>()
     let i: u64 = 0u64
     while i < jwe.recipients.len() {
         let r: GeneralJweRecipient = jwe.recipients[i]
         let hdr: JoseHeader = merge_jwe_jose_header(prot, jwe.unprotected, r.header)
         if jwe.recipients.len() > 1u64 {
-            match hdr.alg.clone() {
+            match jwe_multi_recipient_effective_alg(prot, r.header, jwe.unprotected) {
                 .Some(a) => if jwks_is_direct_jwe_alg(a) {
                     fail JoseError.new(.JweInvalid, "\"${a}\" alg may only have a single recipient")
                 },
@@ -1790,7 +1831,7 @@ pub fn general_verify_remote(
                     k += 1u64
                 }
             },
-            .Err(_) => if jwks.local.is_none() {
+            .Err(_) => if reloaded_this_call && jwks.local.is_none() {
                 break
             },
         }
@@ -1866,7 +1907,7 @@ pub fn general_decrypt_remote(
                     k += 1u64
                 }
             },
-            .Err(_) => if jwks.local.is_none() {
+            .Err(_) => if reloaded_this_call && jwks.local.is_none() {
                 break
             },
         }

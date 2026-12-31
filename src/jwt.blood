@@ -290,27 +290,59 @@ priv fn jwt_has_duplicate_strs(items: [str]) -> bool {
     false
 }
 
-priv fn jwt_unicode_lower_cp(cp: u32) -> u32 {
-    if cp >= 0x41u32 && cp <= 0x5au32 {
-        return cp + 0x20u32
+priv fn jwt_decode_utf8_at(s: view str, i: u64) -> (u32, u64) {
+    let n: u64 = s.len
+    let b0: u8 = s.byte(i)
+    if b0 < 0x80u8 {
+        (b0.to_u32(), 1u64)
+    } else if (b0 & 0xe0u8) == 0xc0u8 && i + 1u64 < n {
+        let cp: u32 = ((b0 & 0x1fu8).to_u32() << 6u32)
+            | (s.byte(i + 1u64) & 0x3fu8).to_u32()
+        (cp, 2u64)
+    } else if (b0 & 0xf0u8) == 0xe0u8 && i + 2u64 < n {
+        let cp: u32 = ((b0 & 0x0fu8).to_u32() << 12u32)
+            | ((s.byte(i + 1u64) & 0x3fu8).to_u32() << 6u32)
+            | (s.byte(i + 2u64) & 0x3fu8).to_u32()
+        (cp, 3u64)
+    } else if (b0 & 0xf8u8) == 0xf0u8 && i + 3u64 < n {
+        let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((s.byte(i + 1u64) & 0x3fu8).to_u32() << 12u32)
+            | ((s.byte(i + 2u64) & 0x3fu8).to_u32() << 6u32)
+            | (s.byte(i + 3u64) & 0x3fu8).to_u32()
+        (cp, 4u64)
+    } else {
+        (b0.to_u32(), 1u64)
     }
-    // Latin-1 Supplement uppercase (À-Ö, Ø-Þ)
-    if (cp >= 0xc0u32 && cp <= 0xd6u32) || (cp >= 0xd8u32 && cp <= 0xdeu32) {
-        return cp + 0x20u32
+}
+
+priv fn jwt_is_final_sigma(cps: [u32], idx: u64) -> bool {
+    let has_before: bool = false
+    let j: u64 = idx
+    while j > 0u64 {
+        j -= 1u64
+        let c: u32 = cps[j]
+        if unicode_is_case_ignorable(c) {
+            continue
+        }
+        has_before = unicode_is_cased(c)
+        break
     }
-    // Greek uppercase (Α-Ρ, Σ-Ω)
-    if (cp >= 0x391u32 && cp <= 0x3a1u32) || (cp >= 0x3a3u32 && cp <= 0x3abu32) {
-        return cp + 0x20u32
+    if !has_before {
+        return false
     }
-    // Cyrillic uppercase (А-Я)
-    if cp >= 0x410u32 && cp <= 0x42fu32 {
-        return cp + 0x20u32
+    let k: u64 = idx + 1u64
+    while k < cps.len() {
+        let c: u32 = cps[k]
+        if unicode_is_case_ignorable(c) {
+            k += 1u64
+            continue
+        }
+        if unicode_is_cased(c) {
+            return false
+        }
+        break
     }
-    // Cyrillic Ё..Џ -> ё..џ
-    if cp >= 0x400u32 && cp <= 0x40fu32 {
-        return cp + 0x50u32
-    }
-    cp
+    true
 }
 
 priv fn jwt_push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
@@ -332,37 +364,58 @@ priv fn jwt_push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
 }
 
 priv fn jwt_lower_unicode(s: view str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
-    let i: u64 = 0u64
     let n: u64 = s.len
-    while i < n {
-        let b0: u8 = s.byte(i)
-        if b0 < 0x80u8 {
-            out.push_byte(jwt_ascii_lower_byte(b0))
-            i += 1u64
-        } else if (b0 & 0xe0u8) == 0xc0u8 && i + 1u64 < n {
-            let b1: u8 = s.byte(i + 1u64)
-            let cp: u32 = ((b0 & 0x1fu8).to_u32() << 6u32) | (b1 & 0x3fu8).to_u32()
-            jwt_push_utf8_cp(mut out, jwt_unicode_lower_cp(cp))
-            i += 2u64
-        } else if (b0 & 0xf0u8) == 0xe0u8 && i + 2u64 < n {
-            let b1: u8 = s.byte(i + 1u64)
-            let b2: u8 = s.byte(i + 2u64)
-            let cp: u32 = ((b0 & 0x0fu8).to_u32() << 12u32)
-                | ((b1 & 0x3fu8).to_u32() << 6u32)
-                | (b2 & 0x3fu8).to_u32()
-            jwt_push_utf8_cp(mut out, jwt_unicode_lower_cp(cp))
-            i += 3u64
-        } else if (b0 & 0xf8u8) == 0xf0u8 && i + 3u64 < n {
-            out.push_byte(b0)
-            out.push_byte(s.byte(i + 1u64))
-            out.push_byte(s.byte(i + 2u64))
-            out.push_byte(s.byte(i + 3u64))
-            i += 4u64
-        } else {
-            out.push_byte(b0)
+    // Fast path for pure ASCII `typ` headers (e.g. "JWT", "at+jwt", "dpop+jwt").
+    let all_ascii: bool = true
+    let k: u64 = 0u64
+    while k < n {
+        if s.byte(k) >= 0x80u8 {
+            all_ascii = false
+            break
+        }
+        k += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    if all_ascii {
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(jwt_ascii_lower_byte(s.byte(i)))
             i += 1u64
         }
+        return match try std.bytes.Bytes.into_str(out) {
+            .Ok(res) => res,
+            .Err(_) => s.to_owned(),
+        }
+    }
+    let cps: Vec<u32> = Vec.with_capacity<u32>(n)
+    let has_sigma: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let (cp, step): (u32, u64) = jwt_decode_utf8_at(s, i)
+        if cp == 0x03a3u32 {
+            has_sigma = true
+        }
+        cps.push(cp)
+        i += step
+    }
+    let idx: u64 = 0u64
+    while idx < cps.len() {
+        let cp: u32 = cps[idx]
+        if cp == 0x0130u32 {
+            // Unicode SpecialCasing: LATIN CAPITAL LETTER I WITH DOT ABOVE -> "i\u0307"
+            jwt_push_utf8_cp(mut out, 0x0069u32)
+            jwt_push_utf8_cp(mut out, 0x0307u32)
+        } else if has_sigma && cp == 0x03a3u32 {
+            let mapped: u32 = if jwt_is_final_sigma(cps.view_of(), idx) {
+                0x03c2u32
+            } else {
+                0x03c3u32
+            }
+            jwt_push_utf8_cp(mut out, mapped)
+        } else {
+            jwt_push_utf8_cp(mut out, unicode_lower_simple_cp(cp))
+        }
+        idx += 1u64
     }
     match try std.bytes.Bytes.into_str(out) {
         .Ok(res) => res,

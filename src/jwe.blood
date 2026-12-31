@@ -1523,30 +1523,41 @@ priv fn jwe_decrypt_km(
                 _ => fail JoseError.new(.JweInvalid, "JOSE Header \"epk\" (Ephemeral Public Key) missing or invalid"),
             }
             jwe_check_epk_no_private_fields(epk_obj)?
-            // Matching `panva/jose` v6.3.1: check `apu`/`apv` before key derivation, ignore `epk.use`,
-            // and collapse epk curve/point/import derivation failures into RFC 7516 §11.5 decryption failure.
-            let (apu, apv): (Vec<u8>, Vec<u8>) = jwe_party_info(jose_header)?
+            // Matching `panva/jose` v6.3.1 (`key_management.ts:292-295` & `jwe_algorithms.ts:75`):
+            // validate `epk` kty/OKP-crv and import `epk` BEFORE parsing `apu`/`apv`; missing or
+            // unsupported `epk.kty` and OKP with `crv != "X25519"` fail `ERR_JOSE_NOT_SUPPORTED`;
+            // `epk.use` is ignored; off-curve/invalid coordinates collapse to RFC 7516 §11.5 failure.
             let epk_kty: str = match epk_obj.get_view("kty") {
                 .Some(v) => match v.as_str_view() {
                     .Some(s) => s.to_owned(),
-                    .None => fail JoseError.new(.JweInvalid, "JOSE Header \"epk\" (Ephemeral Public Key) missing or invalid"),
+                    .None => fail JoseError.new(.NotSupported, "Unsupported \"epk\" key type"),
                 },
-                .None => fail JoseError.new(.JweInvalid, "JOSE Header \"epk\" (Ephemeral Public Key) missing or invalid"),
+                .None => fail JoseError.new(.NotSupported, "Unsupported \"epk\" key type"),
             }
             if epk_kty != "EC" && epk_kty != "OKP" {
                 fail JoseError.new(.NotSupported, "Unsupported \"epk\" key type")
             }
-            let epk_key: Key = match try import_jwk(epk_json, .None) {
-                .Ok(k) => k,
-                .Err(e) => {
-                    if e.code == .NotSupported {
-                        fail e
-                    }
-                    // Off-curve EC point or invalid coordinate/key_ops collapses to decryption failure
-                    // matching `panva/jose`'s WebCrypto DataError -> RFC 3218 catch path.
-                    return (Vec.new<u8>(), true)
-                },
+            if epk_kty == "OKP" {
+                let okp_crv: str = match epk_obj.get_view("crv") {
+                    .Some(v) => match v.as_str_view() {
+                        .Some(s) => s.to_owned(),
+                        .None => fail JoseError.new(.NotSupported, "Unsupported \"epk\" OKP curve"),
+                    },
+                    .None => fail JoseError.new(.NotSupported, "Unsupported \"epk\" OKP curve"),
+                }
+                if okp_crv != "X25519" {
+                    fail JoseError.new(.NotSupported, "Unsupported \"epk\" OKP curve")
+                }
             }
+            // Pass `.Some(alg)` so non-AKP explicit `alg` override ignores any unrelated `epk.alg`
+            // (matching `panva/jose` `jwkToKey`'s `delete keyData.alg`). Any `import_jwk` error
+            // after `kty`/OKP-`crv` checks (including unsupported EC curves or off-curve points)
+            // collapses via RFC 7516 §11.5 into `ERR_JWE_DECRYPTION_FAILED`.
+            let epk_key: Key = match try import_jwk(epk_json, .Some(alg.clone())) {
+                .Ok(k) => k,
+                .Err(_) => return (Vec.new<u8>(), true),
+            }
+            let (apu, apv): (Vec<u8>, Vec<u8>) = jwe_party_info(jose_header)?
             let z: Vec<u8> = match (key.material, epk_key.material) {
                 (.EcPrivate { crv: priv_crv, d, .. }, .EcPublic { crv: pub_crv, x, y }) => {
                     if priv_crv != pub_crv {
@@ -1716,6 +1727,17 @@ priv fn resolve_decrypt_alg_and_enc(
     let enc_spec: JweEncSpec = match lookup_jwe_enc(enc) {
         .Some(s) => s,
         .None => fail JoseError.new(.NotSupported, "unsupported JWE encryption algorithm: ${enc}"),
+    }
+    // Matching `panva/jose` v6.3.1 (`lib/jwe_decrypt.ts:274-292`): for non-transport or unknown
+    // `alg`, validate `encrypted_key` base64url BEFORE `jweAlgorithm(alg)` (`NotSupported`) and
+    // BEFORE key resolution. Transport algorithms collapse malformed `encrypted_key` via RFC 7516 §11.5.
+    if !is_transport {
+        match encrypted_key {
+            .Some(ek) => {
+                let _ = jwe_decode_b64_checked(ek, JWE_MAX_ENCODED_KEY_BYTES, "JWE Encrypted Key")?
+            },
+            .None => (),
+        }
     }
     let kind: JweAlgKind = match selected {
         .Some(k) => k,
@@ -2420,6 +2442,45 @@ pub fn general_encrypt(
     }
 }
 
+priv fn jwe_header_alg_non_null_present(hdr: JweHeader) -> bool {
+    if hdr.alg.is_some() {
+        return true
+    }
+    match hdr.extra.get_view("alg") {
+        .Some(v) => !(v.to_owned() is .Null),
+        .None => false,
+    }
+}
+
+/// Resolves effective recipient `alg` using JS nullish-coalescing (`??`) semantics:
+/// `protected?.alg ?? recipient.header?.alg ?? unprotected?.alg`.
+/// Returns `.None` if the highest-precedence non-null `alg` is absent or non-string.
+priv fn jwe_multi_recipient_effective_alg(
+    prot: Option<JweHeader>,
+    r_header: Option<JweHeader>,
+    unprotected: Option<JweHeader>,
+) -> Option<str> {
+    match prot {
+        .Some(p) => if jwe_header_alg_non_null_present(p) {
+            return p.alg.clone()
+        },
+        .None => (),
+    }
+    match r_header {
+        .Some(h) => if jwe_header_alg_non_null_present(h) {
+            return h.alg.clone()
+        },
+        .None => (),
+    }
+    match unprotected {
+        .Some(u) => if jwe_header_alg_non_null_present(u) {
+            return u.alg.clone()
+        },
+        .None => (),
+    }
+    .None
+}
+
 /// Decrypts a General JSON JWE (`GeneralJwe`) offline using the first matching recipient.
 pub fn general_decrypt(
     jwe: GeneralJwe,
@@ -2452,53 +2513,19 @@ pub fn general_decrypt(
     }
 
     if jwe.recipients.len() > 1u64 {
-        let prot_alg: Option<str> = match shared.protected_header {
-            .Some(p) => p.alg.clone(),
-            .None => .None,
-        }
-        match prot_alg {
-            .Some(a) => match lookup_jwe_alg(a) {
-                .Some(k) => if !k.is_cek_transport() {
-                    fail JoseError.new(.JweInvalid, "\"${a}\" alg may only have a single recipient")
+        let i: u64 = 0u64
+        while i < jwe.recipients.len() {
+            let r: GeneralJweRecipient = jwe.recipients[i]
+            match jwe_multi_recipient_effective_alg(shared.protected_header, r.header, jwe.unprotected) {
+                .Some(a) => match lookup_jwe_alg(a) {
+                    .Some(k) => if !k.is_cek_transport() {
+                        fail JoseError.new(.JweInvalid, "\"${a}\" alg may only have a single recipient")
+                    },
+                    .None => (),
                 },
                 .None => (),
-            },
-            .None => {
-                let shared_alg: Option<str> = match jwe.unprotected {
-                    .Some(u) => u.alg.clone(),
-                    .None => .None,
-                }
-                let shared_forbidden: Option<str> = match shared_alg {
-                    .Some(a) => match lookup_jwe_alg(a) {
-                        .Some(k) => if !k.is_cek_transport() { .Some(a) } else { .None },
-                        .None => .None,
-                    },
-                    .None => .None,
-                }
-                let i: u64 = 0u64
-                while i < jwe.recipients.len() {
-                    let r: GeneralJweRecipient = jwe.recipients[i]
-                    match r.header {
-                        .Some(h) => match h.alg {
-                            .Some(a) => match lookup_jwe_alg(a) {
-                                .Some(k) => if !k.is_cek_transport() {
-                                    fail JoseError.new(.JweInvalid, "\"${a}\" alg may only have a single recipient")
-                                },
-                                .None => (),
-                            },
-                            .None => match shared_forbidden {
-                                .Some(a) => fail JoseError.new(.JweInvalid, "\"${a}\" alg may only have a single recipient"),
-                                .None => (),
-                            },
-                        },
-                        .None => match shared_forbidden {
-                            .Some(a) => fail JoseError.new(.JweInvalid, "\"${a}\" alg may only have a single recipient"),
-                            .None => (),
-                        },
-                    }
-                    i += 1u64
-                }
-            },
+            }
+            i += 1u64
         }
     }
 

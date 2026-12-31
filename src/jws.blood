@@ -629,10 +629,10 @@ priv fn effective_alg(
     }
 }
 
-priv fn resolve_verify_alg(
+priv fn check_verify_alg_allowed(
     alg: str,
     allowed_algorithms: Option<Vec<str>>,
-) -> JwsAlgKind fails { JoseError } {
+) fails { JoseError } {
     match allowed_algorithms {
         .Some(allowed) => if !contains_str(allowed.view_of(), alg) {
             fail JoseError.new(
@@ -641,10 +641,6 @@ priv fn resolve_verify_alg(
             )
         },
         .None => (),
-    }
-    match lookup_jws_alg(alg) {
-        .Some(kind) => kind,
-        .None => fail JoseError.new(.NotSupported, "unsupported JWS algorithm: ${alg}"),
     }
 }
 
@@ -655,11 +651,14 @@ priv fn resolve_sign_alg(alg: str) -> JwsAlgKind fails { JoseError } {
     }
 }
 
-/// Pre-validates JWS headers, disjointness, `crit`/`b64`, `alg` presence, and `opts.algorithms`
-/// before resolving keys from a JWKS / RemoteJwkSet / EmbeddedJwk (matching `panva/jose` v6.3.1).
+/// Pre-validates JWS headers, disjointness, `crit`/`b64`, `alg` presence, `opts.algorithms`,
+/// and unencoded `b64: false` payload before resolving keys from a JWKS / RemoteJwkSet /
+/// EmbeddedJwk (matching `panva/jose` v6.3.1 `verifySignature`).
 priv fn jws_prevalidate_headers_and_policy(
     protected: Option<JwsHeader>,
     header: Option<JwsHeader>,
+    payload_opt: Option<view str>,
+    is_compact: bool,
     opts: VerifyOptions,
     allow_b64_false_override: bool,
 ) fails { JoseError } {
@@ -678,12 +677,24 @@ priv fn jws_prevalidate_headers_and_policy(
         false,
     )?
     let alg: str = effective_alg(protected, header)?
-    let _kind: JwsAlgKind = resolve_verify_alg(alg, opts.algorithms)?
+    check_verify_alg_allowed(alg, opts.algorithms)?
     if !b64 && !opts.allow_b64_false && !allow_b64_false_override {
         fail JoseError.new(
             .NotSupported,
             "unencoded JWS payload (b64: false) is not allowed",
         )
+    }
+    if !b64 {
+        match payload_opt {
+            .Some(payload_str) => {
+                if is_compact {
+                    validate_ascii_str(payload_str, "unencoded Compact JWS payload")?
+                } else {
+                    validate_json_unencoded_utf8(payload_str)?
+                }
+            },
+            .None => (),
+        }
     }
 }
 
@@ -1160,7 +1171,7 @@ priv fn verify_jws_core(
         false,
     )?
     let alg: str = effective_alg(prot_hdr, header)?
-    let kind: JwsAlgKind = resolve_verify_alg(alg, opts.algorithms)?
+    check_verify_alg_allowed(alg, opts.algorithms)?
     if !b64 && !opts.allow_b64_false {
         fail JoseError.new(
             .NotSupported,
@@ -1180,11 +1191,9 @@ priv fn verify_jws_core(
         },
         .None => (),
     }
-    validate_jws_key(key, alg, kind, false)?
-
-    if b64 && detached_payload.is_none() {
-        validate_ascii_str(payload_str, "JWS payload")?
-    }
+    // Matching `panva/jose` v6.3.1 (`lib/jws_verify.ts:154-174`): validate unencoded `b64: false`
+    // payload BEFORE `jwsAlgorithm(alg)`, then check ASCII `b64: true` payload and decode the
+    // signature BEFORE validating the verification key.
     if !b64 && detached_payload.is_none() {
         if is_compact {
             validate_ascii_str(payload_str, "unencoded Compact JWS payload")?
@@ -1192,8 +1201,15 @@ priv fn verify_jws_core(
             validate_json_unencoded_utf8(payload_str)?
         }
     }
-
+    let kind: JwsAlgKind = match lookup_jws_alg(alg) {
+        .Some(k) => k,
+        .None => fail JoseError.new(.NotSupported, "unsupported JWS algorithm: ${alg}"),
+    }
+    if b64 && detached_payload.is_none() {
+        validate_ascii_str(payload_str, "JWS payload")?
+    }
     let sig_bytes: Vec<u8> = jws_decode_sig(sig_b64)?
+    validate_jws_key(key, alg, kind, false)?
     let prot_str: view str = match protected_b64 {
         .Some(s) => s,
         .None => "",
@@ -1476,20 +1492,41 @@ pub fn general_sign(
     }
 }
 
-priv fn general_candidate_b64_mode(ph: JwsHeader) -> u8 {
+priv fn jws_header_crit_array_includes_b64(ph: JwsHeader) -> bool {
     match ph.crit {
-        .Some(crit_list) => {
-            if contains_str(crit_list.view_of(), "b64") {
-                match ph.b64 {
-                    .Some(true) => 1u8,
-                    .Some(false) => 2u8,
-                    .None => 0u8,
-                }
-            } else {
-                1u8
-            }
+        .Some(crit_list) => contains_str(crit_list.view_of(), "b64"),
+        .None => match ph.extra.get_view("crit") {
+            .Some(v) => match v.to_owned() {
+                .List { items } => {
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        match items[i] {
+                            .Str { value } => if value == "b64" { return true },
+                            _ => (),
+                        }
+                        i += 1u64
+                    }
+                    false
+                },
+                _ => false,
+            },
+            .None => false,
         },
-        .None => if ph.extra.contains_str("crit") { 0u8 } else { 1u8 },
+    }
+}
+
+priv fn general_candidate_b64_mode(ph: JwsHeader) -> u8 {
+    // Matching `panva/jose` v6.3.1: only treat a signature as carrying a `b64` mode when
+    // `crit` is a JSON array containing `"b64"`; non-array `crit` (e.g. `crit: 123`) is
+    // treated as default `b64: true` (`1u8`) during consistency pre-check.
+    if jws_header_crit_array_includes_b64(ph) {
+        match ph.b64 {
+            .Some(true) => 1u8,
+            .Some(false) => 2u8,
+            .None => 0u8,
+        }
+    } else {
+        1u8
     }
 }
 
