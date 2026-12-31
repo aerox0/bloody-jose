@@ -238,12 +238,17 @@ priv fn validate_rsa_crt(
     }
     let p1: std.bigint.BigInt = std.bigint.BigInt.sub(p, one)
     let q1: std.bigint.BigInt = std.bigint.BigInt.sub(q, one)
-    let phi: std.bigint.BigInt = std.bigint.BigInt.mul(p1, q1)
-    let ed_mod: std.bigint.BigInt = match bn_mod_mul(e, d, phi) {
+    // Per RFC 8017 / FIPS 186-4, d may be inverted modulo lambda(n) = lcm(p-1, q-1)
+    // rather than phi(n) = (p-1)(q-1), which holds iff e*d == 1 mod (p-1) and mod (q-1).
+    let ed_mod_p1: std.bigint.BigInt = match bn_mod_mul(e, d, p1) {
         .Some(v) => v,
         .None => fail JoseError.new(.JwkInvalid, "inconsistent RSA private exponent"),
     }
-    if ed_mod != one {
+    let ed_mod_q1: std.bigint.BigInt = match bn_mod_mul(e, d, q1) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JwkInvalid, "inconsistent RSA private exponent"),
+    }
+    if ed_mod_p1 != one || ed_mod_q1 != one {
         fail JoseError.new(.JwkInvalid, "inconsistent RSA private exponent")
     }
     let d_mod_p1: std.bigint.BigInt = match bn_mod(d, p1) {
