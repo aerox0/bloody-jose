@@ -928,7 +928,18 @@ pub fn key_from_rsa_public_components(n: [u8], e: [u8]) -> Key fails { JoseError
 }
 
 /// Parses and validates a JWK JSON object into an immutable pre-parsed `Key`.
+///
+/// Enforces RFC 7517 §4.4 algorithm binding: if both `jwk.alg` and an explicit `alg` argument
+/// are provided and differ, import fails with `.JwkInvalid` to prevent key-algorithm misuse.
 pub fn import_jwk(jwk_json: str, alg: Option<str>) -> Key needs { JoseCrypto } fails { JoseError } {
+    import_jwk_impl(jwk_json, alg, false)?
+}
+
+priv fn import_jwk_impl(
+    jwk_json: str,
+    alg: Option<str>,
+    ignore_jwk_alg: bool,
+) -> Key needs { JoseCrypto } fails { JoseError } {
     let obj: std.json.Value = try {
         json_parse_object_strict(jwk_json, MAX_HEADER_BYTES)?
     } catch {
@@ -944,10 +955,12 @@ pub fn import_jwk(jwk_json: str, alg: Option<str>) -> Key needs { JoseCrypto } f
     let key_ops: Option<Vec<str>> = json_opt_key_ops(obj)?
     let ext: Option<bool> = json_opt_bool(obj, "ext")?
 
-    // Matching `panva/jose` v6.3.1 (`key/import.ts:302-340`): for AKP keys (RFC 9964 §3),
-    // `jwk.alg` is required and must match an explicit `alg` argument; for other key types,
-    // an explicit `alg` argument overrides `jwk.alg` (defaulting to `jwk.alg` when absent).
-    let eff_alg: Option<str> = if kty == "AKP" {
+    let eff_alg: Option<str> = if ignore_jwk_alg && kty != "AKP" {
+        match alg.clone() {
+            .Some(b) => .Some(b),
+            .None => jwk_alg.clone(),
+        }
+    } else {
         match (jwk_alg.clone(), alg.clone()) {
             (.Some(a), .Some(b)) => {
                 if a != b {
@@ -956,12 +969,8 @@ pub fn import_jwk(jwk_json: str, alg: Option<str>) -> Key needs { JoseCrypto } f
                 .Some(a)
             },
             (.Some(a), .None) => .Some(a),
-            (.None, _) => .None,
-        }
-    } else {
-        match alg.clone() {
-            .Some(b) => .Some(b),
-            .None => jwk_alg.clone(),
+            (.None, .Some(b)) => .Some(b),
+            (.None, .None) => .None,
         }
     }
 

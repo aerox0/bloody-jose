@@ -306,12 +306,11 @@ describe("Formal verification counterexamples & real-world interop (bloody-jose 
     const f4B = await outcomeCode(() => probe.call("jwks_embedded_verify_jwt", { jwt: embUnsupCrvTok }));
     expect(f4B).toBe("ERR_JWS_INVALID");
 
-    // Non-AKP explicit `alg` override on importJWK matches panva/jose; AKP still rejects mismatch
+    // Strict RFC 7517 §4.4 defense-in-depth: public `import_jwk` enforces `jwk.alg == alg`
+    // (preventing a key declared for RS256 from being silently imported as PS256).
     const rsaWithRs256 = { ...rsaPubObj, alg: "RS256" };
-    const jAlgOvr = await outcomeCode(() => jose.importJWK(rsaWithRs256, "PS256"));
-    const bAlgOvr = await outcomeCode(() => probe.importExportJwk(JSON.stringify(rsaWithRs256), "PS256"));
-    expect(bAlgOvr).toBe(jAlgOvr);
-    expect(bAlgOvr).toBe("OK");
+    const bAlgMismatch = await outcomeCode(() => probe.importExportJwk(JSON.stringify(rsaWithRs256), "PS256"));
+    expect(bAlgMismatch).toBe("ERR_JWK_INVALID");
   });
 
   test("Real-world IdP JWKS, RFC 9449 DPoP, RFC 9068 at+jwt, Unicode typ, boundaries, and P-521", async () => {

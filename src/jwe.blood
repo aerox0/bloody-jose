@@ -1549,11 +1549,12 @@ priv fn jwe_decrypt_km(
                     fail JoseError.new(.NotSupported, "Unsupported \"epk\" OKP curve")
                 }
             }
-            // Pass `.Some(alg)` so non-AKP explicit `alg` override ignores any unrelated `epk.alg`
-            // (matching `panva/jose` `jwkToKey`'s `delete keyData.alg`). Any `import_jwk` error
+            // Pass `ignore_jwk_alg = true` so ECDH-ES `epk` ignores any unrelated `epk.alg`
+            // (matching `panva/jose` `jwkToKey`'s `delete keyData.alg`) while keeping public
+            // `import_jwk` strict on RFC 7517 §4.4 algorithm binding. Any `import_jwk_impl` error
             // after `kty`/OKP-`crv` checks (including unsupported EC curves or off-curve points)
             // collapses via RFC 7516 §11.5 into `ERR_JWE_DECRYPTION_FAILED`.
-            let epk_key: Key = match try import_jwk(epk_json, .Some(alg.clone())) {
+            let epk_key: Key = match try import_jwk_impl(epk_json, .Some(alg.clone()), true) {
                 .Ok(k) => k,
                 .Err(_) => return (Vec.new<u8>(), true),
             }

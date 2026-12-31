@@ -9,7 +9,7 @@ pub const DEFAULT_JWKS_CACHE_MAX_AGE_MS: u64 = 600_000u64
 /// Default HTTP request timeout for remote JWKS fetches (5 seconds).
 pub const DEFAULT_JWKS_TIMEOUT_MS: u64 = 5_000u64
 
-priv const JWKS_USER_AGENT: str = "bloody-jose/0.4.1"
+priv const JWKS_USER_AGENT: str = "bloody-jose/0.4.2"
 priv const JWKS_ACCEPT: str = "application/json, application/jwk-set+json"
 priv const JWKS_MAX_ENCODED_HEADER_BYTES: u64 = (MAX_HEADER_BYTES * 4u64) / 3u64 + 4u64
 
