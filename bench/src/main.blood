@@ -1,0 +1,11 @@
+namespace bloody_jose_bench
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        bloody_jose.PureCrypto,
+    } {
+        bloody_jose_bench_common.run_benchmarks("bloody-jose (Pure)")
+    }
+}

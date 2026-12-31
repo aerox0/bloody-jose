@@ -1,0 +1,387 @@
+# Bloody JOSE
+
+A [Blood](https://github.com/anomalyco/blood) `0.0.28` JOSE library (`RFC 7515`–`7519`, `RFC 7638`, `RFC 7797`, `RFC 8037`, `RFC 9278`, `RFC 9864`) wire-compatible with [**`panva/jose`**](https://github.com/panva/jose) (`v6.3.1`).
+
+Bloody JOSE ships as a **virtual workspace** with three independently installable packages:
+
+- **`bloody_jose` (`core/`):** 100% pure Blood, zero FFI, zero `http`/`tls` dependencies, only `caps: [.Clock, .Random]`, and zero transitive `Grant` entries. Implements the complete classic JWS, JWE, JWT, JWK, JWKS, PEM/DER/X.509, DEFLATE, and error surface over a swappable `JoseCrypto` DI service.
+- **`bloody_jose_http` (`remote/`):** Optional pure-Blood `http.Client`-backed `JwksFetcher` layer for `create_remote_jwk_set` (HTTPS-only by default; works with `tls.awslc` or `tls.Unaudited`).
+- **`bloody_jose_awslc` (`awslc/`):** Optional native AWS-LC `JoseCrypto` provider (`allow_ffi: true`) linking Blood `0.0.28`'s exact pinned `anomalyco/awslc` (`v5.19.0-1`) static archives through a narrow stateless C11 shim (`jose_shim.c`, 22 `blood_jose_*` symbols, zero `std.Unsafe`).
+
+> **Credit & Attribution:** Bloody JOSE is a Blood-language implementation aligned with and differentially tested against [**`panva/jose`**](https://github.com/panva/jose) (`v6.3.1`) by Filip Skokan and contributors (MIT License).
+
+> **Security & Pre-Alpha Status Notice:** Blood `0.0.28`'s default `crypto.Unaudited` / `tls.Unaudited` providers are **unaudited pre-alpha software**. `bloody_jose.PureCrypto` is a pragmatic pure-Blood provider (see [Security Model & Backend Guidance](#security-model--backend-guidance)) and has not yet undergone independent cryptographic audit. For production workloads requiring constant-time side-channel-hardened RSA/EC/AES-CBC and native assembly performance across every JOSE algorithm, wire `bloody_jose_awslc.Live` (and `tls.awslc` when fetching remote JWKS) at your application's `main()` entrypoint.
+
+## Contents
+
+- [Packages & Installation](#packages--installation)
+  - [Capability & Trust-Boundary Comparison](#capability--trust-boundary-comparison)
+- [Wiring Examples](#wiring-examples)
+  - [1. Offline Pure Blood (`PureCrypto` + `crypto.Unaudited`)](#1-offline-pure-blood-purecrypto--cryptounaudited)
+  - [2. Hybrid AWS-LC (`PureCrypto` + `crypto.awslc`)](#2-hybrid-aws-lc-purecrypto--cryptoawslc)
+  - [3. Full AWS-LC + Remote HTTPS JWKS (`bloody_jose_awslc.Live` + `tls.awslc` + `bloody_jose_http`)](#3-full-aws-lc--remote-https-jwks-bloody_jose_awslclive--tlsawslc--bloody_jose_http)
+- [Algorithm & Feature Parity (`panva/jose` `v6.3.1`)](#algorithm--feature-parity-panvajose-v631)
+  - [Backend Primitive Coverage](#backend-primitive-coverage)
+  - [JWS Algorithms](#jws-algorithms)
+  - [JWE Key Management & Content Encryption](#jwe-key-management--content-encryption)
+  - [Protocols, Keys, JWKS & Error Codes](#protocols-keys-jwks--error-codes)
+  - [Deferred / Out of Scope](#deferred--out-of-scope)
+- [Performance Benchmarks](#performance-benchmarks)
+- [Security Model & Backend Guidance](#security-model--backend-guidance)
+- [Verification & Development](#verification--development)
+- [Repository Layout](#repository-layout)
+- [License](#license)
+
+---
+
+## Packages & Installation
+
+Blood uses Git-based package management targeting **Blood `0.0.28`**. The root `package.lock` remains 100% FFI-free; install only the sub-packages your application needs from this virtual workspace:
+
+### Core (offline, zero `http`/`tls`/`ffi`, zero `Grant` entries)
+
+```sh
+blood pkg add github:aerox0/bloody-jose@v0.1.0 --path core --name bloody_jose --caps Clock,Random
+```
+
+### Remote HTTP JWKS (optional)
+
+```sh
+blood pkg add github:aerox0/bloody-jose@v0.1.0 --path remote --name bloody_jose_http --caps Clock,Fs,Net,Process,Random,Scheduler
+```
+
+Because `bloody_jose_http` depends on Blood's `http` and `tls` packages, add these transitive `Grant` entries to your `package.blood` (or `workspace.blood`), omitting any grant for packages you already declare as direct dependencies:
+
+```blood
+grants: [
+    Grant { via: ["bloody_jose_http", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { via: ["bloody_jose_http", "http", "schedule"], source: .Blood, caps: [.Clock] }
+    Grant { via: ["bloody_jose_http", "tls"], source: .Blood, caps: [.Fs] }
+    Grant { via: ["bloody_jose_http", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+]
+```
+
+### AWS-LC Native Acceleration (optional, `--allow-ffi`)
+
+```sh
+blood pkg add github:aerox0/bloody-jose@v0.1.0 --path awslc --name bloody_jose_awslc --allow-ffi --caps Clock,Random
+```
+
+Install `core` alongside `awslc` when importing `bloody_jose.*` directly:
+
+```sh
+blood pkg add github:aerox0/bloody-jose@v0.1.0 --path core --name bloody_jose --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose@v0.1.0 --path awslc --name bloody_jose_awslc --allow-ffi --caps Clock,Random
+```
+
+### Capability & Trust-Boundary Comparison
+
+| Package | Path | `allow_ffi` | Declared `caps` | Direct Deps | Transitive `Grant`s Required? | Trust Boundary |
+| --- | --- | :---: | --- | --- | :---: | --- |
+| `bloody_jose` | `--path core` | `false` | `[.Clock, .Random]` | `crypto` | **No** | Pure Blood (zero FFI, zero network/fs) |
+| `bloody_jose_http` | `--path remote` | `false` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | `bloody_jose`, `http`, `tls` | Yes (`http`, `schedule`, `tls`, `tls.io`) | Pure Blood over `http.Client` (HTTPS-only default) |
+| `bloody_jose_awslc` | `--path awslc` | **`true`** | `[.Clock, .Random]` | `bloody_jose` | **No** | Links pinned `anomalyco/awslc` `v5.19.0-1` via `jose_shim.c` (22 `blood_jose_*` symbols, zero `std.Unsafe`) |
+
+> Note: `bloody_jose_awslc` declares `caps: [.Clock, .Random]` solely so its `bloody_jose` dependency fits under its capability ceiling; `bloody_jose_awslc` itself never reads clocks or `std.sys.Random`.
+
+---
+
+## Wiring Examples
+
+`bloody_jose` defines a `shareable service JoseCrypto` with no `default` layer, so backend selection is explicit at your application entrypoint.
+
+### 1. Offline Pure Blood (`PureCrypto` + `crypto.Unaudited`)
+
+Requires only `caps: [.Clock, .Random]` (plus `.Stdio` if printing) and zero `Grant` entries:
+
+```blood
+namespace my_app
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        bloody_jose.PureCrypto,
+    } {
+        let res: Result<(), bloody_jose.JoseError> = try {
+            let key: bloody_jose.Key = bloody_jose.generate_secret("HS256")?
+            let jwt: bloody_jose.SignJwt = bloody_jose.SignJwt.new()
+            jwt.set_protected_header(bloody_jose.JwsHeader.with_alg("HS256"))
+            jwt.set_issuer("https://issuer.example.com")
+            jwt.set_audience("https://api.example.com")
+            jwt.set_subject("user-123")
+            jwt.set_issued_at()
+            jwt.set_expiration_time_str("1h")
+            let token: str = jwt.sign(key.clone())?
+
+            let opts: bloody_jose.JwtVerifyOptions = bloody_jose.JwtVerifyOptions.default()
+            let _verified: bloody_jose.JwtVerifyResult = bloody_jose.jwt_verify(token, key, opts)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        match res {
+            .Ok(()) => 0u8,
+            .Err(_) => 1u8,
+        }
+    }
+}
+```
+
+### 2. Hybrid AWS-LC (`PureCrypto` + `crypto.awslc`)
+
+Reuses Blood's built-in `crypto.awslc` without adding `bloody_jose_awslc`. Accelerates HMAC-SHA-256/384/512, PBKDF2-SHA-256, Ed25519, and AES-128/256-GCM while keeping RSA, P-256/384/521, X25519, AES-192-GCM, AES-CBC, and RFC 3394 AES-KW in pure Blood:
+
+```sh
+blood pkg add github:aerox0/bloody-jose@v0.1.0 --path core --name bloody_jose --caps Clock,Random
+blood pkg add crypto
+blood pkg add crypto.awslc --allow-ffi
+```
+
+```blood
+provide {
+    std.sys.Host,
+    crypto.awslc.Sys,
+    crypto.awslc.Live,
+    bloody_jose.PureCrypto,
+} {
+    let key: bloody_jose.Key = bloody_jose.generate_secret("A256GCM")?
+    let b: bloody_jose.EncryptJwt = bloody_jose.EncryptJwt.new()
+    let hdr: bloody_jose.JweHeader = bloody_jose.JweHeader.new()
+    hdr.alg = .Some("dir".clone())
+    hdr.enc = .Some("A256GCM".clone())
+    b.set_protected_header(hdr)
+    b.set_subject("user-123")
+    b.set_expiration_time_str("15m")
+    let jwe: str = b.encrypt(key.clone())?
+    let _dec: bloody_jose.JwtDecryptResult = bloody_jose.jwt_decrypt(
+        jwe,
+        key,
+        bloody_jose.JwtDecryptOptions.default(),
+    )?
+}
+```
+
+### 3. Full AWS-LC + Remote HTTPS JWKS (`bloody_jose_awslc.Live` + `tls.awslc` + `bloody_jose_http`)
+
+Routes **100% of JOSE algorithms** through `bloody_jose_awslc.Live` and fetches remote JWKS over TLS 1.3 via `tls.awslc` (coexists in one binary with `crypto.awslc`, `tls.awslc`, and `bloody_jose_awslc` with zero symbol conflicts):
+
+```sh
+blood pkg add github:aerox0/bloody-jose@v0.1.0 --path core --name bloody_jose --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose@v0.1.0 --path remote --name bloody_jose_http --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:aerox0/bloody-jose@v0.1.0 --path awslc --name bloody_jose_awslc --allow-ffi --caps Clock,Random
+blood pkg add tls --caps Fs
+blood pkg add tls.awslc --allow-ffi --caps Fs,Random
+```
+
+```blood
+provide {
+    std.sys.Host,
+    bloody_jose_awslc.Sys,
+    bloody_jose_awslc.Live,
+    tls.awslc.Sys,
+    tls.awslc.Live,
+    http.DnsLookup,
+    http.ClientFetch(http.ClientFetchConfig {
+        allow_http: false,
+        allow_private_ips: false,
+    }),
+    bloody_jose_http.HttpJwksFetcher(bloody_jose_http.HttpJwksFetcherConfig.default()),
+} {
+    let jwks: bloody_jose.RemoteJwkSet = bloody_jose.create_remote_jwk_set(
+        "https://issuer.example.com/.well-known/jwks.json",
+        bloody_jose.RemoteJwkSetOptions.default(),
+    )
+    let _verified: bloody_jose.JwtVerifyResult = bloody_jose.jwt_verify_remote(
+        token,
+        mut jwks,
+        bloody_jose.JwtVerifyOptions.default(),
+    )?
+}
+```
+
+---
+
+## Algorithm & Feature Parity (`panva/jose` `v6.3.1`)
+
+Both `bloody_jose.PureCrypto` and `bloody_jose_awslc.Live` pass the full bidirectional differential suite against JS **`jose@6.3.1`** (`61 pass, 1 skip, 0 fail, 2,932 expect() calls` per backend; the 1 skipped test is the opt-in `BLOODY_JOSE_COEXISTENCE=1` 3-package AWS-LC linker test).
+
+### Backend Primitive Coverage
+
+| Primitive Group | `PureCrypto` (+ `crypto.Crypto`) | `bloody_jose_awslc.Live` |
+| --- | --- | --- |
+| `HS256` / `HS384` / `HS512` | `crypto.Crypto` | AWS-LC `HMAC` |
+| `EdDSA` / `Ed25519` keygen, sign, verify | `crypto.Crypto` | AWS-LC `ED25519_*` |
+| `A128GCM` / `A256GCM` / `A128GCMKW` / `A256GCMKW` | `crypto.Crypto` | AWS-LC `EVP_AEAD` AES-GCM |
+| `PBES2-HS256+A128KW` KDF | `crypto.Crypto` | AWS-LC `PKCS5_PBKDF2_HMAC` |
+| `PBES2-HS384/512` KDF & `A*CBC-HS*` MACs | HMAC via `crypto.Crypto`; loop/CBC in pure Blood | AWS-LC `PKCS5_PBKDF2_HMAC` + `EVP_aes_*_cbc` + `HMAC` |
+| `A192GCM` / `A192GCMKW` | Pure Blood AES-192 + GHASH | AWS-LC `EVP_aead_aes_192_gcm` |
+| `A128KW` / `A192KW` / `A256KW` (RFC 3394) | Pure Blood branchless AES + KW | AWS-LC `AES_wrap_key` / `AES_unwrap_key` |
+| `RS256/384/512`, `PS256/384/512`, `RSA-OAEP*`, RSA keygen | Pure Blood CRT + Montgomery + blinding + implicit-reject OAEP | AWS-LC `EVP_PKEY` RSA / PSS / OAEP |
+| `ES256/384/512`, `ECDH-ES*` (`P-256/384/521`), EC keygen | Pure Blood Jacobian (`w=4`) EC | AWS-LC `EC_KEY` / `EVP_PKEY` ECDSA & ECDH |
+| `X25519` keygen & ECDH | Pure Blood constant-time Montgomery ladder | AWS-LC `X25519` / `X25519_keypair` |
+
+### JWS Algorithms
+
+| Algorithm | RFC | Pure | AWS-LC | Notes |
+| --- | --- | :---: | :---: | --- |
+| `HS256`, `HS384`, `HS512` | RFC 7518 §3.2 | ✅ | ✅ | Constant-time MAC verification |
+| `RS256`, `RS384`, `RS512` | RFC 7518 §3.3 | ✅ | ✅ | RSA modulus `2048..=8192` bits |
+| `ES256`, `ES384`, `ES512` | RFC 7518 §3.4 | ✅ | ✅ | `P-256`, `P-384`, `P-521` fixed-width `r \|\| s` |
+| `PS256`, `PS384`, `PS512` | RFC 7518 §3.5 | ✅ | ✅ | Salt length = digest length |
+| `EdDSA`, `Ed25519` | RFC 8037, RFC 9864 | ✅ | ✅ | `Ed25519` OKP keys |
+
+### JWE Key Management & Content Encryption
+
+| Category | Algorithms | Pure | AWS-LC | Notes |
+| --- | --- | :---: | :---: | --- |
+| Direct | `dir` | ✅ | ✅ | Shared CEK matching `enc` key length |
+| AES Key Wrap | `A128KW`, `A192KW`, `A256KW` | ✅ | ✅ | RFC 3394 integrity check |
+| AES-GCM Key Wrap | `A128GCMKW`, `A192GCMKW`, `A256GCMKW` | ✅ | ✅ | `iv` and `tag` header params |
+| ECDH-ES | `ECDH-ES`, `ECDH-ES+A128KW`, `ECDH-ES+A192KW`, `ECDH-ES+A256KW` | ✅ | ✅ | `P-256`, `P-384`, `P-521`, `X25519`; `epk`, `apu`, `apv` |
+| RSA-OAEP | `RSA-OAEP`, `RSA-OAEP-256`, `RSA-OAEP-384`, `RSA-OAEP-512` | ✅ | ✅ | SHA-1 allowed exclusively for `RSA-OAEP`; RSA `>= 2048` bits |
+| PBES2 | `PBES2-HS256+A128KW`, `PBES2-HS384+A192KW`, `PBES2-HS512+A256KW` | ✅ | ✅ | Bounded `p2c` (default `[1000, 10000]`, configurable) |
+| Content Encryption | `A128CBC-HS256`, `A192CBC-HS384`, `A256CBC-HS512` | ✅ | ✅ | Encrypt-then-MAC, constant-time tag check before decrypt |
+| Content Encryption | `A128GCM`, `A192GCM`, `A256GCM` | ✅ | ✅ | 96-bit nonce, 128-bit authentication tag |
+| Compression | `zip: "DEF"` | ✅ | ✅ | Raw RFC 1951 DEFLATE with `max_inflated_bytes` guard (default 1 MiB) |
+
+### Protocols, Keys, JWKS & Error Codes
+
+| Area | API / Feature | Status | Notes |
+| --- | --- | :---: | --- |
+| **JWS Serializations** | `compact_sign`/`verify`/`verify_detached`, `flattened_sign`/`verify`/`verify_detached`, `general_sign`/`verify`/`verify_detached` | ✅ | Includes RFC 7797 `b64: false` with `"b64"` in `"crit"` |
+| **JWE Serializations** | `compact_encrypt`/`decrypt`, `flattened_encrypt`/`decrypt`, `general_encrypt`/`decrypt` | ✅ | Disjoint header enforcement across protected/shared/per-recipient headers |
+| **JWT** | `SignJwt`, `EncryptJwt`, `jwt_verify*`, `jwt_decrypt*`, `UnsecuredJwt`, `decode_jwt`, `decode_protected_header`, `parse_duration_seconds` | ✅ | `iss`, `aud`, `sub`, `typ`, `exp`, `nbf`, `iat`, `clock_tolerance`, `current_date`, `max_token_age`, `required_claims`, replicated `iss`/`sub`/`aud` headers |
+| **Keys** | `key_from_secret`, `key_from_rsa_public_components`, `import_jwk`/`export_jwk`, `import_spki`/`export_spki`, `import_pkcs8`/`export_pkcs8`, `import_x509`, `import_raw_public`, `import_raw_seed`, `generate_key_pair`, `generate_secret` | ✅ | Immutable pre-parsed `Key` (omits `Show` to prevent secret leakage) |
+| **Thumbprints** | `calculate_jwk_thumbprint`, `calculate_jwk_thumbprint_uri` | ✅ | RFC 7638 & RFC 9278 (`Sha256`, `Sha384`, `Sha512`) |
+| **Local JWKS** | `create_local_jwk_set`, `LocalJwkSet.get_key`, `get_candidates`, `*_jwks` | ✅ | O(1) `kid` index; direct `get_key` raises `JwksMultipleMatchingKeys`, verify/decrypt retry up to `MAX_JWKS_CANDIDATES_TRIED = 32` |
+| **Embedded JWK** | `embedded_jwk`, `*_embedded` | ✅ | Rejects private and symmetric embedded JWKs |
+| **Remote JWKS** | `create_remote_jwk_set`, `RemoteJwkSet` (`cooldown_duration_ms`, `cache_max_age_ms`, `timeout_ms`, `export_cache`/`import_cache`, `reload`), `JwksFetcher`, `HttpJwksFetcher` | ✅ | Parses `Cache-Control: max-age=...`, HTTPS-only default, `MAX_JWKS_BYTES` cap |
+| **Custom Key Provider** | `KeyProvider`, `*_with_provider` | ✅ | DI seam for database- or tenant-backed key lookup |
+| **Raw Crypto Helpers** | `raw_hash_bytes`, `raw_verify_rsa`, `raw_verify_ec`, `raw_sign_es256`, `raw_verify_ed25519`, `raw_ec_p256_xy`, `raw_aes_cbc_decrypt` | ✅ | Modern-only helpers (no 1024-bit RSA or `RSA-SHA1`) |
+| **Error Codes (15/15)** | `JoseErrorCode` (`ERR_JOSE_GENERIC`, `ERR_JOSE_ALG_NOT_ALLOWED`, `ERR_JOSE_NOT_SUPPORTED`, `ERR_JWE_DECRYPTION_FAILED`, `ERR_JWE_INVALID`, `ERR_JWS_INVALID`, `ERR_JWS_SIGNATURE_VERIFICATION_FAILED`, `ERR_JWT_EXPIRED`, `ERR_JWT_CLAIM_VALIDATION_FAILED`, `ERR_JWT_INVALID`, `ERR_JWK_INVALID`, `ERR_JWKS_INVALID`, `ERR_JWKS_NO_MATCHING_KEY`, `ERR_JWKS_MULTIPLE_MATCHING_KEYS`, `ERR_JWKS_TIMEOUT`) | ✅ | 1:1 with `panva/jose` `v6.3.1` |
+
+### Deferred / Out of Scope
+
+- Post-quantum `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87` (`AKP` keys)
+- `Ed448` / `X448` curves
+- `ES256K` (`secp256k1`)
+- Deprecated `RSA1_5` key encryption (already removed in `panva/jose` v6)
+- Legacy `RSA-SHA1` signing/verification and `< 2048`-bit RSA moduli
+
+---
+
+## Performance Benchmarks
+
+Measured sequentially on the same host across **`bloody-jose` (`--release`)** and **`jose@6.3.1`** (`webapi` entry) on Bun and Node.
+
+- **Environment:** Linux `7.0.12-1-pve` x86_64, `AMD Ryzen 9 8945HS w/ Radeon 780M Graphics` (8 online vCPUs)
+- **Toolchain & Runtimes:** Blood `0.0.28` (`clang-17`), Bun `1.5.0`, Node `v26.15.1`, `jose@6.3.1`
+- **Binary sizes (`--release`):** `.blood/bloody_jose_bench` `1.1 MB`, `.blood/bloody_jose_bench_awslc` `3.1 MB`
+- **Backend wiring:** `bloody-jose (Pure)` uses `PureCrypto` + `crypto.Unaudited`; `bloody-jose (AWS-LC)` uses `bloody_jose_awslc.Live` (pinned `anomalyco/awslc` `v5.19.0-1`).
+
+| Workload | bloody-jose (Pure) | bloody-jose (AWS-LC) | jose@6.3.1 (Bun) | jose@6.3.1 (Node) | AWS-LC vs Bun | AWS-LC vs Node |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `SignJWT+jwtVerify HS256` | 458,507 ops/s (2.2 us / 2.2 us) | 406,907 ops/s (2.4 us / 2.5 us) | 37,575 ops/s (25.1 us / 41.6 us) | 26,176 ops/s (36.0 us / 86.8 us) | **10.8x** | **15.5x** |
+| `SignJWT+jwtVerify EdDSA` | 24,570 ops/s (40.4 us / 45.3 us) | 24,900 ops/s (39.9 us / 44.2 us) | 12,830 ops/s (73.9 us / 114 us) | 6,952 ops/s (139 us / 226 us) | **1.94x** | **3.58x** |
+| `SignJWT+jwtVerify ES256` | 827.7 ops/s (1.21 ms / 1.25 ms) | 19,896 ops/s (50.0 us / 54.3 us) | 12,303 ops/s (77.4 us / 110 us) | 9,922 ops/s (95.5 us / 186 us) | **1.62x** | **2.01x** |
+| `SignJWT+jwtVerify RS256` | 604.4 ops/s (1.65 ms / 1.70 ms) | 1,802 ops/s (554 us / 577 us) | 2,022 ops/s (463 us / 713 us) | 4,264 ops/s (223 us / 415 us) | **0.89x** | **0.42x** |
+| `SignJWT+jwtVerify PS256` | 595.7 ops/s (1.68 ms / 1.73 ms) | 1,813 ops/s (551 us / 568 us) | 2,122 ops/s (457 us / 675 us) | 4,186 ops/s (227 us / 419 us) | **0.85x** | **0.43x** |
+| `LocalJwkSet (10 ES256) jwtVerify` | 1,445 ops/s (691 us / 712 us) | 25,958 ops/s (38.4 us / 42.1 us) | 18,901 ops/s (50.0 us / 77.7 us) | 14,765 ops/s (64.5 us / 131 us) | **1.37x** | **1.76x** |
+| `EncryptJWT+jwtDecrypt dir+A256GCM` | 256,899 ops/s (3.9 us / 4.7 us) | 261,312 ops/s (3.8 us / 3.9 us) | 32,996 ops/s (28.5 us / 49.8 us) | 22,641 ops/s (41.3 us / 87.8 us) | **7.92x** | **11.5x** |
+| `EncryptJWT+jwtDecrypt dir+A256CBC-HS512` | 5,953 ops/s (167 us / 177 us) | 169,682 ops/s (5.9 us / 6.1 us) | 12,080 ops/s (78.0 us / 128 us) | 7,361 ops/s (131 us / 239 us) | **14.0x** | **23.1x** |
+| `EncryptJWT+jwtDecrypt A256KW+A256GCM` | 2,057 ops/s (484 us / 509 us) | 188,904 ops/s (5.3 us / 5.5 us) | 26,520 ops/s (35.4 us / 58.1 us) | 9,289 ops/s (102 us / 203 us) | **7.12x** | **20.3x** |
+| `EncryptJWT+jwtDecrypt RSA-OAEP-256+A256GCM` | 605.8 ops/s (1.65 ms / 1.73 ms) | 1,801 ops/s (554 us / 579 us) | 1,935 ops/s (502 us / 749 us) | 3,333 ops/s (286 us / 490 us) | **0.93x** | **0.54x** |
+| `EncryptJWT+jwtDecrypt ECDH-ES+A256KW+A256GCM` | 509.4 ops/s (1.96 ms / 2.01 ms) | 12,461 ops/s (79.7 us / 86.1 us) | 5,334 ops/s (180 us / 284 us) | 2,659 ops/s (359 us / 865 us) | **2.34x** | **4.69x** |
+
+*Cell format: `ops/sec (p50 / p99 latency)`. All runs use fixed `iss`/`aud`/`sub`/`iat`/`exp` claims, pre-generated keys, warmup iterations, and at least 500 ms measured steady-state per workload.*
+
+> **Notes on RSA-2048 & `HS256`:**
+> - On `RS256`, `PS256`, and `RSA-OAEP-256+A256GCM`, `awslc/jose_shim.c` is intentionally stateless and reconstructs `RSA_new_private_key(...)` plus runs `RSA_check_key(rsa)` on every private-key call, putting AWS-LC private-key round-trips around `551–554 us` compared to Node's cached `KeyObject` (`223–286 us`).
+> - On `HS256`, `PureCrypto` (`458,507 ops/s`) edges out `bloody_jose_awslc.Live` (`406,907 ops/s`) because `crypto.Unaudited` runs in pure Blood without crossing the C FFI boundary.
+
+Reproduce locally:
+
+```sh
+blood build --release bench -o .blood/bloody_jose_bench
+blood build --release bench_awslc -o .blood/bloody_jose_bench_awslc
+bun bench/compare.ts
+```
+
+---
+
+## Security Model & Backend Guidance
+
+### `bloody_jose.PureCrypto` vs `bloody_jose_awslc.Live`
+
+| Property | `bloody_jose.PureCrypto` | `bloody_jose_awslc.Live` |
+| --- | --- | --- |
+| Foreign C code / FFI | **None** (`allow_ffi: false`) | Pinned `anomalyco/awslc` `v5.19.0-1` static archives (`allow_ffi: true`) |
+| `std.Unsafe` in Blood code | None | None (22 `blood_jose_*` slice/scalar/`@repr(C)` symbols) |
+| MAC, tag & PKCS#7 checks | Constant-time (`ct_eq_bytes`), MAC-before-decrypt | Constant-time (`ct_eq_bytes`), MAC-before-decrypt |
+| RSA-OAEP decryption | Blinding + branchless implicit-rejection decoding | AWS-LC OAEP + always passes full `k`-byte output buffer |
+| Secret zeroization | `std.crypto.Wipe.wipe_in_place` | `std.crypto.Wipe.wipe_in_place` + `OPENSSL_cleanse` |
+| Thread-local error hygiene | Pure Blood errors | `ERR_clear_error()` on entry and exit of every C call |
+| RSA / EC / AES-CBC side-channel posture | Pragmatic CRT RSA & Jacobian windowed EC (`w=4`); branchless algebraic AES S-box; constant-time Montgomery-ladder X25519 | **Recommended for production**: AWS-LC native C/assembly |
+
+### Protocol & Resource Guards (Both Backends)
+
+- Rejects `alg: "none"` everywhere outside `UnsecuredJwt`, missing `alg`, duplicate JSON keys (recursively), non-canonical base64url encodings, unknown `crit` headers, and algorithm/key-type/curve confusion (e.g., `HS256` with an RSA/EC/OKP public key).
+- Rejects private or symmetric keys inside `embedded_jwk`, enforces `use`/`key_ops`/disjoint JWE header rules, and omits `Show` on `Key`, `KeyMaterial`, `KeyPair`, `EcRawKeyPair`, `RsaRawPrivate`, and `RsaRawKeyPair`.
+- Never includes raw key bytes, plaintext, or sensitive payload slices in `JoseError` messages.
+- Enforces hard bounds (`core/src/limits.blood`):
+  - `MAX_TOKEN_BYTES = 2_097_152` (2 MiB)
+  - `MAX_HEADER_BYTES = 65_536` (64 KiB)
+  - `MAX_JWKS_BYTES = 1_048_576` (1 MiB)
+  - `MAX_PLAINTEXT_BYTES = 1_048_576` (1 MiB)
+  - `MAX_INFLATED_BYTES = 1_048_576` (1 MiB, zip-bomb protection)
+  - `MAX_RECIPIENTS = 64`, `MAX_SIGNATURES = 64`
+  - `MAX_JWKS_CANDIDATES_TRIED = 32`
+  - `DEFAULT_MIN_PBES2_COUNT = 1_000`, `DEFAULT_MAX_PBES2_COUNT = 10_000`
+  - `MIN_RSA_MODULUS_BITS = 2_048` (ceiling `8_192` bits)
+
+---
+
+## Verification & Development
+
+```sh
+# 1. Verify root package.lock contains zero FFI
+! grep -iE 'allow_ffi|ffi' package.lock
+
+# 2. Type-check all workspace packages & run Blood unit tests (72 tests)
+blood check
+blood test
+
+# 3. Build Pure & AWS-LC differential probes and run jose@6.3.1 compat suites
+blood build compat/probes -o .blood/bloody_jose_probe
+blood build compat/probes_awslc -o .blood/bloody_jose_probe_awslc
+(cd compat && bun run test:all)
+
+# 4. Run 3-package AWS-LC coexistence test (bloody_jose_awslc + crypto.awslc + tls.awslc)
+(cd compat && BLOODY_JOSE_COEXISTENCE=1 bun test cases/awslc_coexistence.test.ts)
+```
+
+---
+
+## Repository Layout
+
+```text
+bloody-jose/
+├── workspace.blood            # Virtual workspace (root package.lock stays 100% FFI-free)
+├── package.lock               # Locked Blood stdlib deps (crypto, html, http, schedule, tls, tls.io)
+├── core/                      # bloody_jose (pure Blood, caps: Clock, Random, allow_ffi: false)
+│   └── src/                   # asn1, crypto_service, deflate, encoding, errors, jwe, jwks, jws, jwt, key, lib, limits, pem, raw, pure_crypto/
+├── remote/                    # bloody_jose_http (HttpJwksFetcher over http.Client, allow_ffi: false)
+├── awslc/                     # bloody_jose_awslc (jose_shim.c + Live + Sys, pinned anomalyco/awslc v5.19.0-1)
+├── compat/                    # Bun + jose@6.3.1 differential suite, coexistence test & Pure/AWS-LC probes
+│   ├── probes_common/         # Shared NDJSON RPC probe dispatcher
+│   ├── probes/                # PureCrypto + crypto.Unaudited + tls.Unaudited probe
+│   └── probes_awslc/          # bloody_jose_awslc.Live + tls.Unaudited probe
+├── bench_common/              # Shared 11-workload benchmark runner
+├── bench/                     # PureCrypto benchmark binary + js_runner.mjs + compare.ts
+└── bench_awslc/               # bloody_jose_awslc.Live benchmark binary
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

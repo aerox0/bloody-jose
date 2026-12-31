@@ -1,0 +1,9 @@
+Package {
+    name: "bloody_jose_bench_common"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Random, .Stdio]
+    deps: [
+        Dep { name: "bloody_jose", caps: [.Clock, .Random] }
+    ]
+}

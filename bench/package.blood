@@ -1,0 +1,12 @@
+Package {
+    name: "bloody_jose_bench"
+    version: "0.1.0"
+    src: "src"
+    entry: "bloody_jose_bench.main"
+    caps: [.Clock, .Random, .Stdio]
+    deps: [
+        Dep { name: "bloody_jose", caps: [.Clock, .Random] }
+        Dep { name: "bloody_jose_bench_common", caps: [.Clock, .Random, .Stdio] }
+        Dep { name: "crypto", source: .Blood }
+    ]
+}
