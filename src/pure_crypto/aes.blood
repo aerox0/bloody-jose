@@ -427,6 +427,7 @@ pub fn pure_aes_cbc_decrypt_raw(
             j += 1u64
         }
         let dec: [u8; 16] = aes_decrypt_block_sched(rk, nr, block)
+        defer std.mem.volatile_zero_slice(mut dec)
         let plain_block: [u8; 16] = [0u8; 16]
         defer std.mem.volatile_zero_slice(mut plain_block)
         j = 0u64
@@ -722,6 +723,7 @@ pub fn pure_aes192_gcm_seal(
     let j0: [u8; 16] = gcm_init_j0(nonce)
     let cipher: Vec<u8> = gcm_crypt_ctr(rk, nr, j0, plain)
     let s: [u8; 16] = gcm_ghash(h, aad, cipher.view_of())
+    defer std.mem.volatile_zero_slice(mut s)
     let mask: [u8; 16] = aes_encrypt_block_sched(rk, nr, j0)
     defer std.mem.volatile_zero_slice(mut mask)
     let tag: [u8; 16] = [0u8; 16]
@@ -755,9 +757,11 @@ pub fn pure_aes192_gcm_open(
     defer std.mem.volatile_zero_slice(mut h)
     let j0: [u8; 16] = gcm_init_j0(nonce)
     let s: [u8; 16] = gcm_ghash(h, aad, cipher)
+    defer std.mem.volatile_zero_slice(mut s)
     let mask: [u8; 16] = aes_encrypt_block_sched(rk, nr, j0)
     defer std.mem.volatile_zero_slice(mut mask)
     let expected_tag: [u8; 16] = [0u8; 16]
+    defer std.mem.volatile_zero_slice(mut expected_tag)
     let i: u64 = 0u64
     while i < 16u64 {
         expected_tag[i] = mask[i] ^ s[i]

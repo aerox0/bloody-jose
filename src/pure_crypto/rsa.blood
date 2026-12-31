@@ -666,6 +666,7 @@ pub fn pure_rsa_sign_pss(
     defer std.crypto.Wipe.wipe_in_place(mut salt)
     let m_hash: Vec<u8> = pure_hash_bytes(hash, msg)
     let m_prime: Vec<u8> = Vec.with_capacity<u8>(8u64 + 2u64 * h_len)
+    defer std.crypto.Wipe.wipe_in_place(mut m_prime)
     let z: u64 = 0u64
     while z < 8u64 {
         m_prime.push(0u8)
@@ -686,6 +687,7 @@ pub fn pure_rsa_sign_pss(
     db.push(0x01u8)
     db.push_bytes(salt.view_of())
     let db_mask: Vec<u8> = rsa_mgf1(hash, h.view_of(), db_len)?
+    defer std.crypto.Wipe.wipe_in_place(mut db_mask)
     let em: Vec<u8> = Vec.with_capacity<u8>(em_len)
     defer std.crypto.Wipe.wipe_in_place(mut em)
     let i: u64 = 0u64
@@ -789,6 +791,7 @@ pub fn pure_rsa_verify_pss(
     }
     let m_hash: Vec<u8> = pure_hash_bytes(hash, msg)
     let m_prime: Vec<u8> = Vec.with_capacity<u8>(8u64 + 2u64 * h_len)
+    defer std.crypto.Wipe.wipe_in_place(mut m_prime)
     let z: u64 = 0u64
     while z < 8u64 {
         m_prime.push(0u8)
