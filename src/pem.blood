@@ -260,6 +260,7 @@ pub fn x509_extract_spki(cert_der: [u8]) -> Vec<u8> fails { JoseError } {
     let tbs_cur: DerCursor = der_cursor_inner(tbs_tlv)
     let first_tlv: DerTlv = der_read_tlv(cert_der, mut tbs_cur)?
     // Optional explicit [0] version: in DER, v1 (0) is default and MUST be omitted.
+    let version: u8 = 0u8
     let serial_tlv: DerTlv = if first_tlv.tag == DER_TAG_CTX0_CONSTRUCTED {
         let ver_cur: DerCursor = der_cursor_inner(first_tlv)
         let ver_bytes: Vec<u8> = der_read_uint_bytes(cert_der, mut ver_cur)?
@@ -267,18 +268,25 @@ pub fn x509_extract_spki(cert_der: [u8]) -> Vec<u8> fails { JoseError } {
         if ver_bytes.len() != 1u64 || (ver_bytes[0u64] != 1u8 && ver_bytes[0u64] != 2u8) {
             fail JoseError.new(.JwkInvalid, "unsupported X.509 certificate version")
         }
+        version = ver_bytes[0u64]
         der_expect_tlv(cert_der, mut tbs_cur, DER_TAG_INTEGER)?
     } else if first_tlv.tag == DER_TAG_INTEGER {
         first_tlv
     } else {
         fail JoseError.new(.JwkInvalid, "invalid X.509 TBSCertificate structure")
     }
-    if serial_tlv.content_start == serial_tlv.content_end {
-        fail JoseError.new(.JwkInvalid, "empty X.509 serial number")
-    }
+    let serial_cur: DerCursor = DerCursor { pos: serial_tlv.start, end: serial_tlv.content_end }
+    let _ = der_read_uint_bytes(cert_der, mut serial_cur)?
+    der_expect_end(serial_cur)?
 
     let tbs_sig_alg: DerTlv = der_expect_tlv(cert_der, mut tbs_cur, DER_TAG_SEQUENCE)?
     validate_algorithm_identifier_tlv(cert_der, tbs_sig_alg)?
+    if !ct_eq_bytes(
+        cert_der[tbs_sig_alg.start..tbs_sig_alg.content_end],
+        cert_der[sig_alg_tlv.start..sig_alg_tlv.content_end],
+    ) {
+        fail JoseError.new(.JwkInvalid, "X.509 signatureAlgorithm mismatch")
+    }
 
     let issuer_tlv: DerTlv = der_expect_tlv(cert_der, mut tbs_cur, DER_TAG_SEQUENCE)?
     der_validate_subtree(cert_der, issuer_tlv, 1u64)?
@@ -300,15 +308,15 @@ pub fn x509_extract_spki(cert_der: [u8]) -> Vec<u8> fails { JoseError } {
     let spki_tlv: DerTlv = der_expect_tlv(cert_der, mut tbs_cur, DER_TAG_SEQUENCE)?
     der_validate_subtree(cert_der, spki_tlv, 1u64)?
 
-    // Optional TBSCertificate trailing fields in strict ascending tag order: [1], [2], [3].
+    // Optional TBSCertificate trailing fields in strict ascending tag order, version-gated per RFC 5280.
     let stage: u64 = 0u64
     while tbs_cur.pos < tbs_cur.end {
         let opt: DerTlv = der_read_tlv(cert_der, mut tbs_cur)?
-        if opt.tag == DER_TAG_CTX1_PRIMITIVE && stage < 1u64 {
+        if opt.tag == DER_TAG_CTX1_PRIMITIVE && stage < 1u64 && version >= 1u8 {
             stage = 1u64
-        } else if opt.tag == DER_TAG_CTX2_PRIMITIVE && stage < 2u64 {
+        } else if opt.tag == DER_TAG_CTX2_PRIMITIVE && stage < 2u64 && version >= 1u8 {
             stage = 2u64
-        } else if opt.tag == DER_TAG_CTX3_CONSTRUCTED && stage < 3u64 {
+        } else if opt.tag == DER_TAG_CTX3_CONSTRUCTED && stage < 3u64 && version == 2u8 {
             stage = 3u64
         } else {
             fail JoseError.new(.JwkInvalid, "invalid X.509 TBSCertificate extension field")

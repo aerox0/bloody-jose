@@ -432,8 +432,7 @@ priv fn json_push_str(mut out: str, s: str) fails { JoseError } {
         i += 1u64
     }
     buf.push(0x22u8)
-    let encoded: Vec<u8> = buf.clone()
-    match try std.text.from_utf8(encoded) {
+    match try std.bytes.to_str(buf.view_of()) {
         .Ok(t) => out.push(t),
         .Err(_) => fail JoseError.new(.JwkInvalid, "invalid UTF-8 in JWK string"),
     }
@@ -489,23 +488,41 @@ priv fn json_opt_key_ops(obj: std.json.Value) -> Option<Vec<str>> fails { JoseEr
         .None => .None,
         .Some(v) => match v.to_owned() {
             .List { items } => {
-                let ops: Vec<str> = Vec.with_capacity<str>(items.len())
-                let i: u64 = 0u64
-                while i < items.len() {
-                    match items[i].clone() {
-                        .Str { value } => {
-                            let j: u64 = 0u64
-                            while j < ops.len() {
-                                if ops[j] == value {
+                let n: u64 = items.len()
+                let ops: Vec<str> = Vec.with_capacity<str>(n)
+                if n <= 16u64 {
+                    let i: u64 = 0u64
+                    while i < n {
+                        match items[i] {
+                            .Str { value } => {
+                                let j: u64 = 0u64
+                                while j < ops.len() {
+                                    if ops[j] == value {
+                                        fail JoseError.new(.JwkInvalid, "duplicate JWK key_ops entry")
+                                    }
+                                    j += 1u64
+                                }
+                                ops.push(value.clone())
+                            },
+                            _ => fail JoseError.new(.JwkInvalid, "invalid JWK key_ops entry"),
+                        }
+                        i += 1u64
+                    }
+                } else {
+                    let seen: Set<str> = Set.new<str>()
+                    let i: u64 = 0u64
+                    while i < n {
+                        match items[i] {
+                            .Str { value } => {
+                                if !seen.insert(value.clone()) {
                                     fail JoseError.new(.JwkInvalid, "duplicate JWK key_ops entry")
                                 }
-                                j += 1u64
-                            }
-                            ops.push(value)
-                        },
-                        _ => fail JoseError.new(.JwkInvalid, "invalid JWK key_ops entry"),
+                                ops.push(value.clone())
+                            },
+                            _ => fail JoseError.new(.JwkInvalid, "invalid JWK key_ops entry"),
+                        }
+                        i += 1u64
                     }
-                    i += 1u64
                 }
                 .Some(ops)
             },
@@ -547,8 +564,57 @@ priv fn decode_jwk_b64_or_empty(obj: std.json.Value, key: str) -> Vec<u8> fails 
     }
 }
 
-priv fn parse_rsassa_pss_params(data: [u8], seq_tlv: DerTlv) fails { JoseError } {
+@derive(Copy, Eq)
+priv enum ParsedKeyAlg {
+    Rsa,
+    Ec { crv: EcCurve },
+    Okp { crv: OkpCurve },
+}
+
+priv fn validate_pss_hash_alg_id(
+    data: [u8],
+    alg_seq: DerTlv,
+    expected_oid: [u8],
+) fails { JoseError } {
+    let cur: DerCursor = der_cursor_inner(alg_seq)
+    let oid_tlv: DerTlv = der_expect_tlv(data, mut cur, DER_TAG_OID)?
+    if !der_content_eq(data, oid_tlv, expected_oid) {
+        fail JoseError.new(.JwkInvalid, "RSASSA-PSS hash algorithm does not match requested algorithm")
+    }
+    if cur.pos < cur.end {
+        der_read_null(data, mut cur)?
+    }
+    der_expect_end(cur)?
+}
+
+priv fn parse_rsassa_pss_params(data: [u8], seq_tlv: DerTlv, alg: str) fails { JoseError } {
+    let (expected_oid, expected_salt): (Vec<u8>, u64) = match alg {
+        "PS256" => {
+            let o: Vec<u8> = Vec.with_capacity<u8>(9u64)
+            o.push_bytes(OID_SHA256)
+            (o, 32u64)
+        },
+        "PS384" => {
+            let o: Vec<u8> = Vec.with_capacity<u8>(9u64)
+            o.push_bytes(OID_SHA384)
+            (o, 48u64)
+        },
+        "PS512" => {
+            let o: Vec<u8> = Vec.with_capacity<u8>(9u64)
+            o.push_bytes(OID_SHA512)
+            (o, 64u64)
+        },
+        _ => fail JoseError.new(.JwkInvalid, "RSASSA-PSS requires PS256/PS384/PS512"),
+    }
+
     let cur: DerCursor = der_cursor_inner(seq_tlv)
+    // Empty `RSASSA-PSS-params` SEQUENCE {} denotes an unrestricted PSS key (RFC 4055).
+    if cur.pos == cur.end {
+        return
+    }
+
+    let has_hash: bool = false
+    let has_mgf: bool = false
     let last_stage: u64 = 0u64
     let first: bool = true
     while cur.pos < cur.end {
@@ -565,9 +631,103 @@ priv fn parse_rsassa_pss_params(data: [u8], seq_tlv: DerTlv) fails { JoseError }
         }
         first = false
         last_stage = stage
-        der_validate_subtree(data, field, 1u64)?
+
+        let fcur: DerCursor = der_cursor_inner(field)
+        if stage == 0u64 {
+            let hash_seq: DerTlv = der_expect_tlv(data, mut fcur, DER_TAG_SEQUENCE)?
+            der_expect_end(fcur)?
+            validate_pss_hash_alg_id(data, hash_seq, expected_oid.view_of())?
+            has_hash = true
+        } else if stage == 1u64 {
+            let mgf_seq: DerTlv = der_expect_tlv(data, mut fcur, DER_TAG_SEQUENCE)?
+            der_expect_end(fcur)?
+            let mcur: DerCursor = der_cursor_inner(mgf_seq)
+            let mgf_oid: DerTlv = der_expect_tlv(data, mut mcur, DER_TAG_OID)?
+            if !der_content_eq(data, mgf_oid, OID_MGF1) {
+                fail JoseError.new(.JwkInvalid, "unsupported RSASSA-PSS mask generation function")
+            }
+            let mgf_hash_seq: DerTlv = der_expect_tlv(data, mut mcur, DER_TAG_SEQUENCE)?
+            der_expect_end(mcur)?
+            validate_pss_hash_alg_id(data, mgf_hash_seq, expected_oid.view_of())?
+            has_mgf = true
+        } else if stage == 2u64 {
+            let salt_bytes: Vec<u8> = der_read_uint_bytes(data, mut fcur)?
+            der_expect_end(fcur)?
+            if salt_bytes.len() != 1u64 || salt_bytes[0u64].to_u64() != expected_salt {
+                fail JoseError.new(.JwkInvalid, "RSASSA-PSS salt length does not match requested algorithm")
+            }
+        } else {
+            let trailer_bytes: Vec<u8> = der_read_uint_bytes(data, mut fcur)?
+            der_expect_end(fcur)?
+            if trailer_bytes.len() != 1u64 || trailer_bytes[0u64] != 1u8 {
+                fail JoseError.new(.JwkInvalid, "unsupported RSASSA-PSS trailer field")
+            }
+        }
     }
     der_expect_end(cur)?
+    if !has_hash || !has_mgf {
+        fail JoseError.new(.JwkInvalid, "RSASSA-PSS parameters must specify matching hash and MGF1")
+    }
+}
+
+priv fn parse_key_algorithm_identifier(
+    data: [u8],
+    alg_seq: DerTlv,
+    alg: str,
+) -> ParsedKeyAlg fails { JoseError } {
+    let alg_cur: DerCursor = der_cursor_inner(alg_seq)
+    let oid_tlv: DerTlv = der_expect_tlv(data, mut alg_cur, DER_TAG_OID)?
+
+    if der_content_eq(data, oid_tlv, OID_RSA_ENCRYPTION) {
+        der_read_null(data, mut alg_cur)?
+        der_expect_end(alg_cur)?
+        if !is_rsa_alg(alg) {
+            fail JoseError.new(.JwkInvalid, "RSA key does not match requested algorithm")
+        }
+        return .Rsa
+    }
+
+    if der_content_eq(data, oid_tlv, OID_RSA_PSS) {
+        if !is_pss_alg(alg) {
+            fail JoseError.new(.JwkInvalid, "RSASSA-PSS key requires PS256/PS384/PS512")
+        }
+        if alg_cur.pos < alg_cur.end {
+            let params: DerTlv = der_expect_tlv(data, mut alg_cur, DER_TAG_SEQUENCE)?
+            parse_rsassa_pss_params(data, params, alg)?
+        }
+        der_expect_end(alg_cur)?
+        return .Rsa
+    }
+
+    if der_content_eq(data, oid_tlv, OID_EC_PUBLIC_KEY) {
+        let crv_tlv: DerTlv = der_expect_tlv(data, mut alg_cur, DER_TAG_OID)?
+        der_expect_end(alg_cur)?
+        let crv: EcCurve = if der_content_eq(data, crv_tlv, OID_SECP256R1) {
+            .P256
+        } else if der_content_eq(data, crv_tlv, OID_SECP384R1) {
+            .P384
+        } else if der_content_eq(data, crv_tlv, OID_SECP521R1) {
+            .P521
+        } else {
+            fail JoseError.new(.NotSupported, "unsupported EC curve OID")
+        }
+        validate_ec_alg(alg, crv)?
+        return .Ec { crv: crv }
+    }
+
+    if der_content_eq(data, oid_tlv, OID_ED25519) {
+        der_expect_end(alg_cur)?
+        validate_okp_alg(alg, .Ed25519)?
+        return .Okp { crv: .Ed25519 }
+    }
+
+    if der_content_eq(data, oid_tlv, OID_X25519) {
+        der_expect_end(alg_cur)?
+        validate_okp_alg(alg, .X25519)?
+        return .Okp { crv: .X25519 }
+    }
+
+    fail JoseError.new(.NotSupported, "unsupported key algorithm OID")
 }
 
 priv fn parse_rsa_public_der(data: [u8]) -> RsaRawPublic fails { JoseError } {
@@ -591,67 +751,22 @@ priv fn parse_spki_der(der: [u8], alg: str) -> Key fails { JoseError } {
     let spk_bits: DerTlv = der_read_bit_string_exact(der, mut cur)?
     der_expect_end(cur)?
 
-    let alg_cur: DerCursor = der_cursor_inner(alg_seq)
-    let oid_tlv: DerTlv = der_expect_tlv(der, mut alg_cur, DER_TAG_OID)?
-
-    if der_content_eq(der, oid_tlv, OID_RSA_ENCRYPTION) {
-        der_read_null(der, mut alg_cur)?
-        der_expect_end(alg_cur)?
-        if !is_rsa_alg(alg) {
-            fail JoseError.new(.JwkInvalid, "RSA SPKI does not match requested algorithm")
-        }
-        let pub_key: RsaRawPublic = parse_rsa_public_der(der[spk_bits.content_start..spk_bits.content_end])?
-        return make_key(.RsaPublic { key: pub_key }, .Some(alg.clone()))
+    let key_alg: ParsedKeyAlg = parse_key_algorithm_identifier(der, alg_seq, alg)?
+    let spk_slice: [u8] = der[spk_bits.content_start..spk_bits.content_end]
+    match key_alg {
+        .Rsa => {
+            let pub_key: RsaRawPublic = parse_rsa_public_der(spk_slice)?
+            make_key(.RsaPublic { key: pub_key }, .Some(alg.clone()))
+        },
+        .Ec { crv } => {
+            let xy: (Vec<u8>, Vec<u8>) = parse_uncompressed_ec_point(crv, spk_slice)?
+            make_key(.EcPublic { crv: crv, x: xy.0, y: xy.1 }, .Some(alg.clone()))
+        },
+        .Okp { crv } => {
+            let x: [u8; 32] = slice_to_32(spk_slice)?
+            make_key(.OkpPublic { crv: crv, x: x }, .Some(alg.clone()))
+        },
     }
-
-    if der_content_eq(der, oid_tlv, OID_RSA_PSS) {
-        if alg_cur.pos < alg_cur.end {
-            let params: DerTlv = der_expect_tlv(der, mut alg_cur, DER_TAG_SEQUENCE)?
-            parse_rsassa_pss_params(der, params)?
-        }
-        der_expect_end(alg_cur)?
-        if !is_pss_alg(alg) {
-            fail JoseError.new(.JwkInvalid, "RSASSA-PSS SPKI requires PS256/PS384/PS512")
-        }
-        let pub_key: RsaRawPublic = parse_rsa_public_der(der[spk_bits.content_start..spk_bits.content_end])?
-        return make_key(.RsaPublic { key: pub_key }, .Some(alg.clone()))
-    }
-
-    if der_content_eq(der, oid_tlv, OID_EC_PUBLIC_KEY) {
-        let crv_tlv: DerTlv = der_expect_tlv(der, mut alg_cur, DER_TAG_OID)?
-        der_expect_end(alg_cur)?
-        let crv: EcCurve = if der_content_eq(der, crv_tlv, OID_SECP256R1) {
-            .P256
-        } else if der_content_eq(der, crv_tlv, OID_SECP384R1) {
-            .P384
-        } else if der_content_eq(der, crv_tlv, OID_SECP521R1) {
-            .P521
-        } else {
-            fail JoseError.new(.NotSupported, "unsupported EC curve OID")
-        }
-        validate_ec_alg(alg, crv)?
-        let xy: (Vec<u8>, Vec<u8>) = parse_uncompressed_ec_point(
-            crv,
-            der[spk_bits.content_start..spk_bits.content_end],
-        )?
-        return make_key(.EcPublic { crv: crv, x: xy.0, y: xy.1 }, .Some(alg.clone()))
-    }
-
-    if der_content_eq(der, oid_tlv, OID_ED25519) {
-        der_expect_end(alg_cur)?
-        validate_okp_alg(alg, .Ed25519)?
-        let x: [u8; 32] = slice_to_32(der[spk_bits.content_start..spk_bits.content_end])?
-        return make_key(.OkpPublic { crv: .Ed25519, x: x }, .Some(alg.clone()))
-    }
-
-    if der_content_eq(der, oid_tlv, OID_X25519) {
-        der_expect_end(alg_cur)?
-        validate_okp_alg(alg, .X25519)?
-        let x: [u8; 32] = slice_to_32(der[spk_bits.content_start..spk_bits.content_end])?
-        return make_key(.OkpPublic { crv: .X25519, x: x }, .Some(alg.clone()))
-    }
-
-    fail JoseError.new(.NotSupported, "unsupported SPKI algorithm OID")
 }
 
 /// Wraps raw symmetric key bytes into an immutable `Key`.
@@ -1000,155 +1115,112 @@ pub fn import_pkcs8(pem: str, alg: str) -> Key needs { JoseCrypto } fails { Jose
     }
     der_expect_end(cur)?
 
-    let alg_cur: DerCursor = der_cursor_inner(alg_seq)
-    let oid_tlv: DerTlv = der_expect_tlv(der.view_of(), mut alg_cur, DER_TAG_OID)?
+    let key_alg: ParsedKeyAlg = parse_key_algorithm_identifier(der.view_of(), alg_seq, alg)?
     let priv_slice: [u8] = der[priv_octet.content_start..priv_octet.content_end]
 
-    if der_content_eq(der.view_of(), oid_tlv, OID_RSA_ENCRYPTION)
-        || der_content_eq(der.view_of(), oid_tlv, OID_RSA_PSS)
-    {
-        if der_content_eq(der.view_of(), oid_tlv, OID_RSA_ENCRYPTION) {
-            der_read_null(der.view_of(), mut alg_cur)?
-            der_expect_end(alg_cur)?
-            if !is_rsa_alg(alg) {
-                fail JoseError.new(.JwkInvalid, "RSA PKCS#8 does not match requested algorithm")
+    match key_alg {
+        .Rsa => {
+            let rcur: DerCursor = DerCursor { pos: 0u64, end: priv_slice.len() }
+            let rsa_seq: DerTlv = der_expect_tlv(priv_slice, mut rcur, DER_TAG_SEQUENCE)?
+            der_expect_end(rcur)?
+            let icur: DerCursor = der_cursor_inner(rsa_seq)
+            let rver: Vec<u8> = der_read_uint_bytes(priv_slice, mut icur)?
+            if rver.len() != 1u64 || rver[0u64] != 0u8 {
+                fail JoseError.new(.NotSupported, "unsupported RSA private key version")
             }
-        } else {
-            if alg_cur.pos < alg_cur.end {
-                let params: DerTlv = der_expect_tlv(der.view_of(), mut alg_cur, DER_TAG_SEQUENCE)?
-                parse_rsassa_pss_params(der.view_of(), params)?
+            let n: Vec<u8> = der_read_uint_bytes(priv_slice, mut icur)?
+            let e: Vec<u8> = der_read_uint_bytes(priv_slice, mut icur)?
+            let d: Vec<u8> = der_read_uint_bytes(priv_slice, mut icur)?
+            defer std.crypto.Wipe.wipe_in_place(mut d)
+            let p: Vec<u8> = der_read_uint_bytes(priv_slice, mut icur)?
+            defer std.crypto.Wipe.wipe_in_place(mut p)
+            let q: Vec<u8> = der_read_uint_bytes(priv_slice, mut icur)?
+            defer std.crypto.Wipe.wipe_in_place(mut q)
+            let dp: Vec<u8> = der_read_uint_bytes(priv_slice, mut icur)?
+            defer std.crypto.Wipe.wipe_in_place(mut dp)
+            let dq: Vec<u8> = der_read_uint_bytes(priv_slice, mut icur)?
+            defer std.crypto.Wipe.wipe_in_place(mut dq)
+            let qi: Vec<u8> = der_read_uint_bytes(priv_slice, mut icur)?
+            defer std.crypto.Wipe.wipe_in_place(mut qi)
+            der_expect_end(icur)?
+
+            let pub_key: RsaRawPublic = validate_rsa_public_raw(n.view_of(), e.view_of())?
+            let priv_key: RsaRawPrivate = validate_rsa_private_raw(
+                pub_key,
+                d.view_of(),
+                p.view_of(),
+                q.view_of(),
+                dp.view_of(),
+                dq.view_of(),
+                qi.view_of(),
+            )?
+            make_key(.RsaPrivate { key: priv_key }, .Some(alg.clone()))
+        },
+        .Ec { crv } => {
+            let ecur: DerCursor = DerCursor { pos: 0u64, end: priv_slice.len() }
+            let ec_seq: DerTlv = der_expect_tlv(priv_slice, mut ecur, DER_TAG_SEQUENCE)?
+            der_expect_end(ecur)?
+            let icur: DerCursor = der_cursor_inner(ec_seq)
+            let ever: Vec<u8> = der_read_uint_bytes(priv_slice, mut icur)?
+            if ever.len() != 1u64 || ever[0u64] != 1u8 {
+                fail JoseError.new(.JwkInvalid, "unsupported ECPrivateKey version")
             }
-            der_expect_end(alg_cur)?
-            if !is_pss_alg(alg) {
-                fail JoseError.new(.JwkInvalid, "RSASSA-PSS PKCS#8 requires PS256/PS384/PS512")
+            let d_tlv: DerTlv = der_expect_tlv(priv_slice, mut icur, DER_TAG_OCTET_STRING)?
+            let d_bytes: [u8] = priv_slice[d_tlv.content_start..d_tlv.content_end]
+            if !pure_ec_validate_scalar(crv, d_bytes) {
+                fail JoseError.new(.JwkInvalid, "invalid EC private scalar")
             }
-        }
-        let rcur: DerCursor = DerCursor { pos: 0u64, end: priv_slice.len() }
-        let rsa_seq: DerTlv = der_expect_tlv(priv_slice, mut rcur, DER_TAG_SEQUENCE)?
-        der_expect_end(rcur)?
-        let icur: DerCursor = der_cursor_inner(rsa_seq)
-        let rver: Vec<u8> = der_read_uint_bytes(priv_slice, mut icur)?
-        if rver.len() != 1u64 || rver[0u64] != 0u8 {
-            fail JoseError.new(.NotSupported, "unsupported RSA private key version")
-        }
-        let n: Vec<u8> = der_read_uint_bytes(priv_slice, mut icur)?
-        let e: Vec<u8> = der_read_uint_bytes(priv_slice, mut icur)?
-        let d: Vec<u8> = der_read_uint_bytes(priv_slice, mut icur)?
-        defer std.crypto.Wipe.wipe_in_place(mut d)
-        let p: Vec<u8> = der_read_uint_bytes(priv_slice, mut icur)?
-        defer std.crypto.Wipe.wipe_in_place(mut p)
-        let q: Vec<u8> = der_read_uint_bytes(priv_slice, mut icur)?
-        defer std.crypto.Wipe.wipe_in_place(mut q)
-        let dp: Vec<u8> = der_read_uint_bytes(priv_slice, mut icur)?
-        defer std.crypto.Wipe.wipe_in_place(mut dp)
-        let dq: Vec<u8> = der_read_uint_bytes(priv_slice, mut icur)?
-        defer std.crypto.Wipe.wipe_in_place(mut dq)
-        let qi: Vec<u8> = der_read_uint_bytes(priv_slice, mut icur)?
-        defer std.crypto.Wipe.wipe_in_place(mut qi)
-        der_expect_end(icur)?
+            let d: Vec<u8> = Vec.with_capacity<u8>(d_bytes.len())
+            errdefer std.crypto.Wipe.wipe_in_place(mut d)
+            d.push_bytes(d_bytes)
+            let derived: (Vec<u8>, Vec<u8>) = pure_ec_public_from_private(crv, d.view_of())?
 
-        let pub_key: RsaRawPublic = validate_rsa_public_raw(n.view_of(), e.view_of())?
-        let priv_key: RsaRawPrivate = validate_rsa_private_raw(
-            pub_key,
-            d.view_of(),
-            p.view_of(),
-            q.view_of(),
-            dp.view_of(),
-            dq.view_of(),
-            qi.view_of(),
-        )?
-        return make_key(.RsaPrivate { key: priv_key }, .Some(alg.clone()))
-    }
-
-    if der_content_eq(der.view_of(), oid_tlv, OID_EC_PUBLIC_KEY) {
-        let crv_tlv: DerTlv = der_expect_tlv(der.view_of(), mut alg_cur, DER_TAG_OID)?
-        der_expect_end(alg_cur)?
-        let crv: EcCurve = if der_content_eq(der.view_of(), crv_tlv, OID_SECP256R1) {
-            .P256
-        } else if der_content_eq(der.view_of(), crv_tlv, OID_SECP384R1) {
-            .P384
-        } else if der_content_eq(der.view_of(), crv_tlv, OID_SECP521R1) {
-            .P521
-        } else {
-            fail JoseError.new(.NotSupported, "unsupported EC curve OID")
-        }
-        validate_ec_alg(alg, crv)?
-
-        let ecur: DerCursor = DerCursor { pos: 0u64, end: priv_slice.len() }
-        let ec_seq: DerTlv = der_expect_tlv(priv_slice, mut ecur, DER_TAG_SEQUENCE)?
-        der_expect_end(ecur)?
-        let icur: DerCursor = der_cursor_inner(ec_seq)
-        let ever: Vec<u8> = der_read_uint_bytes(priv_slice, mut icur)?
-        if ever.len() != 1u64 || ever[0u64] != 1u8 {
-            fail JoseError.new(.JwkInvalid, "unsupported ECPrivateKey version")
-        }
-        let d_tlv: DerTlv = der_expect_tlv(priv_slice, mut icur, DER_TAG_OCTET_STRING)?
-        let d_bytes: [u8] = priv_slice[d_tlv.content_start..d_tlv.content_end]
-        if !pure_ec_validate_scalar(crv, d_bytes) {
-            fail JoseError.new(.JwkInvalid, "invalid EC private scalar")
-        }
-        let d: Vec<u8> = Vec.with_capacity<u8>(d_bytes.len())
-        errdefer std.crypto.Wipe.wipe_in_place(mut d)
-        d.push_bytes(d_bytes)
-        let derived: (Vec<u8>, Vec<u8>) = pure_ec_public_from_private(crv, d.view_of())?
-
-        let stage: u64 = 0u64
-        while icur.pos < icur.end {
-            let opt: DerTlv = der_read_tlv(priv_slice, mut icur)?
-            if opt.tag == DER_TAG_CTX0_CONSTRUCTED && stage < 1u64 {
-                stage = 1u64
-                let pcur: DerCursor = der_cursor_inner(opt)
-                let inner_oid: DerTlv = der_expect_tlv(priv_slice, mut pcur, DER_TAG_OID)?
-                der_expect_end(pcur)?
-                let expected_oid: Vec<u8> = ec_curve_oid_bytes(crv)
-                if !der_content_eq(priv_slice, inner_oid, expected_oid.view_of()) {
-                    fail JoseError.new(.JwkInvalid, "mismatched EC curve OID inside PKCS#8")
+            let stage: u64 = 0u64
+            while icur.pos < icur.end {
+                let opt: DerTlv = der_read_tlv(priv_slice, mut icur)?
+                if opt.tag == DER_TAG_CTX0_CONSTRUCTED && stage < 1u64 {
+                    stage = 1u64
+                    let pcur: DerCursor = der_cursor_inner(opt)
+                    let inner_oid: DerTlv = der_expect_tlv(priv_slice, mut pcur, DER_TAG_OID)?
+                    der_expect_end(pcur)?
+                    let expected_oid: Vec<u8> = ec_curve_oid_bytes(crv)
+                    if !der_content_eq(priv_slice, inner_oid, expected_oid.view_of()) {
+                        fail JoseError.new(.JwkInvalid, "mismatched EC curve OID inside PKCS#8")
+                    }
+                } else if opt.tag == DER_TAG_CTX1_CONSTRUCTED && stage < 2u64 {
+                    stage = 2u64
+                    let bcur: DerCursor = der_cursor_inner(opt)
+                    let pub_bits: DerTlv = der_read_bit_string_exact(priv_slice, mut bcur)?
+                    der_expect_end(bcur)?
+                    let xy: (Vec<u8>, Vec<u8>) = parse_uncompressed_ec_point(
+                        crv,
+                        priv_slice[pub_bits.content_start..pub_bits.content_end],
+                    )?
+                    if !ct_eq_bytes(xy.0.view_of(), derived.0.view_of())
+                        || !ct_eq_bytes(xy.1.view_of(), derived.1.view_of())
+                    {
+                        fail JoseError.new(.JwkInvalid, "EC PKCS#8 public key does not match private scalar")
+                    }
+                } else {
+                    fail JoseError.new(.JwkInvalid, "invalid ECPrivateKey trailing field")
                 }
-            } else if opt.tag == DER_TAG_CTX1_CONSTRUCTED && stage < 2u64 {
-                stage = 2u64
-                let bcur: DerCursor = der_cursor_inner(opt)
-                let pub_bits: DerTlv = der_read_bit_string_exact(priv_slice, mut bcur)?
-                der_expect_end(bcur)?
-                let xy: (Vec<u8>, Vec<u8>) = parse_uncompressed_ec_point(
-                    crv,
-                    priv_slice[pub_bits.content_start..pub_bits.content_end],
-                )?
-                if !ct_eq_bytes(xy.0.view_of(), derived.0.view_of())
-                    || !ct_eq_bytes(xy.1.view_of(), derived.1.view_of())
-                {
-                    fail JoseError.new(.JwkInvalid, "EC PKCS#8 public key does not match private scalar")
-                }
-            } else {
-                fail JoseError.new(.JwkInvalid, "invalid ECPrivateKey trailing field")
             }
-        }
-        der_expect_end(icur)?
-        return make_key(.EcPrivate { crv: crv, x: derived.0, y: derived.1, d: d }, .Some(alg.clone()))
+            der_expect_end(icur)?
+            make_key(.EcPrivate { crv: crv, x: derived.0, y: derived.1, d: d }, .Some(alg.clone()))
+        },
+        .Okp { crv } => {
+            let kcur: DerCursor = DerCursor { pos: 0u64, end: priv_slice.len() }
+            let seed_tlv: DerTlv = der_expect_tlv(priv_slice, mut kcur, DER_TAG_OCTET_STRING)?
+            der_expect_end(kcur)?
+            let d: [u8; 32] = slice_to_32(priv_slice[seed_tlv.content_start..seed_tlv.content_end])?
+            errdefer std.mem.volatile_zero_slice(mut d)
+            let x: [u8; 32] = match crv {
+                .Ed25519 => JoseCrypto.ed25519_public(d)?,
+                .X25519 => JoseCrypto.x25519_public(d)?,
+            }
+            make_key(.OkpPrivate { crv: crv, x: x, d: d }, .Some(alg.clone()))
+        },
     }
-
-    if der_content_eq(der.view_of(), oid_tlv, OID_ED25519)
-        || der_content_eq(der.view_of(), oid_tlv, OID_X25519)
-    {
-        der_expect_end(alg_cur)?
-        let crv: OkpCurve = if der_content_eq(der.view_of(), oid_tlv, OID_ED25519) {
-            .Ed25519
-        } else {
-            .X25519
-        }
-        validate_okp_alg(alg, crv)?
-        let kcur: DerCursor = DerCursor { pos: 0u64, end: priv_slice.len() }
-        let seed_tlv: DerTlv = der_expect_tlv(priv_slice, mut kcur, DER_TAG_OCTET_STRING)?
-        der_expect_end(kcur)?
-        let d: [u8; 32] = slice_to_32(priv_slice[seed_tlv.content_start..seed_tlv.content_end])?
-        errdefer std.mem.volatile_zero_slice(mut d)
-        let x: [u8; 32] = match crv {
-            .Ed25519 => JoseCrypto.ed25519_public(d)?,
-            .X25519 => JoseCrypto.x25519_public(d)?,
-        }
-        return make_key(.OkpPrivate { crv: crv, x: x, d: d }, .Some(alg.clone()))
-    }
-
-    fail JoseError.new(.NotSupported, "unsupported PKCS#8 algorithm OID")
 }
 
 /// Exports a private asymmetric `Key` as a PEM-encoded PKCS#8 `PrivateKeyInfo` (`PRIVATE KEY`).
@@ -1359,6 +1431,12 @@ pub fn generate_key_pair(
             .Some(_) => fail JoseError.new(.NotSupported, "unsupported OKP curve"),
         }
     }
+    if alg == "X25519" {
+        match opts.crv {
+            .None | .Some("X25519") => return generate_okp_pair(alg, .X25519)?,
+            .Some(_) => fail JoseError.new(.NotSupported, "unsupported OKP curve"),
+        }
+    }
     if is_ecdh_alg(alg) {
         let crv_name: str = match opts.crv {
             .Some(name) => name,
@@ -1446,6 +1524,7 @@ pub fn calculate_jwk_thumbprint(jwk_json: str, digest: ThumbprintDigest) -> str 
     }
     canonical.push("}")
     let bytes: Vec<u8> = std.bytes.of_str(canonical)
+    defer std.crypto.Wipe.wipe_in_place(mut bytes)
     hash_thumbprint_bytes(bytes.view_of(), digest)
 }
 

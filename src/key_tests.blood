@@ -230,6 +230,7 @@ test "keygen_and_jwk_spki_pkcs8_round_trips_ec_okp_and_ecdh" {
         kt_assert_round_trip("ES512", default_opts)?
         kt_assert_round_trip("EdDSA", default_opts)?
         kt_assert_round_trip("Ed25519", default_opts)?
+        kt_assert_round_trip("X25519", default_opts)?
         kt_assert_round_trip("ECDH-ES", GenerateKeyPairOptions { modulus_length: 0u64, crv: .Some("P-256") })?
         kt_assert_round_trip("ECDH-ES", GenerateKeyPairOptions { modulus_length: 0u64, crv: .Some("P-384") })?
         kt_assert_round_trip("ECDH-ES", GenerateKeyPairOptions { modulus_length: 0u64, crv: .Some("P-521") })?
@@ -488,4 +489,229 @@ test "key_constructors_and_invalid_curve_or_rsa_rejections" {
         }
         assert cert_as_pkcs8_failed
     }
+}
+
+priv fn kt_build_pss_spki_pem(rsa_spki_pem: str, pss_params_inner: [u8], include_params: bool) -> str fails { JoseError } {
+    let spki_der: Vec<u8> = pem_decode(rsa_spki_pem, PEM_LABEL_PUBLIC_KEY)?
+    let outer: DerCursor = DerCursor { pos: 0u64, end: spki_der.len() }
+    let seq: DerTlv = der_expect_tlv(spki_der.view_of(), mut outer, DER_TAG_SEQUENCE)?
+    let cur: DerCursor = der_cursor_inner(seq)
+    let _ = der_expect_tlv(spki_der.view_of(), mut cur, DER_TAG_SEQUENCE)?
+    let spk_bits: DerTlv = der_read_bit_string_exact(spki_der.view_of(), mut cur)?
+
+    let alg_inner: Vec<u8> = Vec.new<u8>()
+    der_write_oid(mut alg_inner, OID_RSA_PSS)
+    if include_params {
+        der_write_seq(mut alg_inner, pss_params_inner)
+    }
+    let out_inner: Vec<u8> = Vec.new<u8>()
+    der_write_seq(mut out_inner, alg_inner.view_of())
+    der_write_bit_string(mut out_inner, spki_der[spk_bits.content_start..spk_bits.content_end])
+    let out_der: Vec<u8> = Vec.new<u8>()
+    der_write_seq(mut out_der, out_inner.view_of())
+    pem_encode(PEM_LABEL_PUBLIC_KEY, out_der.view_of())
+}
+
+priv fn kt_build_pss_params(hash_oid: [u8], mgf_hash_oid: [u8], salt_len: u8, include_trailer: bool, trailer: u8) -> Vec<u8> {
+    let h_inner: Vec<u8> = Vec.new<u8>()
+    der_write_oid(mut h_inner, hash_oid)
+    der_write_null(mut h_inner)
+    let h_seq: Vec<u8> = Vec.new<u8>()
+    der_write_seq(mut h_seq, h_inner.view_of())
+
+    let mh_inner: Vec<u8> = Vec.new<u8>()
+    der_write_oid(mut mh_inner, mgf_hash_oid)
+    der_write_null(mut mh_inner)
+    let mh_seq: Vec<u8> = Vec.new<u8>()
+    der_write_seq(mut mh_seq, mh_inner.view_of())
+    let mgf_inner: Vec<u8> = Vec.new<u8>()
+    der_write_oid(mut mgf_inner, OID_MGF1)
+    mgf_inner.push_bytes(mh_seq.view_of())
+    let mgf_seq: Vec<u8> = Vec.new<u8>()
+    der_write_seq(mut mgf_seq, mgf_inner.view_of())
+
+    let salt_b: [u8; 1] = [salt_len]
+    let salt_int: Vec<u8> = Vec.new<u8>()
+    der_write_uint(mut salt_int, salt_b)
+
+    let params: Vec<u8> = Vec.new<u8>()
+    der_write_tlv(mut params, 0xa0u8, h_seq.view_of())
+    der_write_tlv(mut params, 0xa1u8, mgf_seq.view_of())
+    der_write_tlv(mut params, 0xa2u8, salt_int.view_of())
+    if include_trailer {
+        let tr_b: [u8; 1] = [trailer]
+        let tr_int: Vec<u8> = Vec.new<u8>()
+        der_write_uint(mut tr_int, tr_b)
+        der_write_tlv(mut params, 0xa3u8, tr_int.view_of())
+    }
+    params
+}
+
+priv fn kt_assert_der_subtree_fails(bytes: [u8]) {
+    let cur: DerCursor = DerCursor { pos: 0u64, end: bytes.len() }
+    let failed: bool = try {
+        let tlv: DerTlv = der_read_tlv(bytes, mut cur)?
+        der_validate_subtree(bytes, tlv, 0u64)?
+        false
+    } catch {
+        e => {
+            assert e.code == .JwkInvalid
+            true
+        },
+    }
+    assert failed
+}
+
+test "rsassa_pss_spki_strict_validation" {
+    let expected_tp: str = calculate_jwk_thumbprint(export_jwk(import_spki(KT_RSA_SPKI_PEM, "PS256")?)?, .Sha256)?
+
+    // Valid PS256 RSASSA-PSS-params.
+    let ps256_params: Vec<u8> = kt_build_pss_params(OID_SHA256, OID_SHA256, 32u8, false, 1u8)
+    let ps256_pem: str = kt_build_pss_spki_pem(KT_RSA_SPKI_PEM, ps256_params.view_of(), true)?
+    let k_ps256: Key = import_spki(ps256_pem, "PS256")?
+    assert calculate_jwk_thumbprint(export_jwk(k_ps256)?, .Sha256)? == expected_tp
+
+    // Empty SEQUENCE {} params and omitted params are accepted for PS256.
+    let empty_vec: Vec<u8> = Vec.new<u8>()
+    let empty_params_pem: str = kt_build_pss_spki_pem(KT_RSA_SPKI_PEM, empty_vec.view_of(), true)?
+    assert calculate_jwk_thumbprint(export_jwk(import_spki(empty_params_pem, "PS256")?)?, .Sha256)? == expected_tp
+    let no_params_pem: str = kt_build_pss_spki_pem(KT_RSA_SPKI_PEM, empty_vec.view_of(), false)?
+    assert calculate_jwk_thumbprint(export_jwk(import_spki(no_params_pem, "PS256")?)?, .Sha256)? == expected_tp
+
+    // Reject alg mismatch (RS256), hash mismatch (PS384), wrong MGF1 hash, wrong saltLength, bad trailerField.
+    kt_assert_import_spki_fails(ps256_pem, "RS256")
+    kt_assert_import_spki_fails(ps256_pem, "PS384")
+
+    let bad_mgf: Vec<u8> = kt_build_pss_params(OID_SHA256, OID_SHA384, 32u8, false, 1u8)
+    kt_assert_import_spki_fails(kt_build_pss_spki_pem(KT_RSA_SPKI_PEM, bad_mgf.view_of(), true)?, "PS256")
+
+    let bad_salt: Vec<u8> = kt_build_pss_params(OID_SHA256, OID_SHA256, 20u8, false, 1u8)
+    kt_assert_import_spki_fails(kt_build_pss_spki_pem(KT_RSA_SPKI_PEM, bad_salt.view_of(), true)?, "PS256")
+
+    let bad_trailer: Vec<u8> = kt_build_pss_params(OID_SHA256, OID_SHA256, 32u8, true, 2u8)
+    kt_assert_import_spki_fails(kt_build_pss_spki_pem(KT_RSA_SPKI_PEM, bad_trailer.view_of(), true)?, "PS256")
+
+    // Non-empty params omitting [0] hash and [1] MGF1 must fail.
+    let salt_only: Vec<u8> = Vec.new<u8>()
+    let salt_val: [u8; 1] = [32u8]
+    let salt_int: Vec<u8> = Vec.new<u8>()
+    der_write_uint(mut salt_int, salt_val)
+    der_write_tlv(mut salt_only, 0xa2u8, salt_int.view_of())
+    kt_assert_import_spki_fails(kt_build_pss_spki_pem(KT_RSA_SPKI_PEM, salt_only.view_of(), true)?, "PS256")
+}
+
+test "duplicate_key_ops_small_and_large_rejected" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let small_dup: str = "{\"kty\":\"oct\",\"k\":\"AQIDBA\",\"key_ops\":[\"sign\",\"sign\"]}"
+        kt_assert_import_jwk_fails(small_dup, .Some("HS256"))
+
+        let large_dup: str = "{\"kty\":\"oct\",\"k\":\"AQIDBA\",\"key_ops\":[\"o0\",\"o1\",\"o2\",\"o3\",\"o4\",\"o5\",\"o6\",\"o7\",\"o8\",\"o9\",\"o10\",\"o11\",\"o12\",\"o13\",\"o14\",\"o15\",\"o16\",\"o0\"]}"
+        kt_assert_import_jwk_fails(large_dup, .Some("HS256"))
+
+        let large_unique: str = "{\"kty\":\"oct\",\"k\":\"AQIDBA\",\"key_ops\":[\"o0\",\"o1\",\"o2\",\"o3\",\"o4\",\"o5\",\"o6\",\"o7\",\"o8\",\"o9\",\"o10\",\"o11\",\"o12\",\"o13\",\"o14\",\"o15\",\"o16\",\"o17\"]}"
+        let k: Key = import_jwk(large_unique, .Some("HS256"))?
+        match k.key_ops {
+            .Some(ops) => assert ops.len() == 18u64,
+            .None => assert false,
+        }
+    }
+}
+
+test "strict_der_subtree_and_x509_field_rejections" {
+    // Constructed universal primitive tags, non-empty NULL, non-minimal negative INTEGER, empty OID.
+    let constructed_null: [u8; 2] = [0x25u8, 0x00u8]
+    kt_assert_der_subtree_fails(constructed_null)
+    let non_empty_null: [u8; 3] = [0x05u8, 0x01u8, 0x00u8]
+    kt_assert_der_subtree_fails(non_empty_null)
+    let constructed_int: [u8; 5] = [0x22u8, 0x03u8, 0x02u8, 0x01u8, 0x01u8]
+    kt_assert_der_subtree_fails(constructed_int)
+    let non_min_neg_int: [u8; 4] = [0x02u8, 0x02u8, 0xffu8, 0x80u8]
+    kt_assert_der_subtree_fails(non_min_neg_int)
+    let empty_oid: [u8; 2] = [0x06u8, 0x00u8]
+    kt_assert_der_subtree_fails(empty_oid)
+
+    // Build minimal synthetic X.509 certificates for serialNumber, sigAlg mismatch, and v1+[3] checks.
+    let spki_der: Vec<u8> = pem_decode(KT_EC_SPKI_PEM, PEM_LABEL_PUBLIC_KEY)?
+    let alg_ecdsa_sha256: Vec<u8> = Vec.new<u8>()
+    let oid_ecdsa_sha256: [u8; 8] = [0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x04u8, 0x03u8, 0x02u8]
+    let alg_in1: Vec<u8> = Vec.new<u8>()
+    der_write_oid(mut alg_in1, oid_ecdsa_sha256)
+    der_write_seq(mut alg_ecdsa_sha256, alg_in1.view_of())
+
+    let alg_ecdsa_sha384: Vec<u8> = Vec.new<u8>()
+    let oid_ecdsa_sha384: [u8; 8] = [0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x04u8, 0x03u8, 0x03u8]
+    let alg_in2: Vec<u8> = Vec.new<u8>()
+    der_write_oid(mut alg_in2, oid_ecdsa_sha384)
+    der_write_seq(mut alg_ecdsa_sha384, alg_in2.view_of())
+
+    let empty_seq: [u8; 2] = [0x30u8, 0x00u8]
+    let validity: Vec<u8> = Vec.new<u8>()
+    let utc: [u8; 13] = [0x32u8, 0x36u8, 0x30u8, 0x31u8, 0x30u8, 0x31u8, 0x30u8, 0x30u8, 0x30u8, 0x30u8, 0x30u8, 0x30u8, 0x5au8]
+    let val_in: Vec<u8> = Vec.new<u8>()
+    der_write_tlv(mut val_in, DER_TAG_UTC_TIME, utc)
+    der_write_tlv(mut val_in, DER_TAG_UTC_TIME, utc)
+    der_write_seq(mut validity, val_in.view_of())
+    let sig_bits: [u8; 4] = [0x03u8, 0x02u8, 0x00u8, 0x00u8]
+
+    // 1. Non-minimal serialNumber (02 02 00 01).
+    let tbs1_in: Vec<u8> = Vec.new<u8>()
+    let bad_serial: [u8; 4] = [0x02u8, 0x02u8, 0x00u8, 0x01u8]
+    tbs1_in.push_bytes(bad_serial)
+    tbs1_in.push_bytes(alg_ecdsa_sha256.view_of())
+    tbs1_in.push_bytes(empty_seq)
+    tbs1_in.push_bytes(validity.view_of())
+    tbs1_in.push_bytes(empty_seq)
+    tbs1_in.push_bytes(spki_der.view_of())
+    let tbs1: Vec<u8> = Vec.new<u8>()
+    der_write_seq(mut tbs1, tbs1_in.view_of())
+    let cert1_in: Vec<u8> = Vec.new<u8>()
+    cert1_in.push_bytes(tbs1.view_of())
+    cert1_in.push_bytes(alg_ecdsa_sha256.view_of())
+    cert1_in.push_bytes(sig_bits)
+    let cert1: Vec<u8> = Vec.new<u8>()
+    der_write_seq(mut cert1, cert1_in.view_of())
+    kt_assert_import_x509_fails(pem_encode(PEM_LABEL_CERTIFICATE, cert1.view_of()), "ES256")
+
+    // 2. tbsCertificate.signature != Certificate.signatureAlgorithm.
+    let tbs2_in: Vec<u8> = Vec.new<u8>()
+    let ok_serial: [u8; 3] = [0x02u8, 0x01u8, 0x01u8]
+    tbs2_in.push_bytes(ok_serial)
+    tbs2_in.push_bytes(alg_ecdsa_sha256.view_of())
+    tbs2_in.push_bytes(empty_seq)
+    tbs2_in.push_bytes(validity.view_of())
+    tbs2_in.push_bytes(empty_seq)
+    tbs2_in.push_bytes(spki_der.view_of())
+    let tbs2: Vec<u8> = Vec.new<u8>()
+    der_write_seq(mut tbs2, tbs2_in.view_of())
+    let cert2_in: Vec<u8> = Vec.new<u8>()
+    cert2_in.push_bytes(tbs2.view_of())
+    cert2_in.push_bytes(alg_ecdsa_sha384.view_of())
+    cert2_in.push_bytes(sig_bits)
+    let cert2: Vec<u8> = Vec.new<u8>()
+    der_write_seq(mut cert2, cert2_in.view_of())
+    kt_assert_import_x509_fails(pem_encode(PEM_LABEL_CERTIFICATE, cert2.view_of()), "ES256")
+
+    // 3. v1 certificate (omitted [0] version) carrying [3] extensions must be rejected.
+    let tbs3_in: Vec<u8> = tbs2_in.clone()
+    let ext_field: [u8; 4] = [0xa3u8, 0x02u8, 0x30u8, 0x00u8]
+    tbs3_in.push_bytes(ext_field)
+    let tbs3: Vec<u8> = Vec.new<u8>()
+    der_write_seq(mut tbs3, tbs3_in.view_of())
+    let cert3_in: Vec<u8> = Vec.new<u8>()
+    cert3_in.push_bytes(tbs3.view_of())
+    cert3_in.push_bytes(alg_ecdsa_sha256.view_of())
+    cert3_in.push_bytes(sig_bits)
+    let cert3: Vec<u8> = Vec.new<u8>()
+    der_write_seq(mut cert3, cert3_in.view_of())
+    kt_assert_import_x509_fails(pem_encode(PEM_LABEL_CERTIFICATE, cert3.view_of()), "ES256")
+
+    // Sanity check: the valid v1 cert without [3] and with matching sigAlg succeeds.
+    let cert_ok_in: Vec<u8> = Vec.new<u8>()
+    cert_ok_in.push_bytes(tbs2.view_of())
+    cert_ok_in.push_bytes(alg_ecdsa_sha256.view_of())
+    cert_ok_in.push_bytes(sig_bits)
+    let cert_ok: Vec<u8> = Vec.new<u8>()
+    der_write_seq(mut cert_ok, cert_ok_in.view_of())
+    let ok_key: Key = import_x509(pem_encode(PEM_LABEL_CERTIFICATE, cert_ok.view_of()), "ES256")?
+    assert export_spki(ok_key)? == KT_EC_SPKI_PEM
 }

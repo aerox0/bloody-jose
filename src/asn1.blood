@@ -55,6 +55,26 @@ pub const OID_X25519: [u8; 3] = [
     0x2bu8, 0x65u8, 0x6eu8,
 ]
 
+/// 1.2.840.113549.1.1.8 (`id-mgf1`)
+pub const OID_MGF1: [u8; 9] = [
+    0x2au8, 0x86u8, 0x48u8, 0x86u8, 0xf7u8, 0x0du8, 0x01u8, 0x01u8, 0x08u8,
+]
+
+/// 2.16.840.1.101.3.4.2.1 (`id-sha256`)
+pub const OID_SHA256: [u8; 9] = [
+    0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x01u8,
+]
+
+/// 2.16.840.1.101.3.4.2.2 (`id-sha384`)
+pub const OID_SHA384: [u8; 9] = [
+    0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x02u8,
+]
+
+/// 2.16.840.1.101.3.4.2.3 (`id-sha512`)
+pub const OID_SHA512: [u8; 9] = [
+    0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x03u8,
+]
+
 priv const DER_MAX_DEPTH: u64 = 32u64
 
 /// Bounds of a single parsed DER TLV element within a caller-owned byte slice.
@@ -153,13 +173,53 @@ pub fn der_expect_end(cur: DerCursor) fails { JoseError } {
     }
 }
 
-/// Validates a strict DER TLV subtree recursively (bounded depth) for well-formed lengths.
+/// Validates a strict DER TLV subtree recursively (bounded depth) for well-formed lengths
+/// and universal primitive tag rules.
 pub fn der_validate_subtree(data: [u8], tlv: DerTlv, depth: u64) fails { JoseError } {
     if depth >= DER_MAX_DEPTH {
         fail JoseError.new(.JwkInvalid, "DER nesting depth exceeded")
     }
-    // Constructed bit (0x20) means content is a sequence of child DER TLVs.
-    if (tlv.tag & 0x20u8) != 0u8 {
+    let tag_class: u8 = tlv.tag & 0xc0u8
+    let tag_num: u8 = tlv.tag & 0x1fu8
+    let is_constructed: bool = (tlv.tag & 0x20u8) != 0u8
+    if tag_class == 0x00u8 {
+        if is_constructed {
+            // Constructed encodings of universal primitive types are forbidden in DER.
+            match tag_num {
+                0x01u8 | 0x02u8 | 0x03u8 | 0x04u8 | 0x05u8 | 0x06u8
+                | 0x0au8 | 0x0cu8 | 0x13u8 | 0x16u8 | 0x17u8 | 0x18u8 => {
+                    fail JoseError.new(.JwkInvalid, "constructed universal primitive tag is forbidden in DER")
+                },
+                _ => (),
+            }
+        } else {
+            let len: u64 = tlv.content_end - tlv.content_start
+            if tag_num == 0x05u8 && len != 0u64 {
+                fail JoseError.new(.JwkInvalid, "invalid DER NULL encoding")
+            }
+            if tag_num == 0x06u8 && len == 0u64 {
+                fail JoseError.new(.JwkInvalid, "empty DER OID")
+            }
+            if tag_num == 0x02u8 {
+                if len == 0u64 {
+                    fail JoseError.new(.JwkInvalid, "empty DER integer")
+                }
+                if len > 1u64 {
+                    let b0: u8 = data[tlv.content_start]
+                    let b1: u8 = data[tlv.content_start + 1u64]
+                    if (b0 == 0x00u8 && (b1 & 0x80u8) == 0u8)
+                        || (b0 == 0xffu8 && (b1 & 0x80u8) != 0u8)
+                    {
+                        fail JoseError.new(.JwkInvalid, "non-minimal DER integer encoding")
+                    }
+                }
+            }
+            if tag_num == 0x03u8 {
+                der_validate_bit_string(data, tlv)?
+            }
+        }
+    }
+    if is_constructed {
         let inner: DerCursor = der_cursor_inner(tlv)
         while inner.pos < inner.end {
             let child: DerTlv = der_read_tlv(data, mut inner)?
