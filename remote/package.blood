@@ -5,7 +5,7 @@ Package {
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Stdio]
     deps: [
-        Dep { name: "bloody_jose", source: .Path { path: "../core" }, caps: [.Clock, .Random] }
+        Dep { name: "bloody_jose", caps: [.Clock, .Random] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
