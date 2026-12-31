@@ -840,7 +840,11 @@ priv fn validate_jwe_key(
                     jwe_contains_str(ops.view_of(), "deriveBits")
                         || jwe_contains_str(ops.view_of(), "deriveKey")
                 },
-                .AesKw { .. } | .AesGcmKw { .. } | .Pbes2 { .. } | .RsaOaep { .. } => if is_encrypt {
+                .Pbes2 { .. } => {
+                    jwe_contains_str(ops.view_of(), "deriveBits")
+                        || jwe_contains_str(ops.view_of(), "deriveKey")
+                },
+                .AesKw { .. } | .AesGcmKw { .. } | .RsaOaep { .. } => if is_encrypt {
                     jwe_contains_str(ops.view_of(), "encrypt")
                         || jwe_contains_str(ops.view_of(), "wrapKey")
                 } else {
@@ -1774,6 +1778,9 @@ priv fn decrypt_with_shared(
         no_extra_crit,
     )?
     let use_def: bool = validate_jwe_zip(jose_header, shared.protected_header)?
+    if use_def && opts.max_inflated_bytes == 0u64 {
+        fail JoseError.new(.NotSupported, "JWE \"zip\" (Compression Algorithm) Header Parameter is not supported")
+    }
     let (alg, enc, kind, enc_spec): (str, str, JweAlgKind, JweEncSpec) =
         resolve_decrypt_alg_and_enc(jose_header, opts)?
     validate_jwe_key(key, alg, enc, kind, enc_spec, false)?
@@ -1798,18 +1805,15 @@ priv fn decrypt_with_shared(
         shared.ciphertext.view_of(),
         shared.tag.view_of(),
     )?
-    if use_def {
-        if opts.max_inflated_bytes == 0u64 {
-            std.crypto.Wipe.wipe_in_place(mut plain)
-            fail JoseError.new(.NotSupported, "JWE \"zip\" (Compression Algorithm) Header Parameter is not supported")
-        }
-        let inflated: Vec<u8> = inflate_raw(plain.view_of(), opts.max_inflated_bytes)?
-        std.crypto.Wipe.wipe_in_place(mut plain)
-        plain = inflated
+    let final_plain: Vec<u8> = if use_def {
+        defer std.crypto.Wipe.wipe_in_place(mut plain)
+        inflate_raw(plain.view_of(), opts.max_inflated_bytes)?
+    } else {
+        plain
     }
 
     DecryptResult {
-        plaintext: plain,
+        plaintext: final_plain,
         protected_header: shared.protected_header.clone(),
         shared_unprotected_header: unprotected.clone(),
         unprotected_header: header.clone(),

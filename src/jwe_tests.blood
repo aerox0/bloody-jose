@@ -390,6 +390,26 @@ test "jwe_compact_pbes2_all_variants_encs_and_bounds" {
         let bad_p2c_json: str = "{\"alg\":\"PBES2-HS256+A128KW\",\"enc\":\"A128GCM\",\"p2c\":1000.5,\"p2s\":\"MDEyMzQ1Njc4OWFiY2RlZg\"}"
         let bad_p2c_b64: str = b64url_encode(std.bytes.of_str(bad_p2c_json).view_of())
         jt_assert_compact_decrypt_fails("${bad_p2c_b64}.AAAA.BBBB.CCCC.DDDD", pw.clone(), DecryptOptions.default(), .JweInvalid, .JweInvalid)
+
+        // PBES2 key_ops parity with WebCrypto / jose@6.3.1: deriveBits succeeds, encrypt is rejected.
+        let derive_ops: Vec<str> = Vec.new<str>()
+        derive_ops.push("deriveBits")
+        let pw_derive: Key = pw.clone()
+        pw_derive.key_ops = .Some(derive_ops)
+        let derive_hdr: JweHeader = jt_jwe_hdr("PBES2-HS256+A128KW", "A128GCM")
+        derive_hdr.p2c = .Some(1000u32)
+        let derive_tok: str = compact_encrypt(plain.view_of(), derive_hdr, pw_derive, EncryptOptions.default())?
+        let derive_res: DecryptResult = jt_decrypt_offline(derive_tok, pw_derive, DecryptOptions.default())?
+        assert derive_res.plaintext.view_of() == plain.view_of()
+
+        let encrypt_ops: Vec<str> = Vec.new<str>()
+        encrypt_ops.push("encrypt")
+        let pw_encrypt: Key = pw.clone()
+        pw_encrypt.key_ops = .Some(encrypt_ops)
+        let bad_ops_hdr: JweHeader = jt_jwe_hdr("PBES2-HS256+A128KW", "A128GCM")
+        bad_ops_hdr.p2c = .Some(1000u32)
+        jt_assert_compact_encrypt_fails(plain.view_of(), bad_ops_hdr, pw_encrypt, EncryptOptions.default(), .JweInvalid, .JweInvalid)
+        jt_assert_compact_decrypt_fails(derive_tok, pw_encrypt, DecryptOptions.default(), .JweInvalid, .JweInvalid)
     }
 }
 
@@ -413,10 +433,12 @@ test "jwe_zip_def_and_limits" {
         small_cap.max_inflated_bytes = 1024u64
         jt_assert_compact_decrypt_fails(tok, key.clone(), small_cap, .JweInvalid, .JweInvalid)
 
-        // max_inflated_bytes == 0 disables zip.
+        // max_inflated_bytes == 0 fails fast before key management / AEAD decryption.
         let no_zip: DecryptOptions = DecryptOptions.default()
         no_zip.max_inflated_bytes = 0u64
         jt_assert_compact_decrypt_fails(tok, key.clone(), no_zip, .NotSupported, .NotSupported)
+        let wrong_key: Key = generate_secret("A128GCM")?
+        jt_assert_compact_decrypt_fails(tok, wrong_key, no_zip, .NotSupported, .NotSupported)
 
         // Empty compressed payload round-trip.
         let empty: [u8; 0] = []
