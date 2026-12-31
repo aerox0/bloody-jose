@@ -510,6 +510,108 @@ describe("Deep 1:1 JWT, Keys, and JWKS parity suite (bloody-jose <-> jose@6.3.1)
         expect(uri.uri, `${jwkObj.kty} ${digest}`).toBe(`urn:ietf:params:oauth:jwk-thumbprint:${digest}:${expectedTp}`);
       }
     }
+
+    // 9. RFC 5958 PKCS#8 v2 (OneAsymmetricKey: version == 1 with [1] publicKey) & RFC 4055 RSASSA-PSS SPKI
+    const derLen = (n: number): Buffer => {
+      if (n < 0x80) return Buffer.from([n]);
+      const bs: number[] = [];
+      let v = n;
+      while (v > 0) {
+        bs.unshift(v & 0xff);
+        v >>= 8;
+      }
+      return Buffer.from([0x80 | bs.length, ...bs]);
+    };
+    const derTlv = (tag: number, content: Buffer): Buffer =>
+      Buffer.concat([Buffer.from([tag]), derLen(content.length), content]);
+    const readTlv = (buf: Buffer, off: number): { tag: number; contentStart: number; end: number } => {
+      const tag = buf[off]!;
+      let pos = off + 1;
+      let len = buf[pos++]!;
+      if (len & 0x80) {
+        const n = len & 0x7f;
+        len = 0;
+        for (let i = 0; i < n; i++) len = (len << 8) | buf[pos++]!;
+      }
+      return { tag, contentStart: pos, end: pos + len };
+    };
+    const pemToDer = (pem: string): Buffer =>
+      Buffer.from(pem.replace(/-----[^-]+-----|\s/g, ""), "base64");
+    const derToPem = (label: string, der: Buffer): string =>
+      `-----BEGIN ${label}-----\n${der.toString("base64").match(/.{1,64}/g)!.join("\n")}\n-----END ${label}-----\n`;
+
+    const buildPkcs8V2 = (
+      v1Pem: string,
+      spkiPem: string,
+      ver: number,
+      withAttrs: boolean,
+      flipPub: boolean,
+    ): string => {
+      const pDer = pemToDer(v1Pem);
+      const pSeq = readTlv(pDer, 0);
+      const verT = readTlv(pDer, pSeq.contentStart);
+      const algT = readTlv(pDer, verT.end);
+      const keyT = readTlv(pDer, algT.end);
+      const sDer = pemToDer(spkiPem);
+      const sSeq = readTlv(sDer, 0);
+      const sAlg = readTlv(sDer, sSeq.contentStart);
+      const sBits = readTlv(sDer, sAlg.end);
+      const pubRaw = Buffer.from(sDer.subarray(sBits.contentStart + 1, sBits.end));
+      if (flipPub) pubRaw[pubRaw.length - 1]! ^= 1;
+      const parts: Buffer[] = [
+        derTlv(0x02, Buffer.from([ver])),
+        pDer.subarray(verT.end, algT.end),
+        pDer.subarray(algT.end, keyT.end),
+      ];
+      if (withAttrs) parts.push(derTlv(0xa0, Buffer.alloc(0)));
+      parts.push(derTlv(0x81, Buffer.concat([Buffer.from([0x00]), pubRaw])));
+      return derToPem("PRIVATE KEY", derTlv(0x30, Buffer.concat(parts)));
+    };
+
+    const x25519Kp = await jose.generateKeyPair("ECDH-ES", { crv: "X25519", extractable: true });
+    const v2Targets: Array<{ alg: string; kp: jose.GenerateKeyPairResult }> = [
+      { alg: "Ed25519", kp: ed25519 },
+      { alg: "X25519", kp: x25519Kp },
+      { alg: "ES256", kp: ec1 },
+      { alg: "RS256", kp: rsa2048 },
+    ];
+    for (const t of v2Targets) {
+      const v1 = await jose.exportPKCS8(t.kp.privateKey);
+      const spki = await jose.exportSPKI(t.kp.publicKey);
+      const wantTp = await jose.calculateJwkThumbprint(await jose.exportJWK(t.kp.publicKey));
+      for (const withAttrs of [false, true]) {
+        const v2Ok = buildPkcs8V2(v1, spki, 1, withAttrs, false);
+        const imported = await probe.importExportPkcs8(v2Ok, t.alg);
+        const gotTp = await probe.jwkThumbprint(imported.jwk, "sha256");
+        expect(gotTp.thumbprint, `pkcs8 v2 ${t.alg} attrs=${withAttrs}`).toBe(wantTp);
+      }
+      const v2Mismatch = buildPkcs8V2(v1, spki, 1, false, true);
+      expect((await expectProbeErr(() => probe.importExportPkcs8(v2Mismatch, t.alg))).code, `pkcs8 v2 mismatch ${t.alg}`).toBe("ERR_JWK_INVALID");
+      const v1Trailing = buildPkcs8V2(v1, spki, 0, false, false);
+      expect((await expectProbeErr(() => probe.importExportPkcs8(v1Trailing, t.alg))).code, `pkcs8 v1 trailing ${t.alg}`).toBe("ERR_JWK_INVALID");
+    }
+
+    // RFC 4055 id-RSASSA-PSS SPKI: explicit saltLength=32 accepted, omitted [2] saltLength or saltLength=20 rejected
+    const rsaSpkiDer = pemToDer(await jose.exportSPKI(rsa2048.publicKey));
+    const rsaSpkiSeq = readTlv(rsaSpkiDer, 0);
+    const rsaSpkiAlg = readTlv(rsaSpkiDer, rsaSpkiSeq.contentStart);
+    const rsaSpkiBits = rsaSpkiDer.subarray(rsaSpkiAlg.end, rsaSpkiSeq.end);
+    const oidRsaPss = Buffer.from([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a]);
+    const oidSha256 = Buffer.from([0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]);
+    const oidMgf1 = Buffer.from([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08]);
+    const sha256AlgId = derTlv(0x30, Buffer.concat([derTlv(0x06, oidSha256), derTlv(0x05, Buffer.alloc(0))]));
+    const mgf1AlgId = derTlv(0x30, Buffer.concat([derTlv(0x06, oidMgf1), sha256AlgId]));
+    const makePssSpki = (saltLen: number | null): string => {
+      const pParts = [derTlv(0xa0, sha256AlgId), derTlv(0xa1, mgf1AlgId)];
+      if (saltLen !== null) pParts.push(derTlv(0xa2, derTlv(0x02, Buffer.from([saltLen]))));
+      const algId = derTlv(0x30, Buffer.concat([derTlv(0x06, oidRsaPss), derTlv(0x30, Buffer.concat(pParts))]));
+      return derToPem("PUBLIC KEY", derTlv(0x30, Buffer.concat([algId, rsaSpkiBits])));
+    };
+    const rsaWantTp = await jose.calculateJwkThumbprint(rsaPubObj);
+    const pssOk = await probe.importExportSpki(makePssSpki(32), "PS256");
+    expect((await probe.jwkThumbprint(pssOk.jwk, "sha256")).thumbprint).toBe(rsaWantTp);
+    expect((await expectProbeErr(() => probe.importExportSpki(makePssSpki(null), "PS256"))).code).toBe("ERR_JWK_INVALID");
+    expect((await expectProbeErr(() => probe.importExportSpki(makePssSpki(20), "PS256"))).code).toBe("ERR_JWK_INVALID");
   }, 60_000);
 
   // =========================================================================

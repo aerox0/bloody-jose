@@ -66,15 +66,39 @@ describe("Deterministic seeded differential property/fuzz suite (bloody-jose <->
   let es256: jose.GenerateKeyPairResult;
   let es256PrivJwk: string;
   let es256PubJwk: string;
+  let es384: jose.GenerateKeyPairResult;
+  let es384PrivJwk: string;
+  let es384PubJwk: string;
+  let es512: jose.GenerateKeyPairResult;
+  let es512PrivJwk: string;
+  let es512PubJwk: string;
+  let rs256: jose.GenerateKeyPairResult;
+  let rs256PrivJwk: string;
+  let rs256PubJwk: string;
+  let ps256: jose.GenerateKeyPairResult;
+  let ps256PrivJwk: string;
+  let ps256PubJwk: string;
   let ed25519: jose.GenerateKeyPairResult;
   let ed25519PrivJwk: string;
   let ed25519PubJwk: string;
   let dirGcm: CryptoKey;
   let dirGcmJwk: string;
+  let dirGcm192: CryptoKey;
+  let dirGcm192Jwk: string;
   let dirCbc: CryptoKey;
   let dirCbcJwk: string;
+  let dirCbc512: CryptoKey;
+  let dirCbc512Jwk: string;
   let kwKey: CryptoKey;
   let kwJwk: string;
+  let gcmKwKey: CryptoKey;
+  let gcmKwJwk: string;
+  let rsaOaep: jose.GenerateKeyPairResult;
+  let rsaOaepPrivJwk: string;
+  let rsaOaepPubJwk: string;
+  let ecdhP256: jose.GenerateKeyPairResult;
+  let ecdhP256PrivJwk: string;
+  let ecdhP256PubJwk: string;
 
   beforeAll(async () => {
     probe = new ProbeClient();
@@ -85,6 +109,22 @@ describe("Deterministic seeded differential property/fuzz suite (bloody-jose <->
     es256PrivJwk = JSON.stringify(await jose.exportJWK(es256.privateKey));
     es256PubJwk = JSON.stringify(await jose.exportJWK(es256.publicKey));
 
+    es384 = await jose.generateKeyPair("ES384", { extractable: true });
+    es384PrivJwk = JSON.stringify(await jose.exportJWK(es384.privateKey));
+    es384PubJwk = JSON.stringify(await jose.exportJWK(es384.publicKey));
+
+    es512 = await jose.generateKeyPair("ES512", { extractable: true });
+    es512PrivJwk = JSON.stringify(await jose.exportJWK(es512.privateKey));
+    es512PubJwk = JSON.stringify(await jose.exportJWK(es512.publicKey));
+
+    rs256 = await jose.generateKeyPair("RS256", { extractable: true });
+    rs256PrivJwk = JSON.stringify(await jose.exportJWK(rs256.privateKey));
+    rs256PubJwk = JSON.stringify(await jose.exportJWK(rs256.publicKey));
+
+    ps256 = await jose.generateKeyPair("PS256", { extractable: true });
+    ps256PrivJwk = JSON.stringify(await jose.exportJWK(ps256.privateKey));
+    ps256PubJwk = JSON.stringify(await jose.exportJWK(ps256.publicKey));
+
     ed25519 = await jose.generateKeyPair("Ed25519", { extractable: true });
     ed25519PrivJwk = JSON.stringify(await jose.exportJWK(ed25519.privateKey));
     ed25519PubJwk = JSON.stringify(await jose.exportJWK(ed25519.publicKey));
@@ -92,26 +132,47 @@ describe("Deterministic seeded differential property/fuzz suite (bloody-jose <->
     dirGcm = (await jose.generateSecret("A256GCM", { extractable: true })) as CryptoKey;
     dirGcmJwk = JSON.stringify({ kty: "oct", k: (await jose.exportJWK(dirGcm)).k });
 
+    dirGcm192 = (await jose.generateSecret("A192GCM", { extractable: true })) as CryptoKey;
+    dirGcm192Jwk = JSON.stringify({ kty: "oct", k: (await jose.exportJWK(dirGcm192)).k });
+
     dirCbc = (await jose.generateSecret("A128CBC-HS256", { extractable: true })) as CryptoKey;
     dirCbcJwk = JSON.stringify({ kty: "oct", k: (await jose.exportJWK(dirCbc)).k });
 
+    dirCbc512 = (await jose.generateSecret("A256CBC-HS512", { extractable: true })) as CryptoKey;
+    dirCbc512Jwk = JSON.stringify({ kty: "oct", k: (await jose.exportJWK(dirCbc512)).k });
+
     kwKey = (await jose.generateSecret("A256KW", { extractable: true })) as CryptoKey;
     kwJwk = JSON.stringify({ kty: "oct", k: (await jose.exportJWK(kwKey)).k });
+
+    gcmKwKey = (await jose.generateSecret("A256GCMKW", { extractable: true })) as CryptoKey;
+    gcmKwJwk = JSON.stringify({ kty: "oct", k: (await jose.exportJWK(gcmKwKey)).k });
+
+    rsaOaep = await jose.generateKeyPair("RSA-OAEP-256", { extractable: true });
+    rsaOaepPrivJwk = JSON.stringify(await jose.exportJWK(rsaOaep.privateKey));
+    rsaOaepPubJwk = JSON.stringify(await jose.exportJWK(rsaOaep.publicKey));
+
+    ecdhP256 = await jose.generateKeyPair("ECDH-ES+A256KW", { crv: "P-256", extractable: true });
+    ecdhP256PrivJwk = JSON.stringify(await jose.exportJWK(ecdhP256.privateKey));
+    ecdhP256PubJwk = JSON.stringify(await jose.exportJWK(ecdhP256.publicKey));
   }, 60_000);
 
   afterAll(async () => {
     await probe.close();
   });
 
-  test("Property 1: 60 randomized JWS tokens + bit-flip / header / allowlist / crit mutations match jose@6.3.1 1:1", async () => {
+  test("Property 1: 70 randomized JWS tokens (HS/RS/PS/ES256-512/Ed25519) + mutations match jose@6.3.1 1:1", async () => {
     const rng = new SeededRng(0x5eed1001);
     const algs = [
       { alg: "HS256", signKey: hs256, verifyKey: hs256, signJwk: hs256Jwk, verifyJwk: hs256Jwk },
+      { alg: "RS256", signKey: rs256.privateKey, verifyKey: rs256.publicKey, signJwk: rs256PrivJwk, verifyJwk: rs256PubJwk },
+      { alg: "PS256", signKey: ps256.privateKey, verifyKey: ps256.publicKey, signJwk: ps256PrivJwk, verifyJwk: ps256PubJwk },
       { alg: "ES256", signKey: es256.privateKey, verifyKey: es256.publicKey, signJwk: es256PrivJwk, verifyJwk: es256PubJwk },
+      { alg: "ES384", signKey: es384.privateKey, verifyKey: es384.publicKey, signJwk: es384PrivJwk, verifyJwk: es384PubJwk },
+      { alg: "ES512", signKey: es512.privateKey, verifyKey: es512.publicKey, signJwk: es512PrivJwk, verifyJwk: es512PubJwk },
       { alg: "Ed25519", signKey: ed25519.privateKey, verifyKey: ed25519.publicKey, signJwk: ed25519PrivJwk, verifyJwk: ed25519PubJwk },
     ] as const;
 
-    for (let i = 0; i < 60; i++) {
+    for (let i = 0; i < 70; i++) {
       const a = rng.pick(algs);
       const len = rng.int(128);
       const payload = rng.bytes(len);
@@ -171,16 +232,21 @@ describe("Deterministic seeded differential property/fuzz suite (bloody-jose <->
     }
   }, 60_000);
 
-  test("Property 2: 60 randomized JWE tokens + tamper / zip / CEK / allowlist mutations match jose@6.3.1 1:1", async () => {
+  test("Property 2: 72 randomized JWE tokens (dir/KW/GCMKW/RSA-OAEP/ECDH-ES x GCM/CBC) + mutations match jose@6.3.1 1:1", async () => {
     const rng = new SeededRng(0x5eed2002);
     const profiles = [
-      { alg: "dir", enc: "A256GCM", key: dirGcm, jwk: dirGcmJwk, transport: false },
-      { alg: "dir", enc: "A128CBC-HS256", key: dirCbc, jwk: dirCbcJwk, transport: false },
-      { alg: "A256KW", enc: "A256GCM", key: kwKey, jwk: kwJwk, transport: true },
-      { alg: "A256KW", enc: "A128CBC-HS256", key: kwKey, jwk: kwJwk, transport: true },
+      { alg: "dir", enc: "A256GCM", encKey: dirGcm, decKey: dirGcm, encJwk: dirGcmJwk, decJwk: dirGcmJwk, transport: false },
+      { alg: "dir", enc: "A192GCM", encKey: dirGcm192, decKey: dirGcm192, encJwk: dirGcm192Jwk, decJwk: dirGcm192Jwk, transport: false },
+      { alg: "dir", enc: "A128CBC-HS256", encKey: dirCbc, decKey: dirCbc, encJwk: dirCbcJwk, decJwk: dirCbcJwk, transport: false },
+      { alg: "dir", enc: "A256CBC-HS512", encKey: dirCbc512, decKey: dirCbc512, encJwk: dirCbc512Jwk, decJwk: dirCbc512Jwk, transport: false },
+      { alg: "A256KW", enc: "A256GCM", encKey: kwKey, decKey: kwKey, encJwk: kwJwk, decJwk: kwJwk, transport: true },
+      { alg: "A256KW", enc: "A128CBC-HS256", encKey: kwKey, decKey: kwKey, encJwk: kwJwk, decJwk: kwJwk, transport: true },
+      { alg: "A256GCMKW", enc: "A256GCM", encKey: gcmKwKey, decKey: gcmKwKey, encJwk: gcmKwJwk, decJwk: gcmKwJwk, transport: true },
+      { alg: "RSA-OAEP-256", enc: "A256GCM", encKey: rsaOaep.publicKey, decKey: rsaOaep.privateKey, encJwk: rsaOaepPubJwk, decJwk: rsaOaepPrivJwk, transport: true },
+      { alg: "ECDH-ES+A256KW", enc: "A256GCM", encKey: ecdhP256.publicKey, decKey: ecdhP256.privateKey, encJwk: ecdhP256PubJwk, decJwk: ecdhP256PrivJwk, transport: true },
     ] as const;
 
-    for (let i = 0; i < 60; i++) {
+    for (let i = 0; i < 72; i++) {
       const prof = rng.pick(profiles);
       const useZip = rng.bool();
       const pt = rng.bytes(rng.int(200));
@@ -192,17 +258,17 @@ describe("Deterministic seeded differential property/fuzz suite (bloody-jose <->
             await probe.call<{ jwe: string }>("jwe_compact_encrypt", {
               plaintextB64: ptB64,
               protectedHeaderJson: JSON.stringify(hdr),
-              keyJwk: prof.jwk,
+              keyJwk: prof.encJwk,
             })
           ).jwe
         : await new jose.CompactEncrypt(pt)
             .setProtectedHeader(hdr as jose.CompactJWEHeaderParameters)
-            .encrypt(prof.key);
+            .encrypt(prof.encKey);
 
       // Valid round-trip must agree byte-for-byte
       const [jValid, pValid] = await Promise.all([
-        jose.compactDecrypt(tok, prof.key),
-        probe.call<{ plaintextB64: string }>("jwe_compact_decrypt", { jwe: tok, keyJwk: prof.jwk }),
+        jose.compactDecrypt(tok, prof.decKey),
+        probe.call<{ plaintextB64: string }>("jwe_compact_decrypt", { jwe: tok, keyJwk: prof.decJwk }),
       ]);
       expect(pValid.plaintextB64, `iter=${i}`).toBe(Buffer.from(jValid.plaintext).toString("base64url"));
 
@@ -228,11 +294,11 @@ describe("Deterministic seeded differential property/fuzz suite (bloody-jose <->
       }
 
       const [jMut, pMut] = await Promise.all([
-        runErrCode(() => jose.compactDecrypt(mutated, prof.key, kmAlgs ? { keyManagementAlgorithms: kmAlgs } : undefined)),
+        runErrCode(() => jose.compactDecrypt(mutated, prof.decKey, kmAlgs ? { keyManagementAlgorithms: kmAlgs } : undefined)),
         runErrCode(() =>
           probe.call("jwe_compact_decrypt", {
             jwe: mutated,
-            keyJwk: prof.jwk,
+            keyJwk: prof.decJwk,
             ...(kmAlgs ? { keyManagementAlgorithms: kmAlgs } : {}),
           }),
         ),
@@ -240,9 +306,9 @@ describe("Deterministic seeded differential property/fuzz suite (bloody-jose <->
       expect(pMut, `iter=${i} alg=${prof.alg} enc=${prof.enc} mut=${mutKind}`).toEqual(jMut);
       expect(pMut.ok, `iter=${i} mut=${mutKind}`).toBe(false);
     }
-  }, 60_000);
+  }, 90_000);
 
-  test("Property 3: 80 randomized JWT claim combinations + validation options match jose@6.3.1 code/claim/reason 1:1", async () => {
+  test("Property 3: 80 randomized bidirectional JWTs + multi-element iss/aud options match jose@6.3.1 1:1", async () => {
     const rng = new SeededRng(0x5eed3003);
     const issuers = ["https://iss-a", "https://iss-b", "https://iss-c"];
     const auds = ["aud-1", "aud-2", "aud-3"];
@@ -264,16 +330,25 @@ describe("Deterministic seeded differential property/fuzz suite (bloody-jose <->
       const hdr: Record<string, unknown> = { alg: "HS256" };
       if (rng.bool()) hdr.typ = rng.pick(typs);
 
-      const tok = await new jose.SignJWT(claims)
-        .setProtectedHeader(hdr as jose.JWTHeaderParameters)
-        .sign(hs256);
+      // Bidirectional generation: alternate bloody-jose SignJwt and jose.SignJWT
+      const tok = rng.bool()
+        ? (
+            await probe.call<{ jwt: string }>("jwt_sign", {
+              claimsJson: JSON.stringify(claims),
+              protectedHeaderJson: JSON.stringify(hdr),
+              keyJwk: hs256Jwk,
+            })
+          ).jwt
+        : await new jose.SignJWT(claims)
+            .setProtectedHeader(hdr as jose.JWTHeaderParameters)
+            .sign(hs256);
 
       const joseOpts: jose.JWTVerifyOptions = { currentDate: new Date(now * 1000) };
       const probeOpts: Record<string, unknown> = { currentDate: now };
       if (rng.bool()) {
-        const wantIss = rng.pick(issuers);
-        joseOpts.issuer = wantIss;
-        probeOpts.issuer = [wantIss];
+        const wantIss = rng.bool() ? [rng.pick(issuers)] : [rng.pick(issuers), rng.pick(issuers)];
+        joseOpts.issuer = wantIss.length === 1 ? wantIss[0]! : wantIss;
+        probeOpts.issuer = wantIss;
       }
       if (rng.bool()) {
         const wantSub = `user-${rng.int(3)}`;
@@ -281,9 +356,9 @@ describe("Deterministic seeded differential property/fuzz suite (bloody-jose <->
         probeOpts.subject = wantSub;
       }
       if (rng.bool()) {
-        const wantAud = rng.pick(auds);
-        joseOpts.audience = wantAud;
-        probeOpts.audience = [wantAud];
+        const wantAud = rng.bool() ? [rng.pick(auds)] : [rng.pick(auds), rng.pick(auds)];
+        joseOpts.audience = wantAud.length === 1 ? wantAud[0]! : wantAud;
+        probeOpts.audience = wantAud;
       }
       if (rng.bool()) {
         const wantTyp = rng.pick(typs);

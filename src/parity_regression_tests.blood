@@ -1,0 +1,1116 @@
+namespace bloody_jose
+
+priv fn reg_assert_err<T>(res: Result<T, JoseError>, expected: JoseErrorCode) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == expected,
+    }
+}
+
+priv fn reg_hex(hex: str) -> Vec<u8> fails { JoseError } {
+    try {
+        std.enc.hex_decode_vec(hex)?
+    } catch {
+        _ => fail JoseError.new(.Generic, "invalid test hex"),
+    }
+}
+
+priv fn reg_sym_key(bytes: [u8]) -> Key {
+    let v: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    v.push_bytes(bytes)
+    Key {
+        material: .Symmetric { bytes: v },
+        kid: .None,
+        use_: .None,
+        alg: .None,
+        key_ops: .None,
+        ext: .None,
+    }
+}
+
+priv fn reg_build_pkcs8_v2_pem(
+    pkcs8_v1_pem: str,
+    version: u8,
+    include_attrs: bool,
+    pub_bytes: Option<[u8]>,
+) -> str fails { JoseError } {
+    let der: Vec<u8> = pem_decode(pkcs8_v1_pem, PEM_LABEL_PRIVATE_KEY)?
+    let outer: DerCursor = DerCursor { pos: 0u64, end: der.len() }
+    let seq: DerTlv = der_expect_tlv(der.view_of(), mut outer, DER_TAG_SEQUENCE)?
+    let cur: DerCursor = der_cursor_inner(seq)
+    let _ = der_read_uint_bytes(der.view_of(), mut cur)?
+    let alg_tlv: DerTlv = der_expect_tlv(der.view_of(), mut cur, DER_TAG_SEQUENCE)?
+    let priv_tlv: DerTlv = der_expect_tlv(der.view_of(), mut cur, DER_TAG_OCTET_STRING)?
+
+    let inner: Vec<u8> = Vec.new<u8>()
+    let ver_b: [u8; 1] = [version]
+    der_write_uint(mut inner, ver_b)
+    inner.push_bytes(der[alg_tlv.start..alg_tlv.content_end])
+    inner.push_bytes(der[priv_tlv.start..priv_tlv.content_end])
+    if include_attrs {
+        let empty_attrs: [u8; 0] = []
+        der_write_tlv(mut inner, DER_TAG_CTX0_CONSTRUCTED, empty_attrs)
+    }
+    match pub_bytes {
+        .Some(pb) => {
+            let bits: Vec<u8> = Vec.with_capacity<u8>(pb.len() + 1u64)
+            bits.push(0u8)
+            bits.push_bytes(pb)
+            der_write_tlv(mut inner, DER_TAG_CTX1_PRIMITIVE, bits.view_of())
+        },
+        .None => (),
+    }
+    let out_der: Vec<u8> = Vec.new<u8>()
+    der_write_seq(mut out_der, inner.view_of())
+    pem_encode(PEM_LABEL_PRIVATE_KEY, out_der.view_of())
+}
+
+priv fn reg_extract_spki_pub_bytes(spki_pem: str) -> Vec<u8> fails { JoseError } {
+    let der: Vec<u8> = pem_decode(spki_pem, PEM_LABEL_PUBLIC_KEY)?
+    let outer: DerCursor = DerCursor { pos: 0u64, end: der.len() }
+    let seq: DerTlv = der_expect_tlv(der.view_of(), mut outer, DER_TAG_SEQUENCE)?
+    let cur: DerCursor = der_cursor_inner(seq)
+    let _ = der_expect_tlv(der.view_of(), mut cur, DER_TAG_SEQUENCE)?
+    let bits: DerTlv = der_read_bit_string_exact(der.view_of(), mut cur)?
+    let out: Vec<u8> = Vec.with_capacity<u8>(bits.content_end - bits.content_start)
+    out.push_bytes(der[bits.content_start..bits.content_end])
+    out
+}
+
+priv struct RegMockState {
+    calls: u64,
+    status: u16,
+    body: str,
+    cache_control: Option<str>,
+}
+
+priv layer RegMockFetcher(
+    state: std.sync.Shared<std.sync.Mutex<RegMockState>>,
+): JwksFetcher {
+    fn fetch_jwks(
+        _url: str,
+        _timeout_ms: u64,
+        _headers: Vec<(str, str)>,
+    ) -> JwksFetchResponse fails { JoseError } {
+        let resp: JwksFetchResponse = state.with_mutex(|mut s: RegMockState| -> JwksFetchResponse {
+            s.calls += 1u64
+            JwksFetchResponse {
+                status: s.status,
+                body: s.body.clone(),
+                cache_control: s.cache_control.clone(),
+            }
+        })
+        resp
+    }
+}
+
+test "regression_v040_jws_crit_unprotected_b64_and_lossless_headers" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let key: Key = reg_sym_key(std.bytes.of_str("0123456789abcdef0123456789abcdef").view_of())
+        let payload: Vec<u8> = std.bytes.of_str("regression-jws-payload")
+
+        // 1. crit_unprotected allows extension in unprotected header while crit requires protected.
+        let prot: JwsHeader = JwsHeader.with_alg("HS256")
+        prot.crit = .Some(["x-u"])
+        let unprot: JwsHeader = JwsHeader.new()
+        unprot.extra.insert_str_view("x-u", std.json.Value.Str { value: "unprot-val" })
+
+        let sign_prot_only: SignOptions = SignOptions.default()
+        sign_prot_only.crit.push("x-u")
+        reg_assert_err(
+            try flattened_sign(payload.view_of(), .Some(prot.clone()), .Some(unprot.clone()), key.clone(), sign_prot_only),
+            .JwsInvalid,
+        )
+
+        let sign_unprot_ok: SignOptions = SignOptions.default()
+        sign_unprot_ok.crit_unprotected.push("x-u")
+        let flat: FlattenedJws = flattened_sign(
+            payload.view_of(),
+            .Some(prot),
+            .Some(unprot),
+            key.clone(),
+            sign_unprot_ok,
+        )?
+
+        let ver_prot_only: VerifyOptions = VerifyOptions.default()
+        ver_prot_only.crit.push("x-u")
+        reg_assert_err(try flattened_verify(flat.clone(), key.clone(), ver_prot_only), .JwsInvalid)
+
+        let ver_unprot_ok: VerifyOptions = VerifyOptions.default()
+        ver_unprot_ok.crit_unprotected.push("x-u")
+        let vr: VerifyResult = flattened_verify(flat, key.clone(), ver_unprot_ok)?
+        assert ct_eq_bytes(vr.payload.view_of(), payload.view_of())
+
+        // 2. "b64" MUST be integrity-protected even when placed in crit_unprotected.
+        let b64_prot: JwsHeader = JwsHeader.with_alg("HS256")
+        b64_prot.crit = .Some(["b64"])
+        let b64_unprot: JwsHeader = JwsHeader.new()
+        b64_unprot.b64 = .Some(false)
+        let sign_b64_unprot: SignOptions = SignOptions.default()
+        sign_b64_unprot.crit_unprotected.push("b64")
+        reg_assert_err(
+            try flattened_sign(payload.view_of(), .Some(b64_prot), .Some(b64_unprot), key.clone(), sign_b64_unprot),
+            .JwsInvalid,
+        )
+
+        // 3. Duplicate crit rejected on sign, tolerated on verify.
+        let dup_hdr: JwsHeader = JwsHeader.with_alg("HS256")
+        dup_hdr.crit = .Some(["x-d", "x-d"])
+        dup_hdr.extra.insert_str_view("x-d", std.json.Value.from_i64(1))
+        let s_dup: SignOptions = SignOptions.default()
+        s_dup.crit.push("x-d")
+        reg_assert_err(try compact_sign(payload.view_of(), dup_hdr, key.clone(), s_dup), .JwsInvalid)
+
+        let dup_prot_b64: str = b64url_encode(
+            std.bytes.of_str("{\"alg\":\"HS256\",\"crit\":[\"x-d\",\"x-d\"],\"x-d\":1}").view_of(),
+        )
+        let pay_b64: str = b64url_encode(payload.view_of())
+        let signing_input: str = "${dup_prot_b64}.${pay_b64}"
+        let sig_bytes: Vec<u8> = JoseCrypto.hmac(
+            .Sha256,
+            std.bytes.of_str("0123456789abcdef0123456789abcdef").view_of(),
+            std.bytes.of_str(signing_input).view_of(),
+        )?
+        let dup_tok: str = "${signing_input}.${b64url_encode(sig_bytes.view_of())}"
+        let v_dup: VerifyOptions = VerifyOptions.default()
+        v_dup.crit.push("x-d")
+        let dup_vr: VerifyResult = compact_verify(dup_tok, key.clone(), v_dup)?
+        assert ct_eq_bytes(dup_vr.payload.view_of(), payload.view_of())
+
+        // 4. Non-bool b64 ignored when "b64" is NOT in crit; unknown crit checked BEFORE b64 bool type.
+        let nonbool_prot: str = b64url_encode(std.bytes.of_str("{\"alg\":\"HS256\",\"b64\":\"nope\"}").view_of())
+        let nb_si: str = "${nonbool_prot}.${pay_b64}"
+        let nb_sig: Vec<u8> = JoseCrypto.hmac(
+            .Sha256,
+            std.bytes.of_str("0123456789abcdef0123456789abcdef").view_of(),
+            std.bytes.of_str(nb_si).view_of(),
+        )?
+        let nb_vr: VerifyResult = compact_verify(
+            "${nb_si}.${b64url_encode(nb_sig.view_of())}",
+            key.clone(),
+            VerifyOptions.default(),
+        )?
+        assert ct_eq_bytes(nb_vr.payload.view_of(), payload.view_of())
+
+        let crit_before_b64: str = b64url_encode(
+            std.bytes.of_str("{\"alg\":\"HS256\",\"crit\":[\"x-unknown\"],\"x-unknown\":1,\"b64\":\"nope\"}").view_of(),
+        )
+        reg_assert_err(
+            try compact_verify("${crit_before_b64}.${pay_b64}.AAAA", key.clone(), VerifyOptions.default()),
+            .NotSupported,
+        )
+
+        // 5. Lossless jws_header_from_json preserves non-standard standard fields for disjointness checks.
+        let bad_kid_prot: str = b64url_encode(std.bytes.of_str("{\"alg\":\"HS256\",\"kid\":123}").view_of())
+        let unprot_kid: JwsHeader = JwsHeader.new()
+        unprot_kid.kid = .Some("k1")
+        let disjoint_jws: FlattenedJws = FlattenedJws {
+            payload: pay_b64.clone(),
+            protected: .Some(bad_kid_prot),
+            header: .Some(unprot_kid),
+            signature: "AAAA",
+        }
+        reg_assert_err(try flattened_verify(disjoint_jws, key.clone(), VerifyOptions.default()), .JwsInvalid)
+
+        // 6. alg: "none" returns NotSupported without allowlist and AlgNotAllowed with allowlist.
+        let none_prot: str = b64url_encode(std.bytes.of_str("{\"alg\":\"none\"}").view_of())
+        let none_tok: str = "${none_prot}.${pay_b64}."
+        reg_assert_err(try compact_verify(none_tok.clone(), key.clone(), VerifyOptions.default()), .NotSupported)
+        let allow_hs: VerifyOptions = VerifyOptions.default()
+        allow_hs.algorithms = .Some(["HS256"])
+        reg_assert_err(try compact_verify(none_tok, key.clone(), allow_hs.clone()), .AlgNotAllowed)
+
+        // 7. allow_b64_false is checked AFTER algorithms allowlist.
+        let b64f_prot: JwsHeader = JwsHeader.with_alg("HS256")
+        b64f_prot.b64 = .Some(false)
+        b64f_prot.crit = .Some(["b64"])
+        let b64f_tok: str = compact_sign(payload.view_of(), b64f_prot, key.clone(), SignOptions.default())?
+        let allow_es: VerifyOptions = VerifyOptions.default()
+        allow_es.algorithms = .Some(["ES256"])
+        reg_assert_err(try compact_verify(b64f_tok.clone(), key.clone(), allow_es), .AlgNotAllowed)
+        reg_assert_err(try compact_verify(b64f_tok, key.clone(), VerifyOptions.default()), .NotSupported)
+
+        // 8. general_verify_detached skips malformed candidates and verifies valid signature.
+        let good_flat: FlattenedJws = flattened_sign(
+            payload.view_of(),
+            .Some(JwsHeader.with_alg("HS256")),
+            .None,
+            key.clone(),
+            SignOptions.default(),
+        )?
+        let detached_gen: GeneralJws = GeneralJws {
+            payload: "",
+            signatures: [
+                GeneralJwsSignature { protected: .Some("!!!bad!!!"), header: .None, signature: "AAAA" },
+                GeneralJwsSignature { protected: good_flat.protected, header: .None, signature: good_flat.signature },
+            ],
+        }
+        let det_vr: VerifyResult = general_verify_detached(
+            detached_gen,
+            payload.view_of(),
+            key.clone(),
+            VerifyOptions.default(),
+        )?
+        assert ct_eq_bytes(det_vr.payload.view_of(), payload.view_of())
+
+        // 9. Directly constructed AKP Key without key.alg fails closed.
+        let mldsa_kp: KeyPair = generate_key_pair(
+            ALG_ML_DSA_44,
+            GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None },
+        )?
+        let raw_akp_priv: Key = mldsa_kp.private_key.clone()
+        raw_akp_priv.alg = .None
+        reg_assert_err(
+            try compact_sign(payload.view_of(), JwsHeader.with_alg(ALG_ML_DSA_44), raw_akp_priv, SignOptions.default()),
+            .JwsInvalid,
+        )
+        let valid_pq_tok: str = compact_sign(
+            payload.view_of(),
+            JwsHeader.with_alg(ALG_ML_DSA_44),
+            mldsa_kp.private_key,
+            SignOptions.default(),
+        )?
+        let raw_akp_pub: Key = mldsa_kp.public_key
+        raw_akp_pub.alg = .None
+        reg_assert_err(
+            try compact_verify(valid_pq_tok, raw_akp_pub, VerifyOptions.default()),
+            .JwsInvalid,
+        )
+    }
+}
+
+test "regression_v040_jws_utf8_cn_validation_for_b64_false" {
+    // Valid assigned UTF-8 (ASCII, Latin, astral emoji) accepted.
+    validate_json_unencoded_utf8("hello café 🚀")?
+
+    // Unassigned Unicode \p{Cn} codepoints rejected: U+0378, U+FFFF, U+E0000.
+    let cn_samples: Vec<Vec<u8>> = [
+        reg_hex("cdb8")?,       // U+0378 (unassigned Greek)
+        reg_hex("efbfbf")?,     // U+FFFF (noncharacter / Cn)
+        reg_hex("f3a08080")?,   // U+E0000 (unassigned plane 14)
+        reg_hex("c0af")?,       // overlong 2-byte '/'
+        reg_hex("e080af")?,     // overlong 3-byte '/'
+        reg_hex("f08080af")?,   // overlong 4-byte '/'
+        reg_hex("f4908080")?,   // > U+10FFFF
+        reg_hex("c220")?,       // invalid continuation byte
+        reg_hex("e28228")?,     // truncated/invalid 3-byte continuation
+        reg_hex("f09f9820")?,   // invalid 4-byte continuation
+    ]
+    let i: u64 = 0u64
+    while i < cn_samples.len() {
+        // Test through validate_json_unencoded_utf8 directly when valid UTF-8, or raw bytes via std.bytes.to_str check.
+        match try std.bytes.to_str(cn_samples[i].view_of()) {
+            .Ok(s) => reg_assert_err(try validate_json_unencoded_utf8(s), .JwsInvalid),
+            .Err(_) => (),
+        }
+        i += 1u64
+    }
+
+    // End-to-end Flattened JWS b64: false rejects unassigned U+0378 on verify and accepts assigned UTF-8 + astral emoji.
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let key: Key = reg_sym_key(std.bytes.of_str("0123456789abcdef0123456789abcdef").view_of())
+        let bad_payload: Vec<u8> = reg_hex("cdb8")?
+        let bad_str: str = match try std.bytes.to_str(bad_payload.view_of()) {
+            .Ok(s) => s,
+            .Err(_) => fail JoseError.new(.Generic, "bad test utf8"),
+        }
+        let hdr: JwsHeader = JwsHeader.with_alg("HS256")
+        hdr.b64 = .Some(false)
+        hdr.crit = .Some(["b64"])
+        let flat_bad: FlattenedJws = flattened_sign(
+            bad_payload.view_of(),
+            .Some(hdr),
+            .None,
+            key.clone(),
+            SignOptions.default(),
+        )?
+        flat_bad.payload = bad_str
+        let vopts: VerifyOptions = VerifyOptions.default()
+        vopts.allow_b64_false = true
+        reg_assert_err(try flattened_verify(flat_bad, key.clone(), vopts.clone()), .JwsInvalid)
+
+        let good_payload: Vec<u8> = std.bytes.of_str("café 🚀")
+        let hdr_ok: JwsHeader = JwsHeader.with_alg("HS256")
+        hdr_ok.b64 = .Some(false)
+        hdr_ok.crit = .Some(["b64"])
+        let flat_ok: FlattenedJws = flattened_sign(
+            good_payload.view_of(),
+            .Some(hdr_ok),
+            .None,
+            key.clone(),
+            SignOptions.default(),
+        )?
+        flat_ok.payload = "café 🚀"
+        let vr: VerifyResult = flattened_verify(flat_ok, key, vopts)?
+        assert ct_eq_bytes(vr.payload.view_of(), good_payload.view_of())
+    }
+}
+
+test "regression_v040_jwe_flattened_vs_general_error_collapsing_and_cek_substitution" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let dir_key: Key = reg_sym_key(std.bytes.of_str("0123456789abcdef0123456789abcdef").view_of())
+        let kw_key: Key = reg_sym_key(std.bytes.of_str("fedcba9876543210fedcba9876543210").view_of())
+        let cbc_key: Key = reg_sym_key(std.bytes.of_str("0123456789abcdef0123456789abcdef").view_of())
+        let pt: Vec<u8> = std.bytes.of_str("jwe-regression-plaintext")
+
+        // 1. Regression for accidental error-collapsing bug:
+        // flattened_decrypt MUST return JweInvalid on non-ASCII AAD / malformed iv,
+        // while general_decrypt collapses those into JweDecryptionFailed!
+        let flat: FlattenedJwe = flattened_encrypt(
+            pt.view_of(),
+            .Some(jt_jwe_hdr("dir", "A256GCM")),
+            .None,
+            .None,
+            .None,
+            dir_key.clone(),
+            EncryptOptions.default(),
+        )?
+        let flat_non_ascii_aad: FlattenedJwe = flat.clone()
+        flat_non_ascii_aad.aad = .Some("€")
+        reg_assert_err(
+            try flattened_decrypt(flat_non_ascii_aad, dir_key.clone(), DecryptOptions.default()),
+            .JweInvalid,
+        )
+        let flat_bad_iv: FlattenedJwe = flat.clone()
+        flat_bad_iv.iv = .Some("!!!bad!!!")
+        reg_assert_err(
+            try flattened_decrypt(flat_bad_iv, dir_key.clone(), DecryptOptions.default()),
+            .JweInvalid,
+        )
+
+        let gen_bad: GeneralJwe = GeneralJwe {
+            protected: flat.protected.clone(),
+            unprotected: .None,
+            iv: .Some("!!!bad!!!"),
+            aad: .Some("€"),
+            ciphertext: flat.ciphertext.clone(),
+            tag: flat.tag.clone(),
+            recipients: [GeneralJweRecipient { header: .None, encrypted_key: .None }],
+        }
+        reg_assert_err(
+            try general_decrypt(gen_bad, dir_key.clone(), DecryptOptions.default()),
+            .JweDecryptionFailed,
+        )
+
+        // 2. RFC 7516 §11.5 CEK-transport failure substitution -> JweDecryptionFailed.
+        let kw_tok: str = compact_encrypt(
+            pt.view_of(),
+            jt_jwe_hdr("A256KW", "A256GCM"),
+            kw_key.clone(),
+            EncryptOptions.default(),
+        )?
+        let kw_empty_ek: str = jt_replace_compact_part(kw_tok.clone(), 1u64, "")
+        let kw_short_ek: str = jt_replace_compact_part(kw_tok.clone(), 1u64, "AAAA")
+        let kw_bad_b64_ek: str = jt_replace_compact_part(kw_tok, 1u64, "!!!bad!!!")
+        reg_assert_err(try compact_decrypt(kw_empty_ek, kw_key.clone(), DecryptOptions.default()), .JweDecryptionFailed)
+        reg_assert_err(try compact_decrypt(kw_short_ek, kw_key.clone(), DecryptOptions.default()), .JweDecryptionFailed)
+        reg_assert_err(try compact_decrypt(kw_bad_b64_ek, kw_key.clone(), DecryptOptions.default()), .JweDecryptionFailed)
+
+        // 3. ECDH-ES epk edge cases: bad curve/off-curve -> JweDecryptionFailed;
+        //    private epk fields -> JweInvalid; epk.use: "sig" -> accepted!
+        let p256_kp: KeyPair = generate_key_pair(
+            "ECDH-ES",
+            GenerateKeyPairOptions { modulus_length: 2048u64, crv: .Some("P-256") },
+        )?
+        let p384_kp: KeyPair = generate_key_pair(
+            "ECDH-ES",
+            GenerateKeyPairOptions { modulus_length: 2048u64, crv: .Some("P-384") },
+        )?
+        let ecdh_tok: str = compact_encrypt(
+            pt.view_of(),
+            jt_jwe_hdr("ECDH-ES", "A256GCM"),
+            p256_kp.public_key.clone(),
+            EncryptOptions.default(),
+        )?
+        let p384_pub_jwk: str = export_jwk(p384_kp.public_key)?
+        let bad_curve_hdr: str = b64url_encode(
+            std.bytes.of_str("{\"alg\":\"ECDH-ES\",\"enc\":\"A256GCM\",\"epk\":${p384_pub_jwk}}").view_of(),
+        )
+        reg_assert_err(
+            try compact_decrypt(
+                jt_replace_compact_part(ecdh_tok.clone(), 0u64, bad_curve_hdr),
+                p256_kp.private_key.clone(),
+                DecryptOptions.default(),
+            ),
+            .JweDecryptionFailed,
+        )
+
+        let p256_pub_obj: std.json.Value = json_parse_object_strict(export_jwk(p256_kp.public_key.clone())?, MAX_HEADER_BYTES)?
+        let epk_x: str = p256_pub_obj.get_view("x").get()?.as_str_view().get()?.to_owned()
+        let epk_y: str = p256_pub_obj.get_view("y").get()?.as_str_view().get()?.to_owned()
+        let forbidden_epk_fields: [str] = ["d", "p", "q", "dp", "dq", "qi", "oth", "k", "priv"]
+        let fi: u64 = 0u64
+        while fi < forbidden_epk_fields.len() {
+            let f: str = forbidden_epk_fields[fi]
+            let bad_epk_hdr: str = b64url_encode(
+                std.bytes.of_str(
+                    "{\"alg\":\"ECDH-ES\",\"enc\":\"A256GCM\",\"epk\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"${epk_x}\",\"y\":\"${epk_y}\",\"${f}\":\"AAAA\"}}",
+                ).view_of(),
+            )
+            reg_assert_err(
+                try compact_decrypt(
+                    jt_replace_compact_part(ecdh_tok.clone(), 0u64, bad_epk_hdr),
+                    p256_kp.private_key.clone(),
+                    DecryptOptions.default(),
+                ),
+                .JweInvalid,
+            )
+            fi += 1u64
+        }
+
+        // 4. CBC-HS wrong-length tag -> JweDecryptionFailed; GCM wrong-length tag -> JweInvalid.
+        let cbc_tok: str = compact_encrypt(
+            pt.view_of(),
+            jt_jwe_hdr("dir", "A128CBC-HS256"),
+            cbc_key.clone(),
+            EncryptOptions.default(),
+        )?
+        reg_assert_err(
+            try compact_decrypt(jt_replace_compact_part(cbc_tok, 4u64, "AAAA"), cbc_key, DecryptOptions.default()),
+            .JweDecryptionFailed,
+        )
+        let gcm_tok: str = compact_encrypt(
+            pt.view_of(),
+            jt_jwe_hdr("dir", "A256GCM"),
+            dir_key.clone(),
+            EncryptOptions.default(),
+        )?
+        reg_assert_err(
+            try compact_decrypt(jt_replace_compact_part(gcm_tok, 4u64, "AAAA"), dir_key.clone(), DecryptOptions.default()),
+            .JweInvalid,
+        )
+
+        // 5. max_inflated_bytes: 0 -> NotSupported AFTER authentication (wrong key -> JweDecryptionFailed).
+        let zip_hdr: JweHeader = jt_jwe_hdr("dir", "A256GCM")
+        zip_hdr.zip = .Some("DEF")
+        let zip_tok: str = compact_encrypt(pt.view_of(), zip_hdr, dir_key.clone(), EncryptOptions.default())?
+        let no_inflate: DecryptOptions = DecryptOptions.default()
+        no_inflate.max_inflated_bytes = 0u64
+        reg_assert_err(try compact_decrypt(zip_tok.clone(), dir_key.clone(), no_inflate.clone()), .NotSupported)
+        reg_assert_err(try compact_decrypt(zip_tok, kw_key, no_inflate), .JweDecryptionFailed)
+
+        // Non-string zip -> NotSupported.
+        let nonstr_zip_hdr: str = b64url_encode(
+            std.bytes.of_str("{\"alg\":\"dir\",\"enc\":\"A256GCM\",\"zip\":123}").view_of(),
+        )
+        reg_assert_err(
+            try compact_decrypt(
+                "${nonstr_zip_hdr}..AAAAAAAAAAAAAAAA.AAAA.AAAAAAAAAAAAAAAAAAAAAA",
+                dir_key,
+                DecryptOptions.default(),
+            ),
+            .NotSupported,
+        )
+    }
+}
+
+test "regression_v040_jwe_pbes2_crit_key_ops_and_general_encrypt_order" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let pt: Vec<u8> = std.bytes.of_str("pbes2-regression")
+        let empty_pw: Key = reg_sym_key([])
+        let pb_hdr: JweHeader = jt_jwe_hdr("PBES2-HS256+A128KW", "A256GCM")
+        pb_hdr.p2c = .Some(10u32)
+
+        // 1. Empty password "" works; PBES2 rejected by default without key_management_algorithms;
+        //    low p2c (1..999) accepted when PBES2 is opted in.
+        let pb_tok: str = compact_encrypt(pt.view_of(), pb_hdr, empty_pw.clone(), EncryptOptions.default())?
+        reg_assert_err(try compact_decrypt(pb_tok.clone(), empty_pw.clone(), DecryptOptions.default()), .AlgNotAllowed)
+        let pb_opts: DecryptOptions = DecryptOptions.default()
+        pb_opts.key_management_algorithms = .Some(["PBES2-HS256+A128KW"])
+        let pb_dec: DecryptResult = compact_decrypt(pb_tok.clone(), empty_pw.clone(), pb_opts.clone())?
+        assert ct_eq_bytes(pb_dec.plaintext.view_of(), pt.view_of())
+
+        // 2. Scientific/float integer p2c (1e3 / 2048.0) accepted in header parser;
+        //    fractional 1.5 and negative -5 preserved losslessly in extra and rejected on decrypt.
+        let sci_hdr: JweHeader = jwe_header_from_json("{\"alg\":\"PBES2-HS256+A128KW\",\"enc\":\"A256GCM\",\"p2c\":1e3}")?
+        assert sci_hdr.p2c == .Some(1000u32)
+        let flt_hdr: JweHeader = jwe_header_from_json("{\"alg\":\"PBES2-HS256+A128KW\",\"enc\":\"A256GCM\",\"p2c\":2048.0}")?
+        assert flt_hdr.p2c == .Some(2048u32)
+        let frac_hdr: JweHeader = jwe_header_from_json("{\"alg\":\"PBES2-HS256+A128KW\",\"enc\":\"A256GCM\",\"p2c\":1.5}")?
+        assert frac_hdr.p2c.is_none() && frac_hdr.extra.contains_str("p2c")
+        let frac_prot: str = b64url_encode(
+            std.bytes.of_str("{\"alg\":\"PBES2-HS256+A128KW\",\"enc\":\"A256GCM\",\"p2s\":\"0123456789ab\",\"p2c\":1.5}").view_of(),
+        )
+        reg_assert_err(
+            try compact_decrypt(jt_replace_compact_part(pb_tok.clone(), 0u64, frac_prot), empty_pw.clone(), pb_opts.clone()),
+            .JweInvalid,
+        )
+        let neg_prot: str = b64url_encode(
+            std.bytes.of_str("{\"alg\":\"PBES2-HS256+A128KW\",\"enc\":\"A256GCM\",\"p2s\":\"0123456789ab\",\"p2c\":-5}").view_of(),
+        )
+        reg_assert_err(
+            try compact_decrypt(jt_replace_compact_part(pb_tok, 0u64, neg_prot), empty_pw.clone(), pb_opts),
+            .JweInvalid,
+        )
+
+        // 3. Security review regression: upfront p2s/p2c disjoint rejection on flattened & general encrypt.
+        let pb_unprot: JweHeader = JweHeader.new()
+        pb_unprot.p2c = .Some(1000u32)
+        reg_assert_err(
+            try flattened_encrypt(
+                pt.view_of(),
+                .Some(jt_jwe_hdr("PBES2-HS256+A128KW", "A256GCM")),
+                .Some(pb_unprot.clone()),
+                .None,
+                .None,
+                empty_pw.clone(),
+                EncryptOptions.default(),
+            ),
+            .JweInvalid,
+        )
+        let kw_key: Key = reg_sym_key(std.bytes.of_str("0123456789abcdef0123456789abcdef").view_of())
+        let multi_pb_prot: JweHeader = JweHeader.new()
+        multi_pb_prot.enc = .Some("A256GCM")
+        multi_pb_prot.p2c = .Some(1000u32)
+        reg_assert_err(
+            try general_encrypt(
+                pt.view_of(),
+                .Some(multi_pb_prot),
+                .None,
+                .None,
+                [
+                    GeneralEncryptRecipient { header: .Some(JweHeader { alg: .Some("PBES2-HS256+A128KW"), ..JweHeader.new() }), key: empty_pw.clone(), crit: Vec.new<str>() },
+                    GeneralEncryptRecipient { header: .Some(JweHeader { alg: .Some("A256KW"), ..JweHeader.new() }), key: kw_key.clone(), crit: Vec.new<str>() },
+                ],
+                EncryptOptions.default(),
+            ),
+            .JweInvalid,
+        )
+
+        // 4. JWE crit_unprotected round-trip + duplicate crit rejected on encrypt.
+        let dir_key: Key = reg_sym_key(std.bytes.of_str("0123456789abcdef0123456789abcdef").view_of())
+        let c_prot: JweHeader = jt_jwe_hdr("dir", "A256GCM")
+        c_prot.crit = .Some(["x-u"])
+        let c_shared: JweHeader = JweHeader.new()
+        c_shared.extra.insert_str_view("x-u", std.json.Value.Str { value: "ok" })
+        let eopts_u: EncryptOptions = EncryptOptions.default()
+        eopts_u.crit_unprotected.push("x-u")
+        let flat_u: FlattenedJwe = flattened_encrypt(
+            pt.view_of(),
+            .Some(c_prot),
+            .Some(c_shared),
+            .None,
+            .None,
+            dir_key.clone(),
+            eopts_u,
+        )?
+        let dopts_p: DecryptOptions = DecryptOptions.default()
+        dopts_p.crit.push("x-u")
+        reg_assert_err(try flattened_decrypt(flat_u.clone(), dir_key.clone(), dopts_p), .JweInvalid)
+        let dopts_u: DecryptOptions = DecryptOptions.default()
+        dopts_u.crit_unprotected.push("x-u")
+        assert ct_eq_bytes(flattened_decrypt(flat_u, dir_key.clone(), dopts_u)?.plaintext.view_of(), pt.view_of())
+
+        let dup_c: JweHeader = jt_jwe_hdr("dir", "A256GCM")
+        dup_c.crit = .Some(["x-d", "x-d"])
+        dup_c.extra.insert_str_view("x-d", std.json.Value.from_i64(1))
+        let eopts_d: EncryptOptions = EncryptOptions.default()
+        eopts_d.crit.push("x-d")
+        reg_assert_err(try compact_encrypt(pt.view_of(), dup_c, dir_key.clone(), eopts_d), .JweInvalid)
+
+        // 5. JWE key_ops matrix: A256KW (wrapKey/unwrapKey), A256GCMKW (encrypt/decrypt), ECDH-ES (deriveBits).
+        let kw_bad_ops: Key = kw_key.clone()
+        kw_bad_ops.key_ops = .Some(["encrypt"])
+        reg_assert_err(
+            try compact_encrypt(pt.view_of(), jt_jwe_hdr("A256KW", "A256GCM"), kw_bad_ops, EncryptOptions.default()),
+            .JweInvalid,
+        )
+        let gcmkw_bad_ops: Key = kw_key.clone()
+        gcmkw_bad_ops.key_ops = .Some(["wrapKey"])
+        reg_assert_err(
+            try compact_encrypt(pt.view_of(), jt_jwe_hdr("A256GCMKW", "A256GCM"), gcmkw_bad_ops, EncryptOptions.default()),
+            .JweInvalid,
+        )
+        let p256_kp: KeyPair = generate_key_pair(
+            "ECDH-ES",
+            GenerateKeyPairOptions { modulus_length: 2048u64, crv: .Some("P-256") },
+        )?
+        let ecdh_tok: str = compact_encrypt(
+            pt.view_of(),
+            jt_jwe_hdr("ECDH-ES", "A256GCM"),
+            p256_kp.public_key,
+            EncryptOptions.default(),
+        )?
+        let ecdh_bad_ops: Key = p256_kp.private_key.clone()
+        ecdh_bad_ops.key_ops = .Some(["unwrapKey"])
+        reg_assert_err(try compact_decrypt(ecdh_tok.clone(), ecdh_bad_ops, DecryptOptions.default()), .JweInvalid)
+        let ecdh_good_ops: Key = p256_kp.private_key
+        ecdh_good_ops.key_ops = .Some(["deriveBits"])
+        assert ct_eq_bytes(compact_decrypt(ecdh_tok, ecdh_good_ops, DecryptOptions.default())?.plaintext.view_of(), pt.view_of())
+
+        // 6. general_encrypt 2-pass order: multi-recipient dir + unsupported alg -> JweInvalid before NotSupported.
+        let order_prot: JweHeader = JweHeader.new()
+        order_prot.enc = .Some("A256GCM")
+        reg_assert_err(
+            try general_encrypt(
+                pt.view_of(),
+                .Some(order_prot),
+                .None,
+                .None,
+                [
+                    GeneralEncryptRecipient { header: .Some(JweHeader { alg: .Some("NO_SUCH_ALG"), ..JweHeader.new() }), key: kw_key, crit: Vec.new<str>() },
+                    GeneralEncryptRecipient { header: .Some(JweHeader { alg: .Some("dir"), ..JweHeader.new() }), key: dir_key, crit: Vec.new<str>() },
+                ],
+                EncryptOptions.default(),
+            ),
+            .JweInvalid,
+        )
+    }
+}
+
+test "regression_v040_deflate_single_symbol_dynamic_trees" {
+    // 1. Valid RFC 1951 dynamic block with 1-symbol LIT (EOB=256) and 1-symbol DIST -> "".
+    let single_lit_dist: Vec<u8> = reg_hex("05c081000000000090ff6b00")?
+    assert inflate_raw(single_lit_dist.view_of(), 64u64)?.len() == 0u64
+
+    // 2. Valid RFC 1951 dynamic block with 1-symbol DIST (dist=1) RLE -> "AAAA".
+    let single_dist_rle: Vec<u8> = reg_hex("0dc081000000008020b6fca53e0b")?
+    let out: Vec<u8> = inflate_raw(single_dist_rle.view_of(), 64u64)?
+    assert ct_eq_bytes(out.view_of(), std.bytes.of_str("AAAA").view_of())
+
+    // 3. Invalid 1-symbol CLEN tree (only symbol 18 has len 1) still fails closed.
+    let bad_clen: Vec<u8> = reg_hex("050080c05f1b")?
+    reg_assert_err(try inflate_raw(bad_clen.view_of(), 64u64), .JweInvalid)
+}
+
+test "regression_v040_jwt_bom_typ_duration_options_and_replicated_headers" {
+    // 1. Exact IEEE 754 parse_duration_seconds edge cases (matching panva/jose secs.ts sign * Math.round(val * mult)).
+    assert parse_duration_seconds("0.49999999999999994s")? == 0
+    assert parse_duration_seconds("0.5s")? == 1
+    assert parse_duration_seconds("-0.5s")? == -1
+    assert parse_duration_seconds("4503599627370497.0s")? == 4_503_599_627_370_497
+    assert parse_duration_seconds("-4503599627370497.0s")? == -4_503_599_627_370_497
+
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let key: Key = reg_sym_key(std.bytes.of_str("0123456789abcdef0123456789abcdef").view_of())
+
+        // 2. Leading UTF-8 BOM stripped in decode_jwt and jwt_verify.
+        let bom_payload: Vec<u8> = Vec.new<u8>()
+        bom_payload.push(0xefu8)
+        bom_payload.push(0xbbu8)
+        bom_payload.push(0xbfu8)
+        bom_payload.push_bytes(std.bytes.of_str("{\"sub\":\"bom-user\"}").view_of())
+        let bom_tok: str = compact_sign(
+            bom_payload.view_of(),
+            JwsHeader.with_alg("HS256"),
+            key.clone(),
+            SignOptions.default(),
+        )?
+        assert decode_jwt(bom_tok.clone())?.get_view("sub").get()?.as_str_view() == .Some("bom-user")
+        let bom_vr: JwtVerifyResult = jwt_verify(bom_tok, key.clone(), JwtVerifyOptions.default())?
+        assert bom_vr.payload.get_view("sub").get()?.as_str_view() == .Some("bom-user")
+
+        // 3. Unicode typ case-folding & non-string typ behavior.
+        let uni_hdr: JwsHeader = JwsHeader.with_alg("HS256")
+        uni_hdr.typ = .Some("application/x-É")
+        let sb: SignJwt = SignJwt.new()
+        sb.set_protected_header(uni_hdr)
+        sb.set_subject("uni")
+        let uni_tok: str = sb.sign(key.clone())?
+        let uni_opts: JwtVerifyOptions = JwtVerifyOptions.default()
+        uni_opts.claims.typ = .Some("x-é")
+        let uni_vr: JwtVerifyResult = jwt_verify(uni_tok, key.clone(), uni_opts)?
+        assert uni_vr.payload.get_view("sub").get()?.as_str_view() == .Some("uni")
+
+        let nonstr_typ_prot: str = b64url_encode(std.bytes.of_str("{\"alg\":\"HS256\",\"typ\":123}").view_of())
+        let sub_pay_b64: str = b64url_encode(std.bytes.of_str("{\"sub\":\"t\"}").view_of())
+        let ns_si: str = "${nonstr_typ_prot}.${sub_pay_b64}"
+        let ns_sig: Vec<u8> = JoseCrypto.hmac(
+            .Sha256,
+            std.bytes.of_str("0123456789abcdef0123456789abcdef").view_of(),
+            std.bytes.of_str(ns_si).view_of(),
+        )?
+        let ns_tok: str = "${ns_si}.${b64url_encode(ns_sig.view_of())}"
+        let _ = jwt_verify(ns_tok.clone(), key.clone(), JwtVerifyOptions.default())?
+        let want_typ: JwtVerifyOptions = JwtVerifyOptions.default()
+        want_typ.claims.typ = .Some("JWT")
+        match try jwt_verify(ns_tok, key.clone(), want_typ) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.code == .JwtClaimValidationFailed
+                assert e.claim == .Some("typ")
+            },
+        }
+
+        // 4. SignJwt / EncryptJwt missing header & sign_with_options / encrypt_with_options & crit-before-b64.
+        reg_assert_err(try SignJwt.new().sign(key.clone()), .JwsInvalid)
+        reg_assert_err(try EncryptJwt.new().encrypt(key.clone()), .JweInvalid)
+
+        let bad_b64_crit: JwsHeader = JwsHeader.with_alg("HS256")
+        bad_b64_crit.b64 = .Some(false)
+        bad_b64_crit.crit = .Some(["b64", "x-unrec"])
+        bad_b64_crit.extra.insert_str_view("x-unrec", std.json.Value.from_i64(1))
+        let sb_crit: SignJwt = SignJwt.new()
+        sb_crit.set_protected_header(bad_b64_crit)
+        reg_assert_err(try sb_crit.sign(key.clone()), .NotSupported)
+
+        let ok_crit_hdr: JwsHeader = JwsHeader.with_alg("HS256")
+        ok_crit_hdr.crit = .Some(["x-c"])
+        ok_crit_hdr.extra.insert_str_view("x-c", std.json.Value.from_i64(7))
+        let sb_opt: SignJwt = SignJwt.new()
+        sb_opt.set_protected_header(ok_crit_hdr)
+        sb_opt.set_subject("crit-ok")
+        let s_opts: SignOptions = SignOptions.default()
+        s_opts.crit.push("x-c")
+        let crit_tok: str = sb_opt.sign_with_options(key.clone(), s_opts)?
+        let v_opts: JwtVerifyOptions = JwtVerifyOptions.default()
+        v_opts.verify.crit.push("x-c")
+        assert jwt_verify(crit_tok, key.clone(), v_opts)?.payload.get_view("sub").get()?.as_str_view() == .Some("crit-ok")
+
+        // 5. EncryptJwt clears stale replicated iss/sub/aud when claim omitted & encrypt_with_options.
+        let enc_hdr: JweHeader = jt_jwe_hdr("dir", "A256GCM")
+        enc_hdr.crit = .Some(["x-ec"])
+        enc_hdr.extra.insert_str_view("x-ec", std.json.Value.Bool { value: true })
+        enc_hdr.extra.insert_str_view("iss", std.json.Value.Str { value: "stale-iss" })
+        let eb: EncryptJwt = EncryptJwt.new()
+        eb.set_protected_header(enc_hdr)
+        eb.set_subject("fresh-sub")
+        eb.replicate_issuer_as_header()
+        eb.replicate_subject_as_header()
+        let e_opts: EncryptOptions = EncryptOptions.default()
+        e_opts.crit.push("x-ec")
+        let enc_tok: str = eb.encrypt_with_options(key.clone(), e_opts)?
+        let d_opts: JwtDecryptOptions = JwtDecryptOptions.default()
+        d_opts.decrypt.crit.push("x-ec")
+        let dr: JwtDecryptResult = jwt_decrypt(enc_tok, key.clone(), d_opts)?
+        assert dr.protected_header.extra.get_view("iss").is_none()
+        assert dr.protected_header.extra.get_view("sub").get()?.as_str_view() == .Some("fresh-sub")
+
+        // Mismatched replicated header iss (non-replicated stale header vs missing claim) fails claim validation.
+        let bad_rep_hdr: JweHeader = jt_jwe_hdr("dir", "A256GCM")
+        bad_rep_hdr.extra.insert_str_view("iss", std.json.Value.Str { value: "stale-iss" })
+        let eb_bad: EncryptJwt = EncryptJwt.new()
+        eb_bad.set_protected_header(bad_rep_hdr)
+        eb_bad.set_subject("fresh-sub")
+        let bad_rep_tok: str = eb_bad.encrypt(key.clone())?
+        reg_assert_err(try jwt_decrypt(bad_rep_tok, key.clone(), JwtDecryptOptions.default()), .JwtClaimValidationFailed)
+
+        // 6. UnsecuredJwt.decode tolerates duplicate crit and non-bool b64 without crit.
+        let uns_hdr: str = b64url_encode(
+            std.bytes.of_str("{\"alg\":\"none\",\"b64\":\"ignored\"}").view_of(),
+        )
+        let uns_pay: str = b64url_encode(std.bytes.of_str("{\"sub\":\"u\"}").view_of())
+        let uns_res: UnsecuredJwtResult = UnsecuredJwt.decode("${uns_hdr}.${uns_pay}.", JwtClaimOptions.default())?
+        assert uns_res.payload.get_view("sub").get()?.as_str_view() == .Some("u")
+    }
+}
+
+test "regression_v040_keys_pkcs8_v2_pss_salt_non_crt_rsa_empty_oct_and_pure_crypto" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        // 1. Empty oct JWK (k: "") imports, exports, and computes RFC 7638 thumbprints.
+        let empty_oct_json: str = "{\"kty\":\"oct\",\"k\":\"\"}"
+        let empty_oct: Key = import_jwk(empty_oct_json, .None)?
+        match empty_oct.material {
+            .Symmetric { bytes } => assert bytes.len() == 0u64,
+            _ => assert false,
+        }
+        assert calculate_jwk_thumbprint(empty_oct_json, .Sha256)? ==
+            calculate_jwk_thumbprint(export_jwk(empty_oct)?, .Sha256)?
+
+        // 2. Symmetric alg rejected upfront on import_spki / import_pkcs8 / import_x509.
+        let ec_kp: KeyPair = generate_key_pair(
+            "ES256",
+            GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None },
+        )?
+        let ec_spki: str = export_spki(ec_kp.public_key.clone())?
+        let ec_pkcs8: str = export_pkcs8(ec_kp.private_key.clone())?
+        reg_assert_err(try import_spki(ec_spki.clone(), "HS256"), .NotSupported)
+        reg_assert_err(try import_pkcs8(ec_pkcs8.clone(), "A256GCM"), .NotSupported)
+        reg_assert_err(try import_x509(KT_RSA_CERT_PEM, "dir"), .NotSupported)
+
+        // 3. RFC 5958 PKCS#8 v2 (version == 1) with matching & mismatched [1] publicKey + v1 rejection.
+        let v2_cases: [(str, GenerateKeyPairOptions)] = [
+            ("Ed25519", GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None }),
+            ("X25519", GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None }),
+            ("ES256", GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None }),
+            ("ML-DSA-44", GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None }),
+        ]
+        let ci: u64 = 0u64
+        while ci < v2_cases.len() {
+            let (alg, gopts) = v2_cases[ci]
+            let kp: KeyPair = generate_key_pair(alg, gopts)?
+            let v1_pem: str = export_pkcs8(kp.private_key.clone())?
+            let pub_raw: Vec<u8> = reg_extract_spki_pub_bytes(export_spki(kp.public_key.clone())?)?
+            let expected_tp: str = calculate_jwk_thumbprint(export_jwk(kp.public_key)?, .Sha256)?
+
+            // v2 with [1] publicKey (no [0] attrs) -> succeeds!
+            let v2_ok: str = reg_build_pkcs8_v2_pem(v1_pem.clone(), 1u8, false, .Some(pub_raw.view_of()))?
+            let imp_v2: Key = import_pkcs8(v2_ok, alg)?
+            assert calculate_jwk_thumbprint(export_jwk(imp_v2)?, .Sha256)? == expected_tp
+
+            // v2 with [0] attrs + [1] publicKey -> succeeds!
+            let v2_attrs: str = reg_build_pkcs8_v2_pem(v1_pem.clone(), 1u8, true, .Some(pub_raw.view_of()))?
+            let imp_v2a: Key = import_pkcs8(v2_attrs, alg)?
+            assert calculate_jwk_thumbprint(export_jwk(imp_v2a)?, .Sha256)? == expected_tp
+
+            // v2 with mismatched [1] publicKey -> JwkInvalid!
+            let bad_pub: Vec<u8> = pub_raw.clone()
+            bad_pub[bad_pub.len() - 1u64] = bad_pub[bad_pub.len() - 1u64] ^ 0x01u8
+            let v2_bad: str = reg_build_pkcs8_v2_pem(v1_pem.clone(), 1u8, false, .Some(bad_pub.view_of()))?
+            reg_assert_err(try import_pkcs8(v2_bad, alg), .JwkInvalid)
+
+            // v1 (version == 0) with [1] publicKey -> JwkInvalid!
+            let v1_bad: str = reg_build_pkcs8_v2_pem(v1_pem, 0u8, false, .Some(pub_raw.view_of()))?
+            reg_assert_err(try import_pkcs8(v1_bad, alg), .JwkInvalid)
+            ci += 1u64
+        }
+
+        // 4. RFC 4055 RSASSA-PSS SPKI omitting [2] saltLength MUST fail with JwkInvalid.
+        let h_in: Vec<u8> = Vec.new<u8>()
+        der_write_oid(mut h_in, OID_SHA256)
+        der_write_null(mut h_in)
+        let h_seq: Vec<u8> = Vec.new<u8>()
+        der_write_seq(mut h_seq, h_in.view_of())
+        let mgf_in: Vec<u8> = Vec.new<u8>()
+        der_write_oid(mut mgf_in, OID_MGF1)
+        mgf_in.push_bytes(h_seq.view_of())
+        let mgf_seq: Vec<u8> = Vec.new<u8>()
+        der_write_seq(mut mgf_seq, mgf_in.view_of())
+        let no_salt_params: Vec<u8> = Vec.new<u8>()
+        der_write_tlv(mut no_salt_params, 0xa0u8, h_seq.view_of())
+        der_write_tlv(mut no_salt_params, 0xa1u8, mgf_seq.view_of())
+        let no_salt_pem: str = kt_build_pss_spki_pem(KT_RSA_SPKI_PEM, no_salt_params.view_of(), true)?
+        reg_assert_err(try import_spki(no_salt_pem, "PS256"), .JwkInvalid)
+
+        // 5. Non-CRT RSA (n, e, d): valid signs/verifies, bad d rejected, oth rejected, ext: false blocks export,
+        //    conflicting crv rejected, leading blank line before PEM rejected.
+        let rsa_kp: KeyPair = generate_key_pair(
+            "RS256",
+            GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None },
+        )?
+        let rsa_priv_val: std.json.Value = json_parse_object_strict(export_jwk(rsa_kp.private_key.clone())?, MAX_HEADER_BYTES)?
+        let rn: str = rsa_priv_val.get_view("n").get()?.as_str_view().get()?.to_owned()
+        let re: str = rsa_priv_val.get_view("e").get()?.as_str_view().get()?.to_owned()
+        let rd: str = rsa_priv_val.get_view("d").get()?.as_str_view().get()?.to_owned()
+        let non_crt_json: str = "{\"kty\":\"RSA\",\"n\":\"${rn}\",\"e\":\"${re}\",\"d\":\"${rd}\"}"
+        let non_crt_key: Key = import_jwk(non_crt_json, .Some("RS256"))?
+        let sig_tok: str = compact_sign(
+            std.bytes.of_str("non-crt-unit").view_of(),
+            JwsHeader.with_alg("RS256"),
+            non_crt_key,
+            SignOptions.default(),
+        )?
+        assert ct_eq_bytes(
+            compact_verify(sig_tok, rsa_kp.public_key.clone(), VerifyOptions.default())?.payload.view_of(),
+            std.bytes.of_str("non-crt-unit").view_of(),
+        )
+
+        let bad_d_bytes: Vec<u8> = b64url_decode(rd.clone())?
+        bad_d_bytes[bad_d_bytes.len() - 1u64] = bad_d_bytes[bad_d_bytes.len() - 1u64] ^ 0x02u8
+        let bad_d_json: str = "{\"kty\":\"RSA\",\"n\":\"${rn}\",\"e\":\"${re}\",\"d\":\"${b64url_encode(bad_d_bytes.view_of())}\"}"
+        reg_assert_err(try import_jwk(bad_d_json, .Some("RS256")), .JwkInvalid)
+
+        let oth_json: str = "{\"kty\":\"RSA\",\"n\":\"${rn}\",\"e\":\"${re}\",\"d\":\"${rd}\",\"oth\":[{\"r\":\"AQAB\",\"d\":\"AQAB\",\"t\":\"AQAB\"}]}"
+        reg_assert_err(try import_jwk(oth_json, .Some("RS256")), .NotSupported)
+
+        let non_ext: Key = ec_kp.public_key.clone()
+        non_ext.ext = .Some(false)
+        reg_assert_err(try export_jwk(non_ext.clone()), .JwkInvalid)
+        reg_assert_err(try export_spki(non_ext), .JwkInvalid)
+        let non_ext_priv: Key = ec_kp.private_key
+        non_ext_priv.ext = .Some(false)
+        reg_assert_err(try export_pkcs8(non_ext_priv), .JwkInvalid)
+
+        reg_assert_err(
+            try generate_key_pair("ES256", GenerateKeyPairOptions { modulus_length: 2048u64, crv: .Some("P-384") }),
+            .NotSupported,
+        )
+        reg_assert_err(try import_spki("\n${ec_spki}", "ES256"), .JwkInvalid)
+
+        // 6. PureCrypto PBKDF2 > INT_MAX & partial CRT rejection.
+        let pw: Vec<u8> = std.bytes.of_str("pw")
+        let salt: Vec<u8> = std.bytes.of_str("01234567")
+        reg_assert_err(
+            try JoseCrypto.pbkdf2(.Sha256, pw.view_of(), salt.view_of(), 2_147_483_648u32, 16u64),
+            .JweInvalid,
+        )
+        match rsa_kp.private_key.material {
+            .RsaPrivate { key: raw } => {
+                let partial: RsaRawPrivate = RsaRawPrivate {
+                    n: raw.n.clone(),
+                    e: raw.e.clone(),
+                    d: raw.d.clone(),
+                    p: raw.p.clone(),
+                    q: .None,
+                    dp: .None,
+                    dq: .None,
+                    qi: .None,
+                }
+                reg_assert_err(
+                    try JoseCrypto.rsa_sign_pkcs1(partial, .Sha256, pw.view_of()),
+                    .JwkInvalid,
+                )
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "regression_v040_jwks_kid_invalid_precheck_embedded_and_general_remote_dos_cap" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let ec_kp: KeyPair = generate_key_pair(
+            "ES256",
+            GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None },
+        )?
+        let rsa_kp: KeyPair = generate_key_pair(
+            "RSA-OAEP-256",
+            GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None },
+        )?
+        let ec_pub_jwk: str = export_jwk(ec_kp.public_key.clone())?
+        let rsa_priv_jwk: str = export_jwk(rsa_kp.private_key.clone())?
+        let jwks_json: str = "{\"keys\":[${ec_pub_jwk},${rsa_priv_jwk}]}"
+        let local: LocalJwkSet = create_local_jwk_set(jwks_json.clone())?
+
+        // 1. Security review Medium #2 regression: non-string kid (123 / null) matches ZERO keys!
+        let bad_kid_jws_hdr: JwsHeader = jws_header_from_json("{\"alg\":\"ES256\",\"kid\":123}")?
+        let jose_hdr_bad_kid: JoseHeader = JoseHeader.from_jws(bad_kid_jws_hdr)
+        assert jose_hdr_bad_kid.kid_invalid
+        reg_assert_err(try local.get_key(jose_hdr_bad_kid), .JwksNoMatchingKey)
+
+        let null_kid_jwe_hdr: JweHeader = jwe_header_from_json("{\"alg\":\"RSA-OAEP-256\",\"enc\":\"A256GCM\",\"kid\":null}")?
+        let jose_hdr_null_kid: JoseHeader = JoseHeader.from_jwe(null_kid_jwe_hdr)
+        assert jose_hdr_null_kid.kid_invalid
+        reg_assert_err(try local.get_key(jose_hdr_null_kid), .JwksNoMatchingKey)
+
+        // 2. Non-string use/alg/crv in JWKS fail matching.
+        let ec_obj: std.json.Value = json_parse_object_strict(ec_pub_jwk.clone(), MAX_HEADER_BYTES)?
+        let ex: str = ec_obj.get_view("x").get()?.as_str_view().get()?.to_owned()
+        let ey: str = ec_obj.get_view("y").get()?.as_str_view().get()?.to_owned()
+        let weird_jwks: LocalJwkSet = create_local_jwk_set(
+            "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"${ex}\",\"y\":\"${ey}\",\"kid\":\"u0\",\"use\":0},{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"${ex}\",\"y\":\"${ey}\",\"kid\":\"a0\",\"alg\":0}]}",
+        )?
+        let q_u0: JoseHeader = JoseHeader.new()
+        q_u0.alg = .Some("ES256")
+        q_u0.kid = .Some("u0")
+        reg_assert_err(try weird_jwks.get_key(q_u0), .JwksNoMatchingKey)
+        let q_a0: JoseHeader = JoseHeader.new()
+        q_a0.alg = .Some("ES256")
+        q_a0.kid = .Some("a0")
+        reg_assert_err(try weird_jwks.get_key(q_a0), .JwksNoMatchingKey)
+
+        // 3. EmbeddedJWK: mismatched kty (oct/RSA with ES256) -> NotSupported; key_ops: ["sign"] -> JwsInvalid.
+        let oct_hdr: JwsHeader = JwsHeader.with_alg("ES256")
+        oct_hdr.jwk = .Some("{\"kty\":\"oct\",\"k\":\"AQIDBA\"}")
+        let oct_emb: str = compact_sign(
+            std.bytes.of_str("emb").view_of(),
+            oct_hdr,
+            ec_kp.private_key.clone(),
+            SignOptions.default(),
+        )?
+        reg_assert_err(try compact_verify_embedded(oct_emb, VerifyOptions.default()), .NotSupported)
+
+        let sign_only_hdr: JwsHeader = JwsHeader.with_alg("ES256")
+        sign_only_hdr.jwk = .Some(
+            "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"${ex}\",\"y\":\"${ey}\",\"key_ops\":[\"sign\"]}",
+        )
+        let sign_only_emb: str = compact_sign(
+            std.bytes.of_str("emb").view_of(),
+            sign_only_hdr,
+            ec_kp.private_key.clone(),
+            SignOptions.default(),
+        )?
+        reg_assert_err(try compact_verify_embedded(sign_only_emb, VerifyOptions.default()), .JwsInvalid)
+
+        // 4. Pre-resolver policy validation triggers ZERO fetches, plus RemoteJwkSet reload error codes & quoted max-age.
+        let mock_state: std.sync.Shared<std.sync.Mutex<RegMockState>> =
+            std.sync.Shared.new_mutex<RegMockState>(RegMockState {
+                calls: 0u64,
+                status: 500u16,
+                body: "internal error",
+                cache_control: .None,
+            })
+        defer std.sync.Shared.release_mutex<RegMockState>(move mock_state)
+        provide { RegMockFetcher(mock_state) } {
+            let r_pre: RemoteJwkSet = create_remote_jwk_set("https://jwks.test/keys", RemoteJwkSetOptions.default())
+            let valid_tok: str = compact_sign(
+                std.bytes.of_str("{\"sub\":\"ok\"}").view_of(),
+                JwsHeader.with_alg("ES256"),
+                ec_kp.private_key.clone(),
+                SignOptions.default(),
+            )?
+            let disallow: JwtVerifyOptions = JwtVerifyOptions.default()
+            disallow.verify.algorithms = .Some(["RS256"])
+            reg_assert_err(try jwt_verify_remote(valid_tok, mut r_pre, disallow), .AlgNotAllowed)
+            assert mock_state.with_mutex(|mut s: RegMockState| -> u64 { s.calls }) == 0u64
+
+            // Non-200 -> Generic; invalid JSON -> Generic; valid non-JWKS JSON -> JwksInvalid; quoted max-age -> fresh!
+            reg_assert_err(try r_pre.reload(), .Generic)
+            mock_state.with_mutex(|mut s: RegMockState| {
+                s.status = 200u16
+                s.body = "{not-json"
+            })
+            reg_assert_err(try r_pre.reload(), .Generic)
+            mock_state.with_mutex(|mut s: RegMockState| {
+                s.body = "{\"hello\":1}"
+            })
+            reg_assert_err(try r_pre.reload(), .JwksInvalid)
+            mock_state.with_mutex(|mut s: RegMockState| {
+                s.body = jwks_json.clone()
+                s.cache_control = .Some("max-age=\"60\"")
+            })
+            r_pre.reload()?
+            assert r_pre.fresh()
+
+            // 5. Security review Medium #1 regression:
+            //    general_verify_remote & general_decrypt_remote on COLD cache + failing fetcher (HTTP 500)
+            //    across 5 signatures/recipients MUST perform AT MOST 1 HTTP fetch!
+            mock_state.with_mutex(|mut s: RegMockState| {
+                s.calls = 0u64
+                s.status = 500u16
+                s.body = "down"
+                s.cache_control = .None
+            })
+            let zero_cd: RemoteJwkSetOptions = RemoteJwkSetOptions.default()
+            zero_cd.cooldown_duration_ms = 0u64
+            let r_cold_jws: RemoteJwkSet = create_remote_jwk_set("https://jwks.test/500", zero_cd.clone())
+            let five_sigs: Vec<GeneralJwsSignature> = Vec.new<GeneralJwsSignature>()
+            let si: u64 = 0u64
+            while si < 5u64 {
+                five_sigs.push(GeneralJwsSignature {
+                    protected: .Some(b64url_encode(std.bytes.of_str("{\"alg\":\"ES256\",\"kid\":\"k${si}\"}").view_of())),
+                    header: .None,
+                    signature: "AAAA",
+                })
+                si += 1u64
+            }
+            let gen_jws: GeneralJws = GeneralJws {
+                payload: b64url_encode(std.bytes.of_str("x").view_of()),
+                signatures: five_sigs,
+            }
+            reg_assert_err(
+                try general_verify_remote(gen_jws, mut r_cold_jws, VerifyOptions.default()),
+                .JwsSignatureVerificationFailed,
+            )
+            assert mock_state.with_mutex(|mut s: RegMockState| -> u64 { s.calls }) == 1u64
+
+            mock_state.with_mutex(|mut s: RegMockState| { s.calls = 0u64 })
+            let r_cold_jwe: RemoteJwkSet = create_remote_jwk_set("https://jwks.test/500", zero_cd)
+            let five_recips: Vec<GeneralJweRecipient> = Vec.new<GeneralJweRecipient>()
+            let ri: u64 = 0u64
+            while ri < 5u64 {
+                let rh: JweHeader = JweHeader.new()
+                rh.alg = .Some("RSA-OAEP-256")
+                rh.kid = .Some("r${ri}")
+                five_recips.push(GeneralJweRecipient {
+                    header: .Some(rh),
+                    encrypted_key: .Some("AAAA"),
+                })
+                ri += 1u64
+            }
+            let gen_jwe: GeneralJwe = GeneralJwe {
+                protected: .Some(b64url_encode(std.bytes.of_str("{\"enc\":\"A256GCM\"}").view_of())),
+                unprotected: .None,
+                iv: .Some("AAAAAAAAAAAAAAAA"),
+                aad: .None,
+                ciphertext: "AAAA",
+                tag: .Some("AAAAAAAAAAAAAAAAAAAAAA"),
+                recipients: five_recips,
+            }
+            reg_assert_err(
+                try general_decrypt_remote(gen_jwe, mut r_cold_jwe, DecryptOptions.default()),
+                .JweDecryptionFailed,
+            )
+            assert mock_state.with_mutex(|mut s: RegMockState| -> u64 { s.calls }) == 1u64
+        }
+    }
+}

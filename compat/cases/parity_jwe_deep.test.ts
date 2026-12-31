@@ -372,6 +372,37 @@ describe("Deep 1:1 JWE parity suite (bloody-jose <-> jose@6.3.1)", () => {
     );
     expect(peBadZip).toBe(jeBadZip);
     expect(peBadZip).toBe("ERR_JOSE_NOT_SUPPORTED");
+
+    // 4. 1-symbol dynamic DEFLATE LIT/DIST trees & invalid 1-symbol CLEN tree inside zip: "DEF" JWEs
+    const dynVectors: Array<{ label: string; hex: string; expected: string | null }> = [
+      { label: "1-symbol LIT + 1-symbol DIST empty", hex: "05c081000000000090ff6b00", expected: "" },
+      { label: "1-symbol DIST RLE AAAA", hex: "0dc081000000008020b6fca53e0b", expected: "AAAA" },
+      { label: "invalid 1-symbol CLEN", hex: "050080c05f1b", expected: null },
+    ];
+    for (const vec of dynVectors) {
+      const ivDyn = randomBytes(12);
+      const cDyn = createCipheriv("aes-256-gcm", rawKey, ivDyn);
+      cDyn.setAAD(Buffer.from(hdrB64, "ascii"));
+      const ctDyn = Buffer.concat([cDyn.update(Buffer.from(vec.hex, "hex")), cDyn.final()]);
+      const tagDyn = cDyn.getAuthTag();
+      const dynTok = `${hdrB64}..${ivDyn.toString("base64url")}.${ctDyn.toString("base64url")}.${tagDyn.toString("base64url")}`;
+      if (vec.expected !== null) {
+        const jDyn = await jose.compactDecrypt(dynTok, dk.joseKey);
+        const pDyn = await probe.call<{ plaintextB64: string }>("jwe_compact_decrypt", {
+          jwe: dynTok,
+          keyJwk: dk.jwkJson,
+        });
+        expect(Buffer.from(jDyn.plaintext).toString("utf8"), vec.label).toBe(vec.expected);
+        expect(Buffer.from(pDyn.plaintextB64, "base64url").toString("utf8"), vec.label).toBe(vec.expected);
+      } else {
+        const jeDyn = await expectJoseErr(() => jose.compactDecrypt(dynTok, dk.joseKey));
+        const peDyn = await expectProbeErr(() =>
+          probe.call("jwe_compact_decrypt", { jwe: dynTok, keyJwk: dk.jwkJson }),
+        );
+        expect(peDyn, vec.label).toBe(jeDyn);
+        expect(peDyn, vec.label).toBe("ERR_JWE_INVALID");
+      }
+    }
   });
 
   test("PBES2 empty password '', JSON float/sci p2c (1e3 / 2048.0), and disjoint p2s/p2c collisions", async () => {
