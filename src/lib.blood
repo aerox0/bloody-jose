@@ -1,0 +1,4 @@
+namespace bloody_jose
+
+/// Semantic version of the `bloody_jose` library package.
+pub const VERSION: str = "0.1.0"

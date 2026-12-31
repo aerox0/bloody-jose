@@ -1,0 +1,10 @@
+Package {
+    name: "bloody_jose"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Random]
+    test_caps: [.Stdio]
+    deps: [
+        Dep { name: "crypto", source: .Blood }
+    ]
+}
