@@ -2,11 +2,11 @@
 
 A [Blood](https://github.com/anomalyco/blood) `0.0.28` JOSE library (`RFC 7515`–`7519`, `RFC 7638`, `RFC 7797`, `RFC 8037`, `RFC 9278`, `RFC 9864`) wire-compatible with [**`panva/jose`**](https://github.com/panva/jose) (`v6.3.1`).
 
-Bloody JOSE ships as a **root-package workspace** with two independently installable packages (and an optional companion repository for HTTP JWKS):
+**`bloody_jose`** (`aerox0/bloody-jose` root) is **100% pure Blood, zero FFI, zero `http`/`tls` dependencies**, requiring only `caps: [.Clock, .Random]` and zero transitive `Grant` entries. It implements the complete classic JWS, JWE, JWT, JWK, JWKS, PEM/DER/X.509, DEFLATE, and error surface over a swappable `JoseCrypto` DI service (`PureCrypto` included, or plug in Blood's built-in `crypto.awslc`), alongside two optional companion repositories installed directly from their root URLs:
 
-- **`bloody_jose` (repo root):** 100% pure Blood, zero FFI, zero `http`/`tls` dependencies, only `caps: [.Clock, .Random]`, and zero transitive `Grant` entries. Implements the complete classic JWS, JWE, JWT, JWK, JWKS, PEM/DER/X.509, DEFLATE, and error surface over a swappable `JoseCrypto` DI service.
-- **`bloody_jose_awslc` (`awslc/`):** Optional native AWS-LC `JoseCrypto` provider (`allow_ffi: true`) linking Blood `0.0.28`'s exact pinned `anomalyco/awslc` (`v5.19.0-1`) static archives through a narrow stateless C11 shim (`jose_shim.c`, 22 `blood_jose_*` symbols, zero `std.Unsafe`).
-- **`bloody_jose_http` (companion repo [`aerox0/bloody-jose-http`](https://github.com/aerox0/bloody-jose-http)):** Optional pure-Blood `http.Client`-backed `JwksFetcher` layer for `create_remote_jwk_set` (HTTPS-only by default; works with `tls.awslc` or `tls.Unaudited`).
+- **`bloody_jose` (`aerox0/bloody-jose`, this repository):** 100% pure-Blood core with `PureCrypto` (`caps: [.Clock, .Random]`, `allow_ffi: false`).
+- **`bloody_jose_awslc` ([`aerox0/bloody-jose-awslc`](https://github.com/aerox0/bloody-jose-awslc)):** Optional native AWS-LC `JoseCrypto` provider (`allow_ffi: true`) linking Blood `0.0.28`'s exact pinned `anomalyco/awslc` (`v5.19.0-1`) static archives across RSA, EC, X25519, AES-CBC, AES-KW, AES-GCM, HMAC, and Ed25519 (`22 blood_jose_*` C11 symbols, zero `std.Unsafe`).
+- **`bloody_jose_http` ([`aerox0/bloody-jose-http`](https://github.com/aerox0/bloody-jose-http)):** Optional pure-Blood `http.Client`-backed `JwksFetcher` layer for `create_remote_jwk_set` (HTTPS-only by default; works with `tls.awslc` or `tls.Unaudited`).
 
 > **Credit & Attribution:** Bloody JOSE is a Blood-language implementation aligned with and differentially tested against [**`panva/jose`**](https://github.com/panva/jose) (`v6.3.1`) by Filip Skokan and contributors (MIT License).
 
@@ -36,15 +36,38 @@ Bloody JOSE ships as a **root-package workspace** with two independently install
 
 ## Packages & Installation
 
-Blood uses Git-based package management targeting **Blood `0.0.28`**. The root `package.lock` locks only `crypto` (100% FFI-free, zero `http`/`tls`). Install `bloody_jose` directly from the repo root with no `--path` flag:
+Blood uses Git-based package management targeting **Blood `0.0.28`**. The root `package.lock` locks only `crypto` (100% FFI-free, zero `http`/`tls`). All 3 repositories install directly from their root URLs with **zero `--path` flags**:
 
-### Core (offline, zero `http`/`tls`/`ffi`, zero `Grant` entries)
+### Core (offline, 100% pure Blood, zero `http`/`tls`/`ffi`, zero `Grant` entries)
 
 ```sh
 blood pkg add github:aerox0/bloody-jose@v0.1.0 --name bloody_jose --caps Clock,Random
 ```
 
-### Remote HTTP JWKS (optional companion repo)
+### Built-in Blood AWS-LC (`crypto.awslc` — zero extra repo needed)
+
+Accelerate HMAC, PBKDF2-SHA-256, Ed25519, and AES-128/256-GCM with Blood's built-in `crypto.awslc`:
+
+```sh
+blood pkg add github:aerox0/bloody-jose@v0.1.0 --name bloody_jose --caps Clock,Random
+blood pkg add crypto
+blood pkg add crypto.awslc --allow-ffi
+```
+
+### Full AWS-LC across RSA / EC / X25519 / AES-CBC / KW (optional companion repo)
+
+```sh
+blood pkg add github:aerox0/bloody-jose-awslc@v0.1.0 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
+```
+
+Install `bloody_jose` alongside `bloody_jose_awslc` when importing `bloody_jose.*` directly:
+
+```sh
+blood pkg add github:aerox0/bloody-jose@v0.1.0 --name bloody_jose --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose-awslc@v0.1.0 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
+```
+
+### HTTP Remote JWKS Fetcher (optional companion repo)
 
 ```sh
 blood pkg add github:aerox0/bloody-jose-http@v0.1.0 --name bloody_jose_http --caps Clock,Fs,Net,Process,Random,Scheduler
@@ -61,26 +84,13 @@ grants: [
 ]
 ```
 
-### AWS-LC Native Acceleration (optional, `--allow-ffi`)
-
-```sh
-blood pkg add github:aerox0/bloody-jose@v0.1.0 --path awslc --name bloody_jose_awslc --allow-ffi --caps Clock,Random
-```
-
-Install `bloody_jose` alongside `awslc` when importing `bloody_jose.*` directly:
-
-```sh
-blood pkg add github:aerox0/bloody-jose@v0.1.0 --name bloody_jose --caps Clock,Random
-blood pkg add github:aerox0/bloody-jose@v0.1.0 --path awslc --name bloody_jose_awslc --allow-ffi --caps Clock,Random
-```
-
 ### Capability & Trust-Boundary Comparison
 
-| Package | Source / Path | `allow_ffi` | Declared `caps` | Direct Deps | Transitive `Grant`s Required? | Trust Boundary |
+| Package | Repository | `allow_ffi` | Declared `caps` | Direct Deps | Transitive `Grant`s Required? | Trust Boundary |
 | --- | --- | :---: | --- | --- | :---: | --- |
-| `bloody_jose` | `aerox0/bloody-jose` (root) | `false` | `[.Clock, .Random]` | `crypto` | **No** | Pure Blood (zero FFI, zero network/fs) |
-| `bloody_jose_awslc` | `aerox0/bloody-jose` `--path awslc` | **`true`** | `[.Clock, .Random]` | `bloody_jose` | **No** | Links pinned `anomalyco/awslc` `v5.19.0-1` via `jose_shim.c` (22 `blood_jose_*` symbols, zero `std.Unsafe`) |
-| `bloody_jose_http` | `aerox0/bloody-jose-http` (companion repo) | `false` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | `bloody_jose`, `http`, `tls` | Yes (`http`, `schedule`, `tls`, `tls.io`) | Pure Blood over `http.Client` (HTTPS-only default) |
+| `bloody_jose` | `aerox0/bloody-jose` | `false` | `[.Clock, .Random]` | `crypto` | **No** | Pure Blood (zero FFI, zero network/fs) |
+| `bloody_jose_awslc` | `aerox0/bloody-jose-awslc` | **`true`** | `[.Clock, .Random]` | `bloody_jose` | **No** | Links pinned `anomalyco/awslc` `v5.19.0-1` via `jose_shim.c` (22 `blood_jose_*` symbols, zero `std.Unsafe`) |
+| `bloody_jose_http` | `aerox0/bloody-jose-http` | `false` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | `bloody_jose`, `http`, `tls` | Yes (`http`, `schedule`, `tls`, `tls.io`) | Pure Blood over `http.Client` (HTTPS-only default) |
 
 > Note: `bloody_jose_awslc` declares `caps: [.Clock, .Random]` solely so its `bloody_jose` dependency fits under its capability ceiling; `bloody_jose_awslc` itself never reads clocks or `std.sys.Random`.
 
@@ -173,14 +183,14 @@ Routes **100% of JOSE algorithms** through `bloody_jose_awslc.Live` and fetches 
 
 ```sh
 blood pkg add github:aerox0/bloody-jose@v0.1.0 --name bloody_jose --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose-awslc@v0.1.0 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
 blood pkg add github:aerox0/bloody-jose-http@v0.1.0 --name bloody_jose_http --caps Clock,Fs,Net,Process,Random,Scheduler
-blood pkg add github:aerox0/bloody-jose@v0.1.0 --path awslc --name bloody_jose_awslc --allow-ffi --caps Clock,Random
 blood pkg add http --caps Clock,Fs,Net,Process,Random,Scheduler
 blood pkg add tls --caps Fs
 blood pkg add tls.awslc --allow-ffi --caps Fs,Random
 ```
 
-Because `http` and `tls` are declared directly above, add only the transitive `schedule` and `tls.io` grants (omitting the direct `http` and `tls` entries shown in [Remote HTTP JWKS (optional)](#remote-http-jwks-optional)):
+Because `http` and `tls` are declared directly above, add only the transitive `schedule` and `tls.io` grants (omitting the direct `http` and `tls` entries shown in [HTTP Remote JWKS Fetcher (optional companion repo)](#http-remote-jwks-fetcher-optional-companion-repo)):
 
 ```blood
 grants: [
@@ -219,11 +229,11 @@ provide {
 
 ## Algorithm & Feature Parity (`panva/jose` `v6.3.1`)
 
-Both `bloody_jose.PureCrypto` and `bloody_jose_awslc.Live` pass the full bidirectional differential suite against JS **`jose@6.3.1`** (`61 pass, 2 skip, 0 fail, 2,932 expect() calls` per backend; the 2 skipped tests are the opt-in `BLOODY_JOSE_COEXISTENCE=1` 3-package AWS-LC linker test and `BLOODY_JOSE_HTTP_INTEGRATION=1` downstream HTTP JWKS test).
+`bloody_jose.PureCrypto` (and the companion `bloody_jose_awslc.Live` backend) pass the full bidirectional differential suite against JS **`jose@6.3.1`** (`61 pass, 1 skip, 0 fail, 2,932 expect() calls` in `bloody-jose`; the 1 skipped test is the opt-in `BLOODY_JOSE_HTTP_INTEGRATION=1` downstream HTTP JWKS test).
 
 ### Backend Primitive Coverage
 
-| Primitive Group | `PureCrypto` (+ `crypto.Crypto`) | `bloody_jose_awslc.Live` |
+| Primitive Group | `PureCrypto` (+ `crypto.Crypto`) | `bloody_jose_awslc.Live` (companion repo) |
 | --- | --- | --- |
 | `HS256` / `HS384` / `HS512` | `crypto.Crypto` | AWS-LC `HMAC` |
 | `EdDSA` / `Ed25519` keygen, sign, verify | `crypto.Crypto` | AWS-LC `ED25519_*` |
@@ -288,12 +298,12 @@ Both `bloody_jose.PureCrypto` and `bloody_jose_awslc.Live` pass the full bidirec
 
 ## Performance Benchmarks
 
-Measured sequentially on the same host across **`bloody-jose` (`--release`)** and **`jose@6.3.1`** (`webapi` entry) on Bun and Node.
+Measured sequentially on the same host across **`bloody-jose` (`--release`)**, companion **`bloody-jose-awslc` (`--release`)**, and **`jose@6.3.1`** (`webapi` entry) on Bun and Node.
 
 - **Environment:** Linux `7.0.12-1-pve` x86_64, `AMD Ryzen 9 8945HS w/ Radeon 780M Graphics` (8 online vCPUs)
 - **Toolchain & Runtimes:** Blood `0.0.28` (`clang-17`), Bun `1.5.0`, Node `v26.15.1`, `jose@6.3.1`
 - **Binary sizes (`--release`):** `.blood/bloody_jose_bench` `1.1 MB`, `.blood/bloody_jose_bench_awslc` `3.1 MB`
-- **Backend wiring:** `bloody-jose (Pure)` uses `PureCrypto` + `crypto.Unaudited`; `bloody-jose (AWS-LC)` uses `bloody_jose_awslc.Live` (pinned `anomalyco/awslc` `v5.19.0-1`).
+- **Backend wiring:** `bloody-jose (Pure)` uses `PureCrypto` + `crypto.Unaudited`; `bloody-jose (AWS-LC)` uses `bloody_jose_awslc.Live` (from [`aerox0/bloody-jose-awslc`](https://github.com/aerox0/bloody-jose-awslc), pinned `anomalyco/awslc` `v5.19.0-1`).
 
 | Workload | bloody-jose (Pure) | bloody-jose (AWS-LC) | jose@6.3.1 (Bun) | jose@6.3.1 (Node) | AWS-LC vs Bun | AWS-LC vs Node |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -312,14 +322,13 @@ Measured sequentially on the same host across **`bloody-jose` (`--release`)** an
 *Cell format: `ops/sec (p50 / p99 latency)`. All runs use fixed `iss`/`aud`/`sub`/`iat`/`exp` claims, pre-generated keys, warmup iterations, and at least 500 ms measured steady-state per workload.*
 
 > **Notes on RSA-2048 & `HS256`:**
-> - On `RS256`, `PS256`, and `RSA-OAEP-256+A256GCM`, `awslc/jose_shim.c` is intentionally stateless and reconstructs `RSA_new_private_key(...)` plus runs `RSA_check_key(rsa)` on every private-key call, putting AWS-LC private-key round-trips around `551–554 us` compared to Node's cached `KeyObject` (`223–286 us`).
+> - On `RS256`, `PS256`, and `RSA-OAEP-256+A256GCM`, `bloody_jose_awslc`'s `jose_shim.c` is intentionally stateless and reconstructs `RSA_new_private_key(...)` plus runs `RSA_check_key(rsa)` on every private-key call, putting AWS-LC private-key round-trips around `551–554 us` compared to Node's cached `KeyObject` (`223–286 us`).
 > - On `HS256`, `PureCrypto` (`458,507 ops/s`) edges out `bloody_jose_awslc.Live` (`406,907 ops/s`) because `crypto.Unaudited` runs in pure Blood without crossing the C FFI boundary.
 
-Reproduce locally:
+Reproduce locally (Pure vs Bun vs Node; automatically adds an AWS-LC column if `.blood/bloody_jose_bench_awslc` is present):
 
 ```sh
 blood build --release bench -o .blood/bloody_jose_bench
-blood build --release bench_awslc -o .blood/bloody_jose_bench_awslc
 bun bench/compare.ts
 ```
 
@@ -329,7 +338,7 @@ bun bench/compare.ts
 
 ### `bloody_jose.PureCrypto` vs `bloody_jose_awslc.Live`
 
-| Property | `bloody_jose.PureCrypto` | `bloody_jose_awslc.Live` |
+| Property | `bloody_jose.PureCrypto` | `bloody_jose_awslc.Live` (`aerox0/bloody-jose-awslc`) |
 | --- | --- | --- |
 | Foreign C code / FFI | **None** (`allow_ffi: false`) | Pinned `anomalyco/awslc` `v5.19.0-1` static archives (`allow_ffi: true`) |
 | `std.Unsafe` in Blood code | None | None (22 `blood_jose_*` slice/scalar/`@repr(C)` symbols) |
@@ -367,15 +376,11 @@ bun bench/compare.ts
 blood check
 blood test
 
-# 3. Build Pure & AWS-LC differential probes and run jose@6.3.1 compat suites
+# 3. Build Pure probe and run jose@6.3.1 compat suite
 blood build compat/probes -o .blood/bloody_jose_probe
-blood build compat/probes_awslc -o .blood/bloody_jose_probe_awslc
-(cd compat && bun run test:all)
+(cd compat && bun run test:pure)
 
-# 4. Run 3-package AWS-LC coexistence test (bloody_jose_awslc + crypto.awslc + tls.awslc)
-(cd compat && BLOODY_JOSE_COEXISTENCE=1 bun test cases/awslc_coexistence.test.ts)
-
-# 5. Run downstream HTTP JWKS integration test (root bloody_jose + embedded HttpJwksFetcher)
+# 4. Run downstream HTTP JWKS integration test (root bloody_jose + embedded HttpJwksFetcher)
 (cd compat && BLOODY_JOSE_HTTP_INTEGRATION=1 bun test cases/http_jwks_downstream.test.ts)
 ```
 
@@ -386,20 +391,19 @@ blood build compat/probes_awslc -o .blood/bloody_jose_probe_awslc
 ```text
 bloody-jose/
 ├── workspace.blood            # Workspace manifest (zero grants; root package.lock stays strictly FFI-free)
-├── package.blood              # bloody_jose (pure Blood, caps: Clock, Random, allow_ffi: false)
+├── package.blood              # bloody_jose (100% pure Blood, caps: Clock, Random, allow_ffi: false)
 ├── package.lock               # Locked Blood stdlib deps (crypto only)
 ├── src/                       # asn1, crypto_service, deflate, encoding, errors, jwe, jwks, jws, jwt, key, lib, limits, pem, raw, pure_crypto/
-├── awslc/                     # bloody_jose_awslc (jose_shim.c + Live + Sys, pinned anomalyco/awslc v5.19.0-1)
-├── compat/                    # Bun + jose@6.3.1 differential suite, coexistence/HTTP tests & Pure/AWS-LC probes
+├── compat/                    # Bun + jose@6.3.1 differential suite, HTTP JWKS downstream test & PureCrypto probe
 │   ├── probes_common/         # Shared NDJSON RPC probe dispatcher + ProbeJwksFetcher callback proxy
-│   ├── probes/                # PureCrypto + crypto.Unaudited + ProbeJwksFetcher probe
-│   └── probes_awslc/          # bloody_jose_awslc.Live + ProbeJwksFetcher probe
+│   └── probes/                # PureCrypto + crypto.Unaudited + ProbeJwksFetcher probe
 ├── bench_common/              # Shared 11-workload benchmark runner
-├── bench/                     # PureCrypto benchmark binary + js_runner.mjs + compare.ts
-└── bench_awslc/               # bloody_jose_awslc.Live benchmark binary
+└── bench/                     # PureCrypto benchmark binary + js_runner.mjs + compare.ts
 ```
 
-> HTTP JWKS transport (`bloody_jose_http`) lives in the companion repository [`aerox0/bloody-jose-http`](https://github.com/aerox0/bloody-jose-http).
+> Companion repositories (each installable from its root URL with zero `--path` flags):
+> - AWS-LC native `JoseCrypto` provider (`bloody_jose_awslc`): [`aerox0/bloody-jose-awslc`](https://github.com/aerox0/bloody-jose-awslc)
+> - HTTP JWKS transport (`bloody_jose_http`): [`aerox0/bloody-jose-http`](https://github.com/aerox0/bloody-jose-http)
 
 ## License
 

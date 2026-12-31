@@ -49,7 +49,7 @@ jobs:
           path: |
             ~/.blood
             ~/.cache/blood
-          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-pure-${{ hashFiles('package.lock', 'package.blood', 'workspace.blood', 'src/**/*.blood', 'compat/probes_common/**/*.blood', 'compat/probes/**/*.blood') }}
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-pure-${{ hashFiles('package.lock', 'package.blood', 'workspace.blood', 'src/**/*.blood', 'compat/probes_common/**/*.blood', 'compat/probes/**/*.blood', 'bench_common/**/*.blood', 'bench/**/*.blood') }}
           restore-keys: |
             blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-pure-
             blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
@@ -88,81 +88,20 @@ jobs:
             exit 1
           fi
 
-      - name: Blood workspace check (Pure & probe packages)
-        run: |
-          blood check .
-          blood check compat/probes_common
-          blood check compat/probes
+      - name: Blood workspace check
+        run: blood check
 
       - name: Blood unit tests (Pure)
-        run: blood test .
-
-  awslc-tests:
-    name: AWS-LC check & unit tests
-    if: >-
-      github.actor == github.repository_owner &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'pull_request' && github.event.label.name == 'run-ci'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout bloody-jose
-        uses: actions/checkout@v4
-
-      - name: Cache Blood toolchain and package store
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.blood
-            ~/.cache/blood
-          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-awslc-${{ hashFiles('package.lock', 'awslc/package.blood', 'workspace.blood', 'awslc/jose_shim.c', 'awslc/src/**/*.blood', 'src/**/*.blood', 'compat/probes_awslc/**/*.blood') }}
-          restore-keys: |
-            blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-awslc-
-            blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
-          save-always: true
-
-      - name: Install and verify Blood 0.0.28 toolchain
-        run: |
-          if ! command -v clang >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y clang lld
-          fi
-          if [ ! -x "$HOME/.blood/bin/blood" ]; then
-            archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
-            url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
-            tmpdir="$(mktemp -d)"
-            trap 'rm -rf "$tmpdir"' EXIT
-            curl -fsSL "$url" -o "$tmpdir/$archive"
-            echo "${BLOOD_LINUX_X86_64_SHA256}  ${tmpdir}/${archive}" | sha256sum -c -
-            mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}" "$HOME/.blood/bin"
-            tar -xzf "$tmpdir/$archive" -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
-            ln -sfn "toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
-            ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
-            if [ -x "$HOME/.blood/toolchains/v${BLOOD_VERSION}/blood-dev" ]; then
-              ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
-            fi
-          fi
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" --version
-
-      - name: Fetch locked Blood packages (AWS-LC)
-        run: blood pkg fetch
-
-      - name: Blood check (AWS-LC probe)
-        run: blood check compat/probes_awslc
-
-      - name: Blood unit tests (AWS-LC)
-        run: blood test awslc
+        run: blood test
 
   compat:
-    name: Differential compat (Pure & AWS-LC vs jose@6.3.1)
+    name: Differential compat (PureCrypto vs jose@6.3.1)
     needs:
       - pure-tests
-      - awslc-tests
     if: >-
       !cancelled() &&
       github.actor == github.repository_owner &&
-      needs.pure-tests.result == 'success' &&
-      needs.awslc-tests.result == 'success'
+      needs.pure-tests.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -178,9 +117,9 @@ jobs:
           path: |
             ~/.blood
             ~/.cache/blood
-          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-awslc-${{ hashFiles('package.lock', 'awslc/package.blood', 'workspace.blood', 'awslc/jose_shim.c', 'awslc/src/**/*.blood', 'src/**/*.blood', 'compat/probes_awslc/**/*.blood') }}
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-pure-${{ hashFiles('package.lock', 'package.blood', 'workspace.blood', 'src/**/*.blood', 'compat/probes_common/**/*.blood', 'compat/probes/**/*.blood', 'bench_common/**/*.blood', 'bench/**/*.blood') }}
           restore-keys: |
-            blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-awslc-
+            blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-pure-
             blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
 
       - name: Cache compat dependencies
@@ -213,11 +152,10 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
-      - name: Fetch Blood packages and build Pure & AWS-LC probes
+      - name: Fetch Blood packages and build Pure probe
         run: |
           blood pkg fetch
           blood build compat/probes -o .blood/bloody_jose_probe
-          blood build compat/probes_awslc -o .blood/bloody_jose_probe_awslc
 
       - name: Install compat dependencies
         if: steps.compat-cache.outputs.cache-hit != 'true'
@@ -227,7 +165,3 @@ jobs:
       - name: Run differential compat suite (PureCrypto)
         working-directory: compat
         run: bun run test:pure
-
-      - name: Run differential compat suite (AWS-LC)
-        working-directory: compat
-        run: bun run test:awslc

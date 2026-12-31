@@ -69,7 +69,7 @@ jobs:
           path: |
             ~/.blood
             ~/.cache/blood
-          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-release-${{ hashFiles('package.lock', 'workspace.blood', 'package.blood', 'awslc/package.blood') }}
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-release-${{ hashFiles('package.lock', 'workspace.blood', 'package.blood') }}
           restore-keys: |
             blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
           save-always: true
@@ -105,7 +105,7 @@ jobs:
             exit 1
           fi
 
-      - name: Run Pure and AWS-LC checks and unit tests
+      - name: Run Pure checks and unit tests
         run: |
           blood check
           blood test
@@ -142,11 +142,11 @@ jobs:
           ## Bloody JOSE ${TAG}
 
           - **Upstream \`panva/jose\` parity target:** \`v${JOSE_PARITY_VERSION}\`
-          - **Blood toolchain:** \`${BLOOD_VERSION}\` (FFI-free pure-Blood core at repo root; optional \`awslc/\` AWS-LC DI backend; optional HTTP JWKS in companion repo \`aerox0/bloody-jose-http\`)
+          - **Blood toolchain:** \`${BLOOD_VERSION}\` (100% pure-Blood, zero-FFI core at repo root; optional built-in \`crypto.awslc\`; optional companion repos \`aerox0/bloody-jose-awslc\` and \`aerox0/bloody-jose-http\`)
 
           ### Install as a Blood Library
 
-          Core (offline, pure Blood, zero FFI):
+          Core (offline, 100% pure Blood, zero FFI):
 
           \`\`\`sh
           blood pkg add github:${GITHUB_REPOSITORY}@${TAG} \\
@@ -154,22 +154,27 @@ jobs:
             --caps Clock,Random
           \`\`\`
 
-          Optional Remote HTTP JWKS (companion repo \`aerox0/bloody-jose-http\`):
+          Optional Built-in Blood AWS-LC (\`crypto.awslc\`):
+
+          \`\`\`sh
+          blood pkg add crypto.awslc --allow-ffi
+          \`\`\`
+
+          Optional Full AWS-LC Companion Repo (\`aerox0/bloody-jose-awslc\`, \`--allow-ffi\`):
+
+          \`\`\`sh
+          blood pkg add github:aerox0/bloody-jose-awslc@${TAG} \\
+            --name bloody_jose_awslc \\
+            --allow-ffi \\
+            --caps Clock,Random
+          \`\`\`
+
+          Optional Remote HTTP JWKS Companion Repo (\`aerox0/bloody-jose-http\`):
 
           \`\`\`sh
           blood pkg add github:aerox0/bloody-jose-http@${TAG} \\
             --name bloody_jose_http \\
             --caps Clock,Fs,Net,Process,Random,Scheduler
-          \`\`\`
-
-          Optional AWS-LC Native Acceleration (\`awslc/\`, \`--allow-ffi\`):
-
-          \`\`\`sh
-          blood pkg add github:${GITHUB_REPOSITORY}@${TAG} \\
-            --path awslc \\
-            --name bloody_jose_awslc \\
-            --allow-ffi \\
-            --caps Clock,Random
           \`\`\`
           EOF
 

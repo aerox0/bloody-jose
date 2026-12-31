@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 
 interface BenchRow {
@@ -11,10 +12,12 @@ interface BenchRow {
 
 const repoRoot = resolve(import.meta.dir, "..");
 const jsRunner = resolve(import.meta.dir, "js_runner.mjs");
+const awslcBin = resolve(repoRoot, ".blood/bloody_jose_bench_awslc");
+const hasAwslc = existsSync(awslcBin);
 
 const targets: { label: string; cmd: string[] }[] = [
   { label: "bloody-jose (Pure)", cmd: [resolve(repoRoot, ".blood/bloody_jose_bench")] },
-  { label: "bloody-jose (AWS-LC)", cmd: [resolve(repoRoot, ".blood/bloody_jose_bench_awslc")] },
+  ...(hasAwslc ? [{ label: "bloody-jose (AWS-LC)", cmd: [awslcBin] }] : []),
   { label: "jose@6.3.1 (Bun)", cmd: ["bun", jsRunner, "jose@6.3.1 (Bun)"] },
   { label: "jose@6.3.1 (Node)", cmd: ["node", jsRunner, "jose@6.3.1 (Node)"] },
 ];
@@ -78,18 +81,34 @@ function fmtRatio(num: BenchRow | undefined, den: BenchRow | undefined): string 
   return r >= 10 ? `**${r.toFixed(1)}x**` : `**${r.toFixed(2)}x**`;
 }
 
-console.log(
-  "| Workload | bloody-jose (Pure) | bloody-jose (AWS-LC) | jose@6.3.1 (Bun) | jose@6.3.1 (Node) | AWS-LC vs Bun | AWS-LC vs Node |",
-);
-console.log("| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
-for (const name of order) {
-  const m = rowsByName.get(name)!;
-  const pure = m.get("bloody-jose (Pure)");
-  const awslc = m.get("bloody-jose (AWS-LC)");
-  const bun = m.get("jose@6.3.1 (Bun)");
-  const node = m.get("jose@6.3.1 (Node)");
+if (hasAwslc) {
   console.log(
-    `| \`${name}\` | ${fmtCell(pure)} | ${fmtCell(awslc)} | ${fmtCell(bun)} | ${fmtCell(node)} | ${fmtRatio(awslc, bun)} | ${fmtRatio(awslc, node)} |`,
+    "| Workload | bloody-jose (Pure) | bloody-jose (AWS-LC) | jose@6.3.1 (Bun) | jose@6.3.1 (Node) | AWS-LC vs Bun | AWS-LC vs Node |",
   );
+  console.log("| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+  for (const name of order) {
+    const m = rowsByName.get(name)!;
+    const pure = m.get("bloody-jose (Pure)");
+    const awslc = m.get("bloody-jose (AWS-LC)");
+    const bun = m.get("jose@6.3.1 (Bun)");
+    const node = m.get("jose@6.3.1 (Node)");
+    console.log(
+      `| \`${name}\` | ${fmtCell(pure)} | ${fmtCell(awslc)} | ${fmtCell(bun)} | ${fmtCell(node)} | ${fmtRatio(awslc, bun)} | ${fmtRatio(awslc, node)} |`,
+    );
+  }
+} else {
+  console.log(
+    "| Workload | bloody-jose (Pure) | jose@6.3.1 (Bun) | jose@6.3.1 (Node) | Pure vs Bun | Pure vs Node |",
+  );
+  console.log("| --- | ---: | ---: | ---: | ---: | ---: |");
+  for (const name of order) {
+    const m = rowsByName.get(name)!;
+    const pure = m.get("bloody-jose (Pure)");
+    const bun = m.get("jose@6.3.1 (Bun)");
+    const node = m.get("jose@6.3.1 (Node)");
+    console.log(
+      `| \`${name}\` | ${fmtCell(pure)} | ${fmtCell(bun)} | ${fmtCell(node)} | ${fmtRatio(pure, bun)} | ${fmtRatio(pure, node)} |`,
+    );
+  }
 }
 console.log("\n*Cell format: `ops/sec (p50 / p99 latency)`. All runs use fixed `iss`/`aud`/`sub`/`iat`/`exp` claims, pre-generated keys, warmup iterations, and at least 500 ms measured steady-state per workload.*");

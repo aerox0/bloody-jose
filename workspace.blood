@@ -1,4 +1,4 @@
 Workspace {
-    members: [".", "awslc", "compat/probes_common", "compat/probes", "compat/probes_awslc", "bench_common", "bench", "bench_awslc"]
+    members: [".", "compat/probes_common", "compat/probes", "bench_common", "bench"]
     toolchain: "0.0.28"
 }
