@@ -1,0 +1,1417 @@
+namespace bloody_jose
+
+priv const JWS_MAX_ENCODED_HEADER_BYTES: u64 = (MAX_HEADER_BYTES * 4u64) / 3u64 + 4u64
+
+@derive(Copy, Eq)
+priv enum JwsAlgKind {
+    Hmac { hash: HashAlg },
+    RsaPkcs1 { hash: HashAlg },
+    RsaPss { hash: HashAlg },
+    Ecdsa { crv: EcCurve, hash: HashAlg },
+    Ed25519,
+}
+
+priv fn lookup_jws_alg(alg: str) -> Option<JwsAlgKind> {
+    match alg {
+        "HS256" => .Some(.Hmac { hash: .Sha256 }),
+        "HS384" => .Some(.Hmac { hash: .Sha384 }),
+        "HS512" => .Some(.Hmac { hash: .Sha512 }),
+        "RS256" => .Some(.RsaPkcs1 { hash: .Sha256 }),
+        "RS384" => .Some(.RsaPkcs1 { hash: .Sha384 }),
+        "RS512" => .Some(.RsaPkcs1 { hash: .Sha512 }),
+        "PS256" => .Some(.RsaPss { hash: .Sha256 }),
+        "PS384" => .Some(.RsaPss { hash: .Sha384 }),
+        "PS512" => .Some(.RsaPss { hash: .Sha512 }),
+        "ES256" => .Some(.Ecdsa { crv: .P256, hash: .Sha256 }),
+        "ES384" => .Some(.Ecdsa { crv: .P384, hash: .Sha384 }),
+        "ES512" => .Some(.Ecdsa { crv: .P521, hash: .Sha512 }),
+        "EdDSA" | "Ed25519" => .Some(.Ed25519),
+        _ => .None,
+    }
+}
+
+/// JOSE header for JWS protected and unprotected headers (RFC 7515 / RFC 7797).
+pub struct JwsHeader {
+    pub alg: Option<str>,
+    pub kid: Option<str>,
+    pub typ: Option<str>,
+    pub cty: Option<str>,
+    pub crit: Option<Vec<str>>,
+    pub b64: Option<bool>,
+    pub jwk: Option<str>,
+    pub x5c: Option<Vec<str>>,
+    pub x5t: Option<str>,
+    pub x5t_s256: Option<str>,
+    pub extra: Map<str, std.json.Value>,
+}
+
+/// Returns an empty `JwsHeader`.
+pub fn JwsHeader.new() -> JwsHeader {
+    JwsHeader {
+        alg: .None,
+        kid: .None,
+        typ: .None,
+        cty: .None,
+        crit: .None,
+        b64: .None,
+        jwk: .None,
+        x5c: .None,
+        x5t: .None,
+        x5t_s256: .None,
+        extra: Map.new<str, std.json.Value>(),
+    }
+}
+
+/// Returns a `JwsHeader` with `alg` set.
+pub fn JwsHeader.with_alg(alg: str) -> JwsHeader {
+    let hdr: JwsHeader = JwsHeader.new()
+    hdr.alg = .Some(alg.clone())
+    hdr
+}
+
+/// Options for JWS signing operations.
+pub struct SignOptions {
+    pub crit: Vec<str>,
+}
+
+/// Returns default `SignOptions` with no extra recognized `crit` extensions.
+pub fn SignOptions.default() -> SignOptions {
+    SignOptions { crit: Vec.new<str>() }
+}
+
+/// Options for JWS verification operations.
+pub struct VerifyOptions {
+    pub algorithms: Option<Vec<str>>,
+    pub crit: Vec<str>,
+    pub allow_b64_false: bool,
+}
+
+/// Returns fail-closed default `VerifyOptions` (`allow_b64_false: false`).
+pub fn VerifyOptions.default() -> VerifyOptions {
+    VerifyOptions {
+        algorithms: .None,
+        crit: Vec.new<str>(),
+        allow_b64_false: false,
+    }
+}
+
+/// Verified JWS payload, parsed headers, and verification key.
+pub struct VerifyResult {
+    pub payload: Vec<u8>,
+    pub protected_header: Option<JwsHeader>,
+    pub unprotected_header: Option<JwsHeader>,
+    pub key: Key,
+}
+
+/// Flattened JWS JSON Serialization (RFC 7515 §7.2.2).
+pub struct FlattenedJws {
+    pub payload: str,
+    pub protected: Option<str>,
+    pub header: Option<JwsHeader>,
+    pub signature: str,
+}
+
+/// Single signature entry in a General JWS JSON Serialization (RFC 7515 §7.2.1).
+pub struct GeneralJwsSignature {
+    pub protected: Option<str>,
+    pub header: Option<JwsHeader>,
+    pub signature: str,
+}
+
+/// General JWS JSON Serialization (RFC 7515 §7.2.1).
+pub struct GeneralJws {
+    pub payload: str,
+    pub signatures: Vec<GeneralJwsSignature>,
+}
+
+/// Per-signature input descriptor for `general_sign`.
+pub struct GeneralSignSignature {
+    pub protected: Option<JwsHeader>,
+    pub header: Option<JwsHeader>,
+    pub key: Key,
+    pub opts: SignOptions,
+}
+
+priv fn is_reserved_header_key(key: str) -> bool {
+    match key {
+        "alg" | "kid" | "typ" | "cty" | "crit" | "b64" | "jwk" | "x5c" | "x5t" | "x5t#S256" => true,
+        _ => false,
+    }
+}
+
+priv fn has_duplicate_strs(items: [str]) -> bool {
+    let n: u64 = items.len()
+    if n <= 16u64 {
+        let i: u64 = 0u64
+        while i < n {
+            let j: u64 = i + 1u64
+            while j < n {
+                if items[i] == items[j] {
+                    return true
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        return false
+    }
+    let seen: Set<str> = Set.new<str>()
+    let i: u64 = 0u64
+    while i < n {
+        if !seen.insert(items[i].clone()) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn contains_str(items: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn jws_header_has_param(hdr: JwsHeader, param: str) -> bool {
+    match param {
+        "alg" => hdr.alg.is_some(),
+        "kid" => hdr.kid.is_some(),
+        "typ" => hdr.typ.is_some(),
+        "cty" => hdr.cty.is_some(),
+        "crit" => hdr.crit.is_some(),
+        "b64" => hdr.b64.is_some(),
+        "jwk" => hdr.jwk.is_some(),
+        "x5c" => hdr.x5c.is_some(),
+        "x5t" => hdr.x5t.is_some(),
+        "x5t#S256" => hdr.x5t_s256.is_some(),
+        _ => hdr.extra.contains_str(param),
+    }
+}
+
+priv fn check_extra_no_reserved(hdr: JwsHeader) fails { JoseError } {
+    let keys: [str] = hdr.extra.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if is_reserved_header_key(keys[i]) {
+            fail JoseError.new(.JwsInvalid, "duplicate JOSE header parameter name")
+        }
+        i += 1u64
+    }
+}
+
+priv fn validate_headers_disjoint(
+    protected: Option<JwsHeader>,
+    header: Option<JwsHeader>,
+) fails { JoseError } {
+    match protected.clone() {
+        .Some(ph) => check_extra_no_reserved(ph)?,
+        .None => (),
+    }
+    match header.clone() {
+        .Some(uh) => check_extra_no_reserved(uh)?,
+        .None => (),
+    }
+    match (protected, header) {
+        (.Some(ph), .Some(uh)) => {
+            if (ph.alg.is_some() && uh.alg.is_some())
+                || (ph.kid.is_some() && uh.kid.is_some())
+                || (ph.typ.is_some() && uh.typ.is_some())
+                || (ph.cty.is_some() && uh.cty.is_some())
+                || (ph.crit.is_some() && uh.crit.is_some())
+                || (ph.b64.is_some() && uh.b64.is_some())
+                || (ph.jwk.is_some() && uh.jwk.is_some())
+                || (ph.x5c.is_some() && uh.x5c.is_some())
+                || (ph.x5t.is_some() && uh.x5t.is_some())
+                || (ph.x5t_s256.is_some() && uh.x5t_s256.is_some())
+            {
+                fail JoseError.new(
+                    .JwsInvalid,
+                    "JWS Protected and JWS Unprotected Header Parameter names must be disjoint",
+                )
+            }
+            let ukeys: [str] = uh.extra.keys_view()
+            let i: u64 = 0u64
+            while i < ukeys.len() {
+                if ph.extra.contains_str(ukeys[i]) {
+                    fail JoseError.new(
+                        .JwsInvalid,
+                        "JWS Protected and JWS Unprotected Header Parameter names must be disjoint",
+                    )
+                }
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn parse_str_array(v: view std.json.Value, field: str) -> Vec<str> fails { JoseError } {
+    match v.to_owned() {
+        .List { items } => {
+            let out: Vec<str> = Vec.with_capacity<str>(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i] {
+                    .Str { value } => out.push(value.clone()),
+                    _ => fail JoseError.new(.JwsInvalid, "invalid JWS header array element: ${field}"),
+                }
+                i += 1u64
+            }
+            out
+        },
+        _ => fail JoseError.new(.JwsInvalid, "invalid JWS header array type: ${field}"),
+    }
+}
+
+priv fn has_duplicate_json_object_keys(keys: buf<str>) -> bool {
+    let n: u64 = keys.len()
+    if n <= 16u64 {
+        let i: u64 = 0u64
+        while i < n {
+            let k: str = keys.get(i)
+            let j: u64 = i + 1u64
+            while j < n {
+                if k == keys.get(j) {
+                    return true
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        return false
+    }
+    let seen: Set<str> = Set.new<str>()
+    let i: u64 = 0u64
+    while i < n {
+        if !seen.insert(keys.get(i).clone()) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Parses a strict JSON object string into a `JwsHeader`.
+pub fn jws_header_from_json(json_text: str) -> JwsHeader fails { JoseError } {
+    let parsed: std.json.Value = try {
+        json_parse_object_strict(json_text, MAX_HEADER_BYTES)?
+    } catch {
+        _ => fail JoseError.new(.JwsInvalid, "JWS header is invalid JSON"),
+    }
+    let hdr: JwsHeader = JwsHeader.new()
+    match parsed {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let k: str = keys.get(i)
+                let v: view std.json.Value = values.get(i)
+                match k {
+                    "alg" => match v.as_str_view() {
+                        .Some(s) => hdr.alg = .Some(s.to_owned()),
+                        .None => fail JoseError.new(.JwsInvalid, "JWS \"alg\" header must be a string"),
+                    },
+                    "kid" => match v.as_str_view() {
+                        .Some(s) => hdr.kid = .Some(s.to_owned()),
+                        .None => fail JoseError.new(.JwsInvalid, "JWS \"kid\" header must be a string"),
+                    },
+                    "typ" => match v.as_str_view() {
+                        .Some(s) => hdr.typ = .Some(s.to_owned()),
+                        .None => fail JoseError.new(.JwsInvalid, "JWS \"typ\" header must be a string"),
+                    },
+                    "cty" => match v.as_str_view() {
+                        .Some(s) => hdr.cty = .Some(s.to_owned()),
+                        .None => fail JoseError.new(.JwsInvalid, "JWS \"cty\" header must be a string"),
+                    },
+                    "crit" => hdr.crit = .Some(parse_str_array(v, "crit")?),
+                    "b64" => match v.as_bool() {
+                        .Some(b) => hdr.b64 = .Some(b),
+                        .None => fail JoseError.new(.JwsInvalid, "JWS \"b64\" header must be a boolean"),
+                    },
+                    "jwk" => match v.to_owned() {
+                        .Object { keys: jwk_keys, values: jwk_values } => {
+                            if has_duplicate_json_object_keys(jwk_keys) {
+                                fail JoseError.new(.JwsInvalid, "duplicate key in JWS \"jwk\" header")
+                            }
+                            let jwk_val: std.json.Value = .Object { keys: jwk_keys, values: jwk_values }
+                            hdr.jwk = .Some(std.json.Value.encode(jwk_val))
+                        },
+                        _ => fail JoseError.new(.JwsInvalid, "JWS \"jwk\" header must be an object"),
+                    },
+                    "x5c" => hdr.x5c = .Some(parse_str_array(v, "x5c")?),
+                    "x5t" => match v.as_str_view() {
+                        .Some(s) => hdr.x5t = .Some(s.to_owned()),
+                        .None => fail JoseError.new(.JwsInvalid, "JWS \"x5t\" header must be a string"),
+                    },
+                    "x5t#S256" => match v.as_str_view() {
+                        .Some(s) => hdr.x5t_s256 = .Some(s.to_owned()),
+                        .None => fail JoseError.new(.JwsInvalid, "JWS \"x5t#S256\" header must be a string"),
+                    },
+                    _ => hdr.extra.insert_str_view(k, v.to_owned()),
+                }
+                i += 1u64
+            }
+        },
+        _ => fail JoseError.new(.JwsInvalid, "JWS header must be a JSON object"),
+    }
+    hdr
+}
+
+priv fn json_bytes_sep(mut out: std.bytes.Bytes, first: bool) -> bool {
+    if !first {
+        out.push_byte(0x2cu8)
+    }
+    false
+}
+
+priv fn json_bytes_kv_str(mut out: std.bytes.Bytes, first: bool, key: str, value: str) -> bool {
+    let next_first: bool = json_bytes_sep(mut out, first)
+    std.json.push_str(mut out, key)
+    out.push_byte(0x3au8)
+    std.json.push_str(mut out, value)
+    next_first
+}
+
+priv fn json_bytes_kv_str_array(
+    mut out: std.bytes.Bytes,
+    first: bool,
+    key: str,
+    values: [str],
+) -> bool {
+    let next_first: bool = json_bytes_sep(mut out, first)
+    std.json.push_str(mut out, key)
+    out.push_str(":[")
+    let i: u64 = 0u64
+    while i < values.len() {
+        if i > 0u64 {
+            out.push_byte(0x2cu8)
+        }
+        std.json.push_str(mut out, values[i])
+        i += 1u64
+    }
+    out.push_byte(0x5du8)
+    next_first
+}
+
+/// Serializes a `JwsHeader` to compact JSON, enforcing reserved-key separation and `MAX_HEADER_BYTES`.
+pub fn jws_header_to_json(header: JwsHeader) -> str fails { JoseError } {
+    check_extra_no_reserved(header)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    out.push_byte(0x7bu8)
+    let first: bool = true
+    match header.alg {
+        .Some(v) => { first = json_bytes_kv_str(mut out, first, "alg", v) },
+        .None => (),
+    }
+    match header.kid {
+        .Some(v) => { first = json_bytes_kv_str(mut out, first, "kid", v) },
+        .None => (),
+    }
+    match header.typ {
+        .Some(v) => { first = json_bytes_kv_str(mut out, first, "typ", v) },
+        .None => (),
+    }
+    match header.cty {
+        .Some(v) => { first = json_bytes_kv_str(mut out, first, "cty", v) },
+        .None => (),
+    }
+    match header.crit {
+        .Some(items) => { first = json_bytes_kv_str_array(mut out, first, "crit", items.view_of()) },
+        .None => (),
+    }
+    match header.b64 {
+        .Some(flag) => {
+            first = json_bytes_sep(mut out, first)
+            std.json.push_str(mut out, "b64")
+            out.push_str(if flag { ":true" } else { ":false" })
+        },
+        .None => (),
+    }
+    match header.jwk {
+        .Some(jwk_str) => {
+            let jwk_val: std.json.Value = try {
+                json_parse_object_strict(jwk_str, MAX_HEADER_BYTES)?
+            } catch {
+                _ => fail JoseError.new(.JwsInvalid, "JWS \"jwk\" header must be a valid JSON object"),
+            }
+            first = json_bytes_sep(mut out, first)
+            std.json.push_str(mut out, "jwk")
+            out.push_byte(0x3au8)
+            out.push_str(std.json.Value.encode(jwk_val))
+        },
+        .None => (),
+    }
+    match header.x5c {
+        .Some(items) => { first = json_bytes_kv_str_array(mut out, first, "x5c", items.view_of()) },
+        .None => (),
+    }
+    match header.x5t {
+        .Some(v) => { first = json_bytes_kv_str(mut out, first, "x5t", v) },
+        .None => (),
+    }
+    match header.x5t_s256 {
+        .Some(v) => { first = json_bytes_kv_str(mut out, first, "x5t#S256", v) },
+        .None => (),
+    }
+    let ekeys: [str] = header.extra.keys_view()
+    let evals: [std.json.Value] = header.extra.values_view()
+    let i: u64 = 0u64
+    while i < ekeys.len() {
+        first = json_bytes_sep(mut out, first)
+        std.json.push_str(mut out, ekeys[i])
+        out.push_byte(0x3au8)
+        out.push_str(std.json.Value.encode(evals[i]))
+        i += 1u64
+    }
+    out.push_byte(0x7du8)
+    if out.len() > MAX_HEADER_BYTES {
+        fail JoseError.new(.JwsInvalid, "JWS header exceeds maximum allowed size")
+    }
+    match try std.bytes.Bytes.into_str(out) {
+        .Ok(s) => s,
+        .Err(_) => fail JoseError.new(.JwsInvalid, "JWS header is not valid UTF-8"),
+    }
+}
+
+priv fn validate_crit_and_b64(
+    protected: Option<JwsHeader>,
+    header: Option<JwsHeader>,
+    recognized_crit: [str],
+) -> bool fails { JoseError } {
+    match header.clone() {
+        .Some(uh) => if uh.crit.is_some() {
+            fail JoseError.new(
+                .JwsInvalid,
+                "\"crit\" (Critical) Header Parameter MUST be integrity protected",
+            )
+        },
+        .None => (),
+    }
+    let ph: JwsHeader = match protected {
+        .Some(v) => v,
+        .None => return true,
+    }
+    let crit_list: Vec<str> = match ph.crit.clone() {
+        .Some(c) => c,
+        .None => return true,
+    }
+    if crit_list.len() == 0u64 {
+        fail JoseError.new(
+            .JwsInvalid,
+            "\"crit\" (Critical) Header Parameter MUST be a non-empty array",
+        )
+    }
+    let i: u64 = 0u64
+    while i < crit_list.len() {
+        if crit_list[i].len == 0u64 {
+            fail JoseError.new(
+                .JwsInvalid,
+                "\"crit\" (Critical) Header Parameter entries MUST be non-empty strings",
+            )
+        }
+        i += 1u64
+    }
+    if has_duplicate_strs(crit_list.view_of()) {
+        fail JoseError.new(
+            .JwsInvalid,
+            "\"crit\" (Critical) Header Parameter MUST NOT contain duplicate values",
+        )
+    }
+
+    let b64: bool = true
+    let j: u64 = 0u64
+    while j < crit_list.len() {
+        let param: str = crit_list[j]
+        if param == "b64" {
+            match ph.b64 {
+                .Some(flag) => b64 = flag,
+                .None => fail JoseError.new(
+                    .JwsInvalid,
+                    "The \"b64\" (base64url-encode payload) Header Parameter must be a boolean",
+                ),
+            }
+        } else {
+            if !contains_str(recognized_crit, param) {
+                fail JoseError.new(
+                    .NotSupported,
+                    "Extension Header Parameter \"${param}\" is not recognized",
+                )
+            }
+            let in_prot: bool = jws_header_has_param(ph, param)
+            let in_unprot: bool = match header {
+                .Some(uh) => jws_header_has_param(uh, param),
+                .None => false,
+            }
+            if !in_prot && !in_unprot {
+                fail JoseError.new(
+                    .JwsInvalid,
+                    "Extension Header Parameter \"${param}\" is missing",
+                )
+            }
+        }
+        j += 1u64
+    }
+    b64
+}
+
+priv fn effective_alg(
+    protected: Option<JwsHeader>,
+    header: Option<JwsHeader>,
+) -> str fails { JoseError } {
+    let alg_opt: Option<str> = match protected {
+        .Some(ph) => match ph.alg {
+            .Some(a) => .Some(a.clone()),
+            .None => match header {
+                .Some(uh) => match uh.alg {
+                    .Some(a) => .Some(a.clone()),
+                    .None => .None,
+                },
+                .None => .None,
+            },
+        },
+        .None => match header {
+            .Some(uh) => match uh.alg {
+                .Some(a) => .Some(a.clone()),
+                .None => .None,
+            },
+            .None => .None,
+        },
+    }
+    match alg_opt {
+        .Some(a) => {
+            if a.len == 0u64 {
+                fail JoseError.new(
+                    .JwsInvalid,
+                    "JWS \"alg\" (Algorithm) Header Parameter missing or invalid",
+                )
+            }
+            a
+        },
+        .None => fail JoseError.new(
+            .JwsInvalid,
+            "JWS \"alg\" (Algorithm) Header Parameter missing or invalid",
+        ),
+    }
+}
+
+priv fn resolve_verify_alg(
+    alg: str,
+    allowed_algorithms: Option<Vec<str>>,
+) -> JwsAlgKind fails { JoseError } {
+    match allowed_algorithms {
+        .Some(allowed) => if !contains_str(allowed.view_of(), alg) {
+            fail JoseError.new(
+                .AlgNotAllowed,
+                "\"alg\" (Algorithm) Header Parameter value not allowed",
+            )
+        },
+        .None => (),
+    }
+    if alg == "none" {
+        fail JoseError.new(.JwsInvalid, "JWS \"alg\" value \"none\" is not allowed")
+    }
+    match lookup_jws_alg(alg) {
+        .Some(kind) => kind,
+        .None => fail JoseError.new(.NotSupported, "unsupported JWS algorithm: ${alg}"),
+    }
+}
+
+priv fn resolve_sign_alg(alg: str) -> JwsAlgKind fails { JoseError } {
+    if alg == "none" {
+        fail JoseError.new(.JwsInvalid, "JWS \"alg\" value \"none\" is not allowed")
+    }
+    match lookup_jws_alg(alg) {
+        .Some(kind) => kind,
+        .None => fail JoseError.new(.NotSupported, "unsupported JWS algorithm: ${alg}"),
+    }
+}
+
+priv fn jws_rsa_modulus_bits(n: [u8]) -> u64 {
+    let start: u64 = 0u64
+    while start < n.len() && n[start] == 0u8 {
+        start += 1u64
+    }
+    if start >= n.len() {
+        return 0u64
+    }
+    let msb: u8 = n[start]
+    let top_bits: u64 = 0u64
+    while msb > 0u8 {
+        top_bits += 1u64
+        msb = msb >> 1u8
+    }
+    (n.len() - start - 1u64) * 8u64 + top_bits
+}
+
+/// Validates key metadata and key-material compatibility with `alg` BEFORE invoking `JoseCrypto`.
+priv fn validate_jws_key(
+    key: Key,
+    alg: str,
+    kind: JwsAlgKind,
+    is_sign: bool,
+) fails { JoseError } {
+    match key.use_ {
+        .Some(u) => if u != "sig" {
+            fail JoseError.new(.JwsInvalid, "key \"use\" must be \"sig\" for JWS")
+        },
+        .None => (),
+    }
+    match key.alg {
+        .Some(ka) => if ka != alg {
+            fail JoseError.new(.JwsInvalid, "key \"alg\" does not match JWS header \"alg\"")
+        },
+        .None => (),
+    }
+    match key.key_ops {
+        .Some(ops) => {
+            let need: str = if is_sign { "sign" } else { "verify" }
+            if !contains_str(ops.view_of(), need) {
+                fail JoseError.new(.JwsInvalid, "key \"key_ops\" must include \"${need}\" for JWS")
+            }
+        },
+        .None => (),
+    }
+
+    match kind {
+        .Hmac { .. } => match key.material {
+            .Symmetric { bytes } => if bytes.len() == 0u64 {
+                fail JoseError.new(.JwsInvalid, "symmetric HMAC key must not be empty")
+            },
+            _ => fail JoseError.new(.JwsInvalid, "algorithm ${alg} requires a symmetric key"),
+        },
+        .RsaPkcs1 { .. } | .RsaPss { .. } => if is_sign {
+            match key.material {
+                .RsaPrivate { key: rsa } => if jws_rsa_modulus_bits(rsa.n.view_of()) < MIN_RSA_MODULUS_BITS {
+                    fail JoseError.new(.JwsInvalid, "RSA modulus must be at least 2048 bits")
+                },
+                _ => fail JoseError.new(.JwsInvalid, "algorithm ${alg} signing requires an RSA private key"),
+            }
+        } else {
+            match key.material {
+                .RsaPublic { key: rsa } => if jws_rsa_modulus_bits(rsa.n.view_of()) < MIN_RSA_MODULUS_BITS {
+                    fail JoseError.new(.JwsInvalid, "RSA modulus must be at least 2048 bits")
+                },
+                _ => fail JoseError.new(.JwsInvalid, "algorithm ${alg} verification requires an RSA public key"),
+            }
+        },
+        .Ecdsa { crv: expected_crv, .. } => if is_sign {
+            match key.material {
+                .EcPrivate { crv, .. } => if crv != expected_crv {
+                    fail JoseError.new(.JwsInvalid, "EC key curve does not match ${alg}")
+                },
+                _ => fail JoseError.new(.JwsInvalid, "algorithm ${alg} signing requires an EC private key"),
+            }
+        } else {
+            match key.material {
+                .EcPublic { crv, .. } => if crv != expected_crv {
+                    fail JoseError.new(.JwsInvalid, "EC key curve does not match ${alg}")
+                },
+                _ => fail JoseError.new(.JwsInvalid, "algorithm ${alg} verification requires an EC public key"),
+            }
+        },
+        .Ed25519 => if is_sign {
+            match key.material {
+                .OkpPrivate { crv: .Ed25519, .. } => (),
+                _ => fail JoseError.new(.JwsInvalid, "algorithm ${alg} signing requires an Ed25519 private key"),
+            }
+        } else {
+            match key.material {
+                .OkpPublic { crv: .Ed25519, .. } => (),
+                _ => fail JoseError.new(.JwsInvalid, "algorithm ${alg} verification requires an Ed25519 public key"),
+            }
+        },
+    }
+}
+
+priv fn jws_crypto_sign(
+    kind: JwsAlgKind,
+    key: Key,
+    signing_input: [u8],
+) -> Vec<u8> needs { JoseCrypto } fails { JoseError } {
+    match kind {
+        .Hmac { hash } => match key.material {
+            .Symmetric { bytes } => JoseCrypto.hmac(hash, bytes.view_of(), signing_input)?,
+            _ => fail JoseError.new(.JwsInvalid, "expected symmetric key"),
+        },
+        .RsaPkcs1 { hash } => match key.material {
+            .RsaPrivate { key: rsa } => JoseCrypto.rsa_sign_pkcs1(rsa, hash, signing_input)?,
+            _ => fail JoseError.new(.JwsInvalid, "expected RSA private key"),
+        },
+        .RsaPss { hash } => match key.material {
+            .RsaPrivate { key: rsa } => JoseCrypto.rsa_sign_pss(rsa, hash, signing_input)?,
+            _ => fail JoseError.new(.JwsInvalid, "expected RSA private key"),
+        },
+        .Ecdsa { crv, hash } => match key.material {
+            .EcPrivate { d, .. } => JoseCrypto.ec_sign(crv, d.view_of(), hash, signing_input)?,
+            _ => fail JoseError.new(.JwsInvalid, "expected EC private key"),
+        },
+        .Ed25519 => match key.material {
+            .OkpPrivate { d, .. } => {
+                let sig: [u8; 64] = JoseCrypto.ed25519_sign(d, signing_input)?
+                let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
+                out.push_bytes(sig)
+                out
+            },
+            _ => fail JoseError.new(.JwsInvalid, "expected Ed25519 private key"),
+        },
+    }
+}
+
+priv fn jws_crypto_verify(
+    kind: JwsAlgKind,
+    key: Key,
+    signing_input: [u8],
+    sig: [u8],
+) -> bool needs { JoseCrypto } fails { JoseError } {
+    match kind {
+        .Hmac { hash } => match key.material {
+            .Symmetric { bytes } => {
+                let expected: Vec<u8> = JoseCrypto.hmac(hash, bytes.view_of(), signing_input)?
+                defer std.crypto.Wipe.wipe_in_place(mut expected)
+                ct_eq_bytes(sig, expected.view_of())
+            },
+            _ => fail JoseError.new(.JwsInvalid, "expected symmetric key"),
+        },
+        .RsaPkcs1 { hash } => match key.material {
+            .RsaPublic { key: rsa } => JoseCrypto.rsa_verify_pkcs1(rsa, hash, signing_input, sig),
+            _ => fail JoseError.new(.JwsInvalid, "expected RSA public key"),
+        },
+        .RsaPss { hash } => match key.material {
+            .RsaPublic { key: rsa } => JoseCrypto.rsa_verify_pss(rsa, hash, signing_input, sig),
+            _ => fail JoseError.new(.JwsInvalid, "expected RSA public key"),
+        },
+        .Ecdsa { crv, hash } => match key.material {
+            .EcPublic { x, y, .. } => {
+                JoseCrypto.ec_verify(crv, x.view_of(), y.view_of(), hash, signing_input, sig)
+            },
+            _ => fail JoseError.new(.JwsInvalid, "expected EC public key"),
+        },
+        .Ed25519 => match key.material {
+            .OkpPublic { x, .. } => {
+                if sig.len() != 64u64 {
+                    return false
+                }
+                let sig64: [u8; 64] = [0u8; 64]
+                let i: u64 = 0u64
+                while i < 64u64 {
+                    sig64[i] = sig[i]
+                    i += 1u64
+                }
+                JoseCrypto.ed25519_verify(x, signing_input, sig64)
+            },
+            _ => fail JoseError.new(.JwsInvalid, "expected Ed25519 public key"),
+        },
+    }
+}
+
+priv fn validate_compact_unencoded_bytes(payload: [u8]) fails { JoseError } {
+    let i: u64 = 0u64
+    while i < payload.len() {
+        let b: u8 = payload[i]
+        if b == 0x2eu8 {
+            fail JoseError.new(
+                .JwsInvalid,
+                "unencoded Compact JWS payload must not contain '.' (RFC 7797 §5.2)",
+            )
+        }
+        if b > 0x7fu8 {
+            fail JoseError.new(
+                .JwsInvalid,
+                "unencoded Compact JWS payload must contain only ASCII characters",
+            )
+        }
+        i += 1u64
+    }
+}
+
+priv fn validate_ascii_str(s: str, label: str) fails { JoseError } {
+    let i: u64 = 0u64
+    while i < s.len {
+        if s.byte(i) > 0x7fu8 {
+            fail JoseError.new(.JwsInvalid, "${label} must contain only ASCII characters")
+        }
+        i += 1u64
+    }
+}
+
+priv fn jws_decode_protected_header(encoded: str) -> JwsHeader fails { JoseError } {
+    if encoded.len > JWS_MAX_ENCODED_HEADER_BYTES {
+        fail JoseError.new(.JwsInvalid, "JWS protected header exceeds maximum allowed size")
+    }
+    let decoded: Vec<u8> = try {
+        b64url_decode(encoded)?
+    } catch {
+        _ => fail JoseError.new(.JwsInvalid, "JWS protected header is not valid base64url"),
+    }
+    if decoded.len() > MAX_HEADER_BYTES {
+        fail JoseError.new(.JwsInvalid, "JWS protected header exceeds maximum allowed size")
+    }
+    let text: str = match try std.bytes.to_str(decoded.view_of()) {
+        .Ok(s) => s,
+        .Err(_) => fail JoseError.new(.JwsInvalid, "JWS protected header is not valid UTF-8"),
+    }
+    jws_header_from_json(text)?
+}
+
+priv fn jws_decode_sig(encoded: str) -> Vec<u8> fails { JoseError } {
+    try {
+        b64url_decode(encoded)?
+    } catch {
+        _ => fail JoseError.new(.JwsInvalid, "JWS signature is not valid base64url"),
+    }
+}
+
+priv fn jws_decode_payload_b64(encoded: str) -> Vec<u8> fails { JoseError } {
+    try {
+        b64url_decode(encoded)?
+    } catch {
+        _ => fail JoseError.new(.JwsInvalid, "JWS payload is not valid base64url"),
+    }
+}
+
+priv fn jws_split_compact(jws: str) -> (u64, u64) fails { JoseError } {
+    if jws.len > MAX_TOKEN_BYTES {
+        fail JoseError.new(.JwsInvalid, "JWS token exceeds maximum allowed size")
+    }
+    let dot1: u64 = 0u64
+    let dot2: u64 = 0u64
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < jws.len {
+        if jws.byte(i) == 0x2eu8 {
+            if count == 0u64 {
+                dot1 = i
+            } else if count == 1u64 {
+                dot2 = i
+            } else {
+                fail JoseError.new(.JwsInvalid, "Invalid Compact JWS")
+            }
+            count += 1u64
+        }
+        i += 1u64
+    }
+    if count != 2u64 {
+        fail JoseError.new(.JwsInvalid, "Invalid Compact JWS")
+    }
+    (dot1, dot2)
+}
+
+priv fn build_signing_input_bytes(protected_b64: str, payload_bytes: [u8]) -> std.bytes.Bytes {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        protected_b64.len + 1u64 + payload_bytes.len(),
+    )
+    if protected_b64.len > 0u64 {
+        buf.push_str(protected_b64)
+    }
+    buf.push_byte(0x2eu8)
+    if payload_bytes.len() > 0u64 {
+        buf.push_bytes(payload_bytes)
+    }
+    buf
+}
+
+priv fn sign_jws_core(
+    payload: [u8],
+    protected: Option<JwsHeader>,
+    header: Option<JwsHeader>,
+    key: Key,
+    opts: SignOptions,
+    cached_payload_b64: Option<str>,
+    is_compact: bool,
+) -> (Option<str>, str, str, bool) needs { JoseCrypto } fails { JoseError } {
+    if protected.is_none() && header.is_none() {
+        fail JoseError.new(.JwsInvalid, "either protected or header must be provided")
+    }
+    if payload.len() > MAX_PLAINTEXT_BYTES {
+        fail JoseError.new(.JwsInvalid, "JWS payload exceeds maximum allowed size")
+    }
+    validate_headers_disjoint(protected, header)?
+    let b64: bool = validate_crit_and_b64(
+        protected,
+        header,
+        opts.crit.view_of(),
+    )?
+    let alg: str = effective_alg(protected, header)?
+    let kind: JwsAlgKind = resolve_sign_alg(alg)?
+    validate_jws_key(key, alg, kind, true)?
+
+    let protected_b64: Option<str> = match protected {
+        .Some(ph) => {
+            let ph_json: str = jws_header_to_json(ph)?
+            let ph_bytes: Vec<u8> = std.bytes.of_str(ph_json)
+            .Some(b64url_encode(ph_bytes.view_of()))
+        },
+        .None => .None,
+    }
+    let prot_str: str = match protected_b64.clone() {
+        .Some(s) => s,
+        .None => "",
+    }
+
+    let encoded_payload: str = ""
+    let signing_input: std.bytes.Bytes = if b64 {
+        encoded_payload = match cached_payload_b64 {
+            .Some(p) => p.clone(),
+            .None => b64url_encode(payload),
+        }
+        let inp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+            prot_str.len + 1u64 + encoded_payload.len,
+        )
+        if prot_str.len > 0u64 {
+            inp.push_str(prot_str)
+        }
+        inp.push_byte(0x2eu8)
+        if encoded_payload.len > 0u64 {
+            inp.push_str(encoded_payload)
+        }
+        inp
+    } else {
+        if is_compact {
+            validate_compact_unencoded_bytes(payload)?
+            encoded_payload = match try std.bytes.to_str_ascii(payload) {
+                .Ok(s) => s,
+                .Err(_) => fail JoseError.new(
+                    .JwsInvalid,
+                    "unencoded Compact JWS payload must contain only ASCII characters",
+                ),
+            }
+        }
+        build_signing_input_bytes(prot_str, payload)
+    }
+
+    if signing_input.len() > MAX_TOKEN_BYTES {
+        fail JoseError.new(.JwsInvalid, "JWS signing input exceeds maximum allowed size")
+    }
+    let sig_bytes: Vec<u8> = jws_crypto_sign(kind, key, signing_input.view_of())?
+    let sig_b64: str = b64url_encode(sig_bytes.view_of())
+    (protected_b64, encoded_payload, sig_b64, b64)
+}
+
+priv fn verify_jws_core(
+    protected_b64: Option<str>,
+    parsed_protected: Option<JwsHeader>,
+    header: Option<JwsHeader>,
+    payload_str: str,
+    detached_payload: Option<[u8]>,
+    sig_b64: str,
+    key: Key,
+    opts: VerifyOptions,
+    compact_signing_input: Option<[u8]>,
+    is_compact: bool,
+) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    if protected_b64.is_none() && header.is_none() {
+        fail JoseError.new(
+            .JwsInvalid,
+            "Flattened JWS must have either of the \"protected\" or \"header\" members",
+        )
+    }
+    let prot_hdr: Option<JwsHeader> = match parsed_protected {
+        .Some(h) => .Some(h.clone()),
+        .None => match protected_b64.clone() {
+            .Some(encoded) => .Some(jws_decode_protected_header(encoded)?),
+            .None => .None,
+        },
+    }
+    validate_headers_disjoint(prot_hdr, header)?
+    let b64: bool = validate_crit_and_b64(
+        prot_hdr,
+        header,
+        opts.crit.view_of(),
+    )?
+    if !b64 && !opts.allow_b64_false {
+        fail JoseError.new(
+            .NotSupported,
+            "unencoded JWS payload (b64: false) is not allowed",
+        )
+    }
+    let alg: str = effective_alg(prot_hdr, header)?
+    let kind: JwsAlgKind = resolve_verify_alg(alg, opts.algorithms)?
+    validate_jws_key(key, alg, kind, false)?
+
+    if b64 && detached_payload.is_none() {
+        validate_ascii_str(payload_str, "JWS payload")?
+    }
+    if !b64 && is_compact && detached_payload.is_none() {
+        validate_ascii_str(payload_str, "unencoded Compact JWS payload")?
+    }
+
+    let sig_bytes: Vec<u8> = jws_decode_sig(sig_b64)?
+    let verified: bool = match compact_signing_input {
+        .Some(raw_input) => jws_crypto_verify(kind, key, raw_input, sig_bytes.view_of())?,
+        .None => {
+            let prot_str: str = match protected_b64 {
+                .Some(s) => s,
+                .None => "",
+            }
+            let input: std.bytes.Bytes = match detached_payload {
+                .Some(raw) => {
+                    if b64 {
+                        let enc: str = b64url_encode(raw)
+                        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+                            prot_str.len + 1u64 + enc.len,
+                        )
+                        if prot_str.len > 0u64 {
+                            b.push_str(prot_str)
+                        }
+                        b.push_byte(0x2eu8)
+                        if enc.len > 0u64 {
+                            b.push_str(enc)
+                        }
+                        b
+                    } else {
+                        build_signing_input_bytes(prot_str, raw)
+                    }
+                },
+                .None => {
+                    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+                        prot_str.len + 1u64 + payload_str.len,
+                    )
+                    if prot_str.len > 0u64 {
+                        b.push_str(prot_str)
+                    }
+                    b.push_byte(0x2eu8)
+                    if payload_str.len > 0u64 {
+                        b.push_str(payload_str)
+                    }
+                    b
+                },
+            }
+            if input.len() > MAX_TOKEN_BYTES {
+                fail JoseError.new(.JwsInvalid, "JWS signing input exceeds maximum allowed size")
+            }
+            jws_crypto_verify(kind, key, input.view_of(), sig_bytes.view_of())?
+        },
+    }
+    if !verified {
+        fail JoseError.new(
+            .JwsSignatureVerificationFailed,
+            "signature verification failed",
+        )
+    }
+
+    let out_payload: Vec<u8> = match detached_payload {
+        .Some(raw) => {
+            let copy: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+            if raw.len() > 0u64 {
+                copy.push_bytes(raw)
+            }
+            copy
+        },
+        .None => {
+            if b64 {
+                jws_decode_payload_b64(payload_str)?
+            } else {
+                std.bytes.of_str(payload_str)
+            }
+        },
+    }
+
+    VerifyResult {
+        payload: out_payload,
+        protected_header: prot_hdr,
+        unprotected_header: header.clone(),
+        key: key.clone(),
+    }
+}
+
+/// Signs `payload` into a Compact JWS string (`<protected>.<payload>.<signature>`).
+pub fn compact_sign(
+    payload: [u8],
+    protected: JwsHeader,
+    key: Key,
+    opts: SignOptions,
+) -> str needs { JoseCrypto } fails { JoseError } {
+    let (prot_opt, payload_part, sig_b64, _b64): (Option<str>, str, str, bool) = sign_jws_core(
+        payload,
+        .Some(protected.clone()),
+        .None,
+        key,
+        opts,
+        .None,
+        true,
+    )?
+    let prot_b64: str = match prot_opt {
+        .Some(s) => s,
+        .None => fail JoseError.new(.JwsInvalid, "Compact JWS requires a protected header"),
+    }
+    let token: str = "${prot_b64}.${payload_part}.${sig_b64}"
+    if token.len > MAX_TOKEN_BYTES {
+        fail JoseError.new(.JwsInvalid, "JWS token exceeds maximum allowed size")
+    }
+    token
+}
+
+/// Verifies a Compact JWS string using zero-copy `.` byte slicing.
+pub fn compact_verify(
+    jws: str,
+    key: Key,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    let (dot1, dot2): (u64, u64) = jws_split_compact(jws)?
+    let prot_view: view str = jws[0u64..dot1]
+    let payload_view: view str = jws[dot1 + 1u64..dot2]
+    let sig_view: view str = jws[dot2 + 1u64..jws.len]
+    let raw_bytes: Vec<u8> = std.bytes.of_str(jws)
+    verify_jws_core(
+        .Some(prot_view.to_owned()),
+        .None,
+        .None,
+        payload_view.to_owned(),
+        .None,
+        sig_view.to_owned(),
+        key,
+        opts,
+        .Some(raw_bytes.view_of()[0u64..dot2]),
+        true,
+    )?
+}
+
+/// Verifies a detached Compact JWS string (`<protected>..<signature>`) against raw `payload` bytes.
+pub fn compact_verify_detached(
+    jws: str,
+    payload: [u8],
+    key: Key,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    let (dot1, dot2): (u64, u64) = jws_split_compact(jws)?
+    if dot2 != dot1 + 1u64 {
+        fail JoseError.new(.JwsInvalid, "detached Compact JWS payload segment must be empty")
+    }
+    let prot_view: view str = jws[0u64..dot1]
+    let sig_view: view str = jws[dot2 + 1u64..jws.len]
+    verify_jws_core(
+        .Some(prot_view.to_owned()),
+        .None,
+        .None,
+        "",
+        .Some(payload),
+        sig_view.to_owned(),
+        key,
+        opts,
+        .None,
+        true,
+    )?
+}
+
+/// Signs `payload` into a Flattened JSON JWS (`FlattenedJws`).
+///
+/// Per RFC 7797 §6 and `jose@6.3.1`, when `b64: false`, `payload` is returned as `""`.
+pub fn flattened_sign(
+    payload: [u8],
+    protected: Option<JwsHeader>,
+    header: Option<JwsHeader>,
+    key: Key,
+    opts: SignOptions,
+) -> FlattenedJws needs { JoseCrypto } fails { JoseError } {
+    let (prot_b64, encoded_payload, sig_b64, _b64): (Option<str>, str, str, bool) = sign_jws_core(
+        payload,
+        protected,
+        header,
+        key,
+        opts,
+        .None,
+        false,
+    )?
+    FlattenedJws {
+        payload: encoded_payload,
+        protected: prot_b64,
+        header: header.clone(),
+        signature: sig_b64,
+    }
+}
+
+/// Verifies a Flattened JSON JWS (`FlattenedJws`).
+pub fn flattened_verify(
+    jws: FlattenedJws,
+    key: Key,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    verify_jws_core(
+        jws.protected,
+        .None,
+        jws.header,
+        jws.payload,
+        .None,
+        jws.signature,
+        key,
+        opts,
+        .None,
+        false,
+    )?
+}
+
+/// Verifies a detached Flattened JSON JWS against raw `payload` bytes.
+pub fn flattened_verify_detached(
+    jws: FlattenedJws,
+    payload: [u8],
+    key: Key,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    verify_jws_core(
+        jws.protected,
+        .None,
+        jws.header,
+        "",
+        .Some(payload),
+        jws.signature,
+        key,
+        opts,
+        .None,
+        false,
+    )?
+}
+
+/// Signs `payload` with one or more signatures into a General JSON JWS (`GeneralJws`).
+pub fn general_sign(
+    payload: [u8],
+    signatures: [GeneralSignSignature],
+) -> GeneralJws needs { JoseCrypto } fails { JoseError } {
+    if signatures.len() == 0u64 {
+        fail JoseError.new(.JwsInvalid, "at least one signature must be added")
+    }
+    if signatures.len() > MAX_SIGNATURES {
+        fail JoseError.new(.JwsInvalid, "JWS exceeds maximum allowed signature count")
+    }
+    let out_sigs: Vec<GeneralJwsSignature> = Vec.with_capacity<GeneralJwsSignature>(signatures.len())
+    let out_payload: str = ""
+    let cached_b64: Option<str> = .None
+    let seen_b64: Option<bool> = .None
+
+    let i: u64 = 0u64
+    while i < signatures.len() {
+        let entry: GeneralSignSignature = signatures[i]
+        let (prot_b64, enc_payload, sig_b64, sig_uses_b64): (Option<str>, str, str, bool) = sign_jws_core(
+            payload,
+            entry.protected,
+            entry.header,
+            entry.key,
+            entry.opts,
+            cached_b64,
+            false,
+        )?
+        match seen_b64 {
+            .None => {
+                seen_b64 = .Some(sig_uses_b64)
+                out_payload = enc_payload.clone()
+                if sig_uses_b64 {
+                    cached_b64 = .Some(enc_payload)
+                }
+            },
+            .Some(prev) => if prev != sig_uses_b64 {
+                fail JoseError.new(
+                    .JwsInvalid,
+                    "inconsistent use of JWS Unencoded Payload (RFC7797)",
+                )
+            },
+        }
+        out_sigs.push(GeneralJwsSignature {
+            protected: prot_b64,
+            header: entry.header.clone(),
+            signature: sig_b64,
+        })
+        i += 1u64
+    }
+
+    GeneralJws {
+        payload: out_payload,
+        signatures: out_sigs,
+    }
+}
+
+priv fn general_candidate_b64_mode(ph: JwsHeader) -> u8 {
+    match ph.crit {
+        .Some(crit_list) => {
+            if contains_str(crit_list.view_of(), "b64") {
+                match ph.b64 {
+                    .Some(true) => 1u8,
+                    .Some(false) => 2u8,
+                    .None => 0u8,
+                }
+            } else {
+                1u8
+            }
+        },
+        .None => 1u8,
+    }
+}
+
+/// Verifies a General JSON JWS, returning the first signature verified by `key`.
+pub fn general_verify(
+    jws: GeneralJws,
+    key: Key,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    if jws.signatures.len() == 0u64 {
+        fail JoseError.new(.JwsSignatureVerificationFailed, "signature verification failed")
+    }
+    if jws.signatures.len() > MAX_SIGNATURES {
+        fail JoseError.new(.JwsInvalid, "JWS exceeds maximum allowed signature count")
+    }
+
+    let cand_indices: Vec<u64> = Vec.with_capacity<u64>(jws.signatures.len())
+    let cand_headers: Vec<Option<JwsHeader>> = Vec.with_capacity<Option<JwsHeader>>(jws.signatures.len())
+    let payload_encodings: u8 = 0u8
+
+    let i: u64 = 0u64
+    while i < jws.signatures.len() {
+        let entry: GeneralJwsSignature = jws.signatures[i]
+        if entry.protected.is_none() && entry.header.is_none() {
+            i += 1u64
+            continue
+        }
+        let parsed_res: Result<Option<JwsHeader>, JoseError> = match entry.protected.clone() {
+            .Some(encoded) => try {
+                .Some(jws_decode_protected_header(encoded)?)
+            },
+            .None => .Ok(.None),
+        }
+        match parsed_res {
+            .Ok(ph_opt) => {
+                let mode: u8 = match ph_opt.clone() {
+                    .Some(ph) => general_candidate_b64_mode(ph),
+                    .None => 1u8,
+                }
+                payload_encodings = payload_encodings | mode
+                cand_indices.push(i)
+                cand_headers.push(ph_opt)
+            },
+            .Err(_) => (),
+        }
+        i += 1u64
+    }
+
+    if payload_encodings == 3u8 {
+        fail JoseError.new(
+            .JwsInvalid,
+            "inconsistent use of JWS Unencoded Payload (RFC7797)",
+        )
+    }
+
+    let c: u64 = 0u64
+    while c < cand_indices.len() {
+        let entry: GeneralJwsSignature = jws.signatures[cand_indices[c]]
+        let attempt: Result<VerifyResult, JoseError> = try verify_jws_core(
+            entry.protected,
+            cand_headers[c].clone(),
+            entry.header,
+            jws.payload,
+            .None,
+            entry.signature,
+            key,
+            opts,
+            .None,
+            false,
+        )
+        match attempt {
+            .Ok(res) => return res,
+            .Err(_) => (),
+        }
+        c += 1u64
+    }
+
+    fail JoseError.new(.JwsSignatureVerificationFailed, "signature verification failed")
+}

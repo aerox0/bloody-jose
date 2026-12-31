@@ -1,0 +1,589 @@
+namespace bloody_jose
+
+priv fn jt_sign_no_random(
+    payload: [u8],
+    protected: JwsHeader,
+    key: Key,
+    opts: SignOptions,
+) -> str needs { JoseCrypto } fails { JoseError } {
+    compact_sign(payload, protected, key, opts)?
+}
+
+priv fn jt_verify_offline(
+    jws: str,
+    key: Key,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    compact_verify(jws, key, opts)?
+}
+
+priv fn jt_flattened_sign_no_random(
+    payload: [u8],
+    protected: Option<JwsHeader>,
+    header: Option<JwsHeader>,
+    key: Key,
+    opts: SignOptions,
+) -> FlattenedJws needs { JoseCrypto } fails { JoseError } {
+    flattened_sign(payload, protected, header, key, opts)?
+}
+
+priv fn jt_flattened_verify_offline(
+    jws: FlattenedJws,
+    key: Key,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    flattened_verify(jws, key, opts)?
+}
+
+priv fn jt_general_sign_no_random(
+    payload: [u8],
+    signatures: [GeneralSignSignature],
+) -> GeneralJws needs { JoseCrypto } fails { JoseError } {
+    general_sign(payload, signatures)?
+}
+
+priv fn jt_general_verify_offline(
+    jws: GeneralJws,
+    key: Key,
+    opts: VerifyOptions,
+) -> VerifyResult needs { JoseCrypto } fails { JoseError } {
+    general_verify(jws, key, opts)?
+}
+
+priv fn jt_header_alg(alg: str) -> JwsHeader {
+    JwsHeader.with_alg(alg)
+}
+
+priv fn jt_assert_verify_fails(
+    jws: str,
+    key: Key,
+    opts: VerifyOptions,
+    expected_a: JoseErrorCode,
+    expected_b: JoseErrorCode,
+) needs { JoseCrypto } {
+    let failed: bool = try {
+        let _ = compact_verify(jws, key, opts)?
+        false
+    } catch {
+        e => {
+            assert e.code == expected_a || e.code == expected_b
+            true
+        },
+    }
+    assert failed
+}
+
+priv fn jt_assert_flattened_verify_fails(
+    jws: FlattenedJws,
+    key: Key,
+    opts: VerifyOptions,
+    expected_a: JoseErrorCode,
+    expected_b: JoseErrorCode,
+) needs { JoseCrypto } {
+    let failed: bool = try {
+        let _ = flattened_verify(jws, key, opts)?
+        false
+    } catch {
+        e => {
+            assert e.code == expected_a || e.code == expected_b
+            true
+        },
+    }
+    assert failed
+}
+
+priv fn jt_assert_sign_fails(
+    payload: [u8],
+    protected: JwsHeader,
+    key: Key,
+    opts: SignOptions,
+    expected_a: JoseErrorCode,
+    expected_b: JoseErrorCode,
+) needs { JoseCrypto } {
+    let failed: bool = try {
+        let _ = compact_sign(payload, protected, key, opts)?
+        false
+    } catch {
+        e => {
+            assert e.code == expected_a || e.code == expected_b
+            true
+        },
+    }
+    assert failed
+}
+
+priv fn jt_make_compact_token(header_json: str, payload_b64: str, sig_b64: str) -> str {
+    let hdr_bytes: Vec<u8> = std.bytes.of_str(header_json)
+    let hdr_b64: str = b64url_encode(hdr_bytes.view_of())
+    "${hdr_b64}.${payload_b64}.${sig_b64}"
+}
+
+priv fn jt_assert_compact_round_trip(
+    alg: str,
+    sign_key: Key,
+    verify_key: Key,
+) needs { JoseCrypto } fails { JoseError } {
+    let payload: Vec<u8> = std.bytes.of_str("{\"sub\":\"alice\",\"role\":\"admin\"}")
+    let hdr: JwsHeader = jt_header_alg(alg)
+    let token: str = jt_sign_no_random(payload.view_of(), hdr, sign_key, SignOptions.default())?
+    let res: VerifyResult = jt_verify_offline(token, verify_key, VerifyOptions.default())?
+    assert ct_eq_bytes(res.payload.view_of(), payload.view_of())
+    match res.protected_header {
+        .Some(ph) => assert ph.alg == .Some(alg.clone()),
+        .None => assert false,
+    }
+    assert res.unprotected_header.is_none()
+
+    // Tampering with payload must fail signature verification.
+    let dot1: u64 = 0u64
+    let dot2: u64 = 0u64
+    let found: u64 = 0u64
+    let i: u64 = 0u64
+    while i < token.len {
+        if token.byte(i) == 0x2eu8 {
+            if found == 0u64 {
+                dot1 = i
+            } else {
+                dot2 = i
+            }
+            found += 1u64
+        }
+        i += 1u64
+    }
+    assert found == 2u64
+    let p_part: view str = token[0u64..dot1]
+    let s_part: view str = token[dot2 + 1u64..token.len]
+    let tampered: str = "${p_part}.dGFtcGVyZWQ.${s_part}"
+    jt_assert_verify_fails(
+        tampered,
+        verify_key,
+        VerifyOptions.default(),
+        .JwsSignatureVerificationFailed,
+        .JwsSignatureVerificationFailed,
+    )
+}
+
+test "jws_compact_all_14_algorithms_round_trip" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let hs_algs: [str; 3] = ["HS256", "HS384", "HS512"]
+        let i: u64 = 0u64
+        while i < 3u64 {
+            let alg: str = hs_algs[i]
+            let key: Key = generate_secret(alg)?
+            jt_assert_compact_round_trip(alg, key, key)?
+            i += 1u64
+        }
+
+        let rsa_kp: KeyPair = generate_key_pair(
+            "RS256",
+            GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None },
+        )?
+        let rsa_priv_bare: Key = Key {
+            material: rsa_kp.private_key.material.clone(),
+            kid: .None,
+            alg: .None,
+            use_: .None,
+            key_ops: .None,
+            ext: .None,
+        }
+        let rsa_pub_bare: Key = Key {
+            material: rsa_kp.public_key.material.clone(),
+            kid: .None,
+            alg: .None,
+            use_: .None,
+            key_ops: .None,
+            ext: .None,
+        }
+        let rsa_algs: [str; 6] = ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512"]
+        let r: u64 = 0u64
+        while r < 6u64 {
+            jt_assert_compact_round_trip(rsa_algs[r], rsa_priv_bare, rsa_pub_bare)?
+            r += 1u64
+        }
+
+        let ec_algs: [str; 3] = ["ES256", "ES384", "ES512"]
+        let e: u64 = 0u64
+        while e < 3u64 {
+            let alg: str = ec_algs[e]
+            let kp: KeyPair = generate_key_pair(
+                alg,
+                GenerateKeyPairOptions { modulus_length: 0u64, crv: .None },
+            )?
+            jt_assert_compact_round_trip(alg, kp.private_key, kp.public_key)?
+            e += 1u64
+        }
+
+        let ed_algs: [str; 2] = ["EdDSA", "Ed25519"]
+        let d: u64 = 0u64
+        while d < 2u64 {
+            let alg: str = ed_algs[d]
+            let kp: KeyPair = generate_key_pair(
+                alg,
+                GenerateKeyPairOptions { modulus_length: 0u64, crv: .None },
+            )?
+            jt_assert_compact_round_trip(alg, kp.private_key, kp.public_key)?
+            d += 1u64
+        }
+    }
+}
+
+test "jws_flattened_and_general_multi_signature" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let hs_key: Key = generate_secret("HS256")?
+        let es_kp: KeyPair = generate_key_pair(
+            "ES256",
+            GenerateKeyPairOptions { modulus_length: 0u64, crv: .None },
+        )?
+        let ed_kp: KeyPair = generate_key_pair(
+            "Ed25519",
+            GenerateKeyPairOptions { modulus_length: 0u64, crv: .None },
+        )?
+        let payload: Vec<u8> = std.bytes.of_str("multi-sig payload")
+
+        // Flattened with algorithm in unprotected header only.
+        let flat: FlattenedJws = jt_flattened_sign_no_random(
+            payload.view_of(),
+            .None,
+            .Some(jt_header_alg("HS256")),
+            hs_key,
+            SignOptions.default(),
+        )?
+        assert flat.protected.is_none()
+        assert flat.header.is_some()
+        let flat_res: VerifyResult = jt_flattened_verify_offline(
+            flat,
+            hs_key,
+            VerifyOptions.default(),
+        )?
+        assert ct_eq_bytes(flat_res.payload.view_of(), payload.view_of())
+        assert flat_res.protected_header.is_none()
+        assert flat_res.unprotected_header.is_some()
+
+        // Disjoint header parameters violation between protected and header must fail.
+        let overlap_prot: JwsHeader = jt_header_alg("HS256")
+        overlap_prot.kid = .Some("k1")
+        let overlap_hdr: JwsHeader = JwsHeader.new()
+        overlap_hdr.kid = .Some("k2")
+        let overlap_sign_failed: bool = try {
+            let _ = flattened_sign(
+                payload.view_of(),
+                .Some(overlap_prot.clone()),
+                .Some(overlap_hdr.clone()),
+                hs_key,
+                SignOptions.default(),
+            )?
+            false
+        } catch {
+            e => {
+                assert e.code == .JwsInvalid
+                true
+            },
+        }
+        assert overlap_sign_failed
+
+        let valid_flat: FlattenedJws = flattened_sign(
+            payload.view_of(),
+            .Some(overlap_prot),
+            .None,
+            hs_key,
+            SignOptions.default(),
+        )?
+        let tampered_flat: FlattenedJws = FlattenedJws {
+            payload: valid_flat.payload,
+            protected: valid_flat.protected,
+            header: .Some(overlap_hdr),
+            signature: valid_flat.signature,
+        }
+        jt_assert_flattened_verify_fails(
+            tampered_flat,
+            hs_key,
+            VerifyOptions.default(),
+            .JwsInvalid,
+            .JwsInvalid,
+        )
+
+        // General JWS with 3 distinct keys/algorithms.
+        let sigs: Vec<GeneralSignSignature> = Vec.new<GeneralSignSignature>()
+        sigs.push(GeneralSignSignature {
+            protected: .Some(jt_header_alg("HS256")),
+            header: .None,
+            key: hs_key.clone(),
+            opts: SignOptions.default(),
+        })
+        sigs.push(GeneralSignSignature {
+            protected: .Some(jt_header_alg("ES256")),
+            header: .None,
+            key: es_kp.private_key,
+            opts: SignOptions.default(),
+        })
+        sigs.push(GeneralSignSignature {
+            protected: .Some(jt_header_alg("Ed25519")),
+            header: .None,
+            key: ed_kp.private_key,
+            opts: SignOptions.default(),
+        })
+        let gen: GeneralJws = jt_general_sign_no_random(payload.view_of(), sigs.view_of())?
+        assert gen.signatures.len() == 3u64
+
+        let v1: VerifyResult = jt_general_verify_offline(gen, hs_key, VerifyOptions.default())?
+        assert ct_eq_bytes(v1.payload.view_of(), payload.view_of())
+        let v2: VerifyResult = jt_general_verify_offline(gen, es_kp.public_key, VerifyOptions.default())?
+        assert ct_eq_bytes(v2.payload.view_of(), payload.view_of())
+        let v3: VerifyResult = jt_general_verify_offline(gen, ed_kp.public_key, VerifyOptions.default())?
+        assert ct_eq_bytes(v3.payload.view_of(), payload.view_of())
+
+        // Wrong key must fail with ERR_JWS_SIGNATURE_VERIFICATION_FAILED.
+        let wrong_key: Key = generate_secret("HS256")?
+        let gen_wrong_failed: bool = try {
+            let _ = general_verify(gen, wrong_key, VerifyOptions.default())?
+            false
+        } catch {
+            e => {
+                assert e.code == .JwsSignatureVerificationFailed
+                true
+            },
+        }
+        assert gen_wrong_failed
+    }
+}
+
+test "jws_rfc7797_b64_false_attached_and_detached" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let key: Key = generate_secret("HS256")?
+        let payload: Vec<u8> = std.bytes.of_str("$.02")
+
+        // Compact b64: false rejects '.' in payload per RFC 7797 §5.2.
+        let crit_b64: Vec<str> = Vec.new<str>()
+        crit_b64.push("b64")
+        let b64_hdr: JwsHeader = jt_header_alg("HS256")
+        b64_hdr.crit = .Some(crit_b64.clone())
+        b64_hdr.b64 = .Some(false)
+        jt_assert_sign_fails(
+            payload.view_of(),
+            b64_hdr,
+            key,
+            SignOptions.default(),
+            .JwsInvalid,
+            .JwsInvalid,
+        )
+
+        // Compact b64: false rejects non-ASCII bytes.
+        let non_ascii: [u8; 2] = [0xc3u8, 0xa9u8]
+        jt_assert_sign_fails(
+            non_ascii,
+            b64_hdr,
+            key,
+            SignOptions.default(),
+            .JwsInvalid,
+            .JwsInvalid,
+        )
+
+        // Compact b64: false attached without '.' succeeds when allow_b64_false is true.
+        let safe_payload: Vec<u8> = std.bytes.of_str("hello-world")
+        let compact_unenc: str = compact_sign(
+            safe_payload.view_of(),
+            b64_hdr,
+            key,
+            SignOptions.default(),
+        )?
+        assert compact_unenc.contains(".hello-world.")
+
+        // Disallowed when allow_b64_false is false.
+        jt_assert_verify_fails(
+            compact_unenc,
+            key,
+            VerifyOptions { algorithms: .None, crit: Vec.new<str>(), allow_b64_false: false },
+            .NotSupported,
+            .JwsInvalid,
+        )
+
+        let allow_opts: VerifyOptions = VerifyOptions {
+            algorithms: .None,
+            crit: Vec.new<str>(),
+            allow_b64_false: true,
+        }
+        let ok_res: VerifyResult = compact_verify(compact_unenc, key, allow_opts)?
+        assert ct_eq_bytes(ok_res.payload.view_of(), safe_payload.view_of())
+
+        // Flattened b64: false returns empty payload (detached) and accepts '.' + non-ASCII.
+        let dot_utf8: Vec<u8> = std.bytes.of_str("$.02 café")
+        let flat_unenc: FlattenedJws = flattened_sign(
+            dot_utf8.view_of(),
+            .Some(b64_hdr),
+            .None,
+            key,
+            SignOptions.default(),
+        )?
+        assert flat_unenc.payload == ""
+
+        // Verify by reattaching payload string.
+        let attached: FlattenedJws = FlattenedJws {
+            payload: "$.02 café",
+            protected: flat_unenc.protected.clone(),
+            header: .None,
+            signature: flat_unenc.signature.clone(),
+        }
+        let attached_res: VerifyResult = flattened_verify(attached, key, allow_opts)?
+        assert ct_eq_bytes(attached_res.payload.view_of(), dot_utf8.view_of())
+
+        // Verify detached bytes directly.
+        let detached_res: VerifyResult = flattened_verify_detached(
+            flat_unenc,
+            dot_utf8.view_of(),
+            key,
+            allow_opts,
+        )?
+        assert ct_eq_bytes(detached_res.payload.view_of(), dot_utf8.view_of())
+    }
+}
+
+test "jws_crit_and_security_rejections" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let hs_key: Key = generate_secret("HS256")?
+        let payload: Vec<u8> = std.bytes.of_str("hi")
+
+        // Unknown crit rejected on sign and verify unless whitelisted in opts.crit.
+        let crit_vec: Vec<str> = Vec.new<str>()
+        crit_vec.push("exp_ext")
+        let ext_hdr: JwsHeader = jt_header_alg("HS256")
+        ext_hdr.crit = .Some(crit_vec.clone())
+        ext_hdr.extra.insert_str_view("exp_ext", std.json.Value.Bool { value: true })
+
+        jt_assert_sign_fails(
+            payload.view_of(),
+            ext_hdr,
+            hs_key,
+            SignOptions.default(),
+            .NotSupported,
+            .NotSupported,
+        )
+
+        let signed_ext: str = compact_sign(
+            payload.view_of(),
+            ext_hdr,
+            hs_key,
+            SignOptions { crit: crit_vec.clone() },
+        )?
+        jt_assert_verify_fails(
+            signed_ext,
+            hs_key,
+            VerifyOptions.default(),
+            .NotSupported,
+            .NotSupported,
+        )
+        let ok_ext: VerifyResult = compact_verify(
+            signed_ext,
+            hs_key,
+            VerifyOptions { algorithms: .None, crit: crit_vec, allow_b64_false: false },
+        )?
+        assert ct_eq_bytes(ok_ext.payload.view_of(), payload.view_of())
+
+        // Empty crit array rejected.
+        let empty_crit: str = jt_make_compact_token("{\"alg\":\"HS256\",\"crit\":[]}", "aGk", "AAAA")
+        jt_assert_verify_fails(empty_crit, hs_key, VerifyOptions.default(), .JwsInvalid, .JwsInvalid)
+
+        // alg: "none" rejected even if allowed in opts.algorithms.
+        let none_tok: str = jt_make_compact_token("{\"alg\":\"none\"}", "aGk", "")
+        jt_assert_verify_fails(none_tok, hs_key, VerifyOptions.default(), .JwsInvalid, .AlgNotAllowed)
+        let allow_none: Vec<str> = Vec.new<str>()
+        allow_none.push("none")
+        jt_assert_verify_fails(
+            none_tok,
+            hs_key,
+            VerifyOptions { algorithms: .Some(allow_none), crit: Vec.new<str>(), allow_b64_false: false },
+            .JwsInvalid,
+            .AlgNotAllowed,
+        )
+
+        // Missing alg rejected.
+        let missing_alg: str = jt_make_compact_token("{\"typ\":\"JWT\"}", "aGk", "AAAA")
+        jt_assert_verify_fails(missing_alg, hs_key, VerifyOptions.default(), .JwsInvalid, .JwsInvalid)
+
+        // Duplicate JSON keys in protected header rejected.
+        let dup_hdr: str = jt_make_compact_token("{\"alg\":\"HS256\",\"alg\":\"none\"}", "aGk", "AAAA")
+        jt_assert_verify_fails(dup_hdr, hs_key, VerifyOptions.default(), .JwsInvalid, .JwsInvalid)
+
+        // Disallowed algorithm in opts.algorithms rejected with ERR_JOSE_ALG_NOT_ALLOWED.
+        let hs_tok: str = compact_sign(payload.view_of(), jt_header_alg("HS256"), hs_key, SignOptions.default())?
+        let only_rs: Vec<str> = Vec.new<str>()
+        only_rs.push("RS256")
+        jt_assert_verify_fails(
+            hs_tok,
+            hs_key,
+            VerifyOptions { algorithms: .Some(only_rs), crit: Vec.new<str>(), allow_b64_false: false },
+            .AlgNotAllowed,
+            .AlgNotAllowed,
+        )
+
+        // Malformed compact JWS (wrong segment count).
+        jt_assert_verify_fails("a.b", hs_key, VerifyOptions.default(), .JwsInvalid, .JwsInvalid)
+        jt_assert_verify_fails("a.b.c.d", hs_key, VerifyOptions.default(), .JwsInvalid, .JwsInvalid)
+
+        // Alg/key confusion: RSA, EC, and OKP public keys MUST fail on HS256 without computing HMAC.
+        let rsa_kp: KeyPair = generate_key_pair(
+            "RS256",
+            GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None },
+        )?
+        let rsa_bare: Key = Key {
+            material: rsa_kp.public_key.material.clone(),
+            kid: .None,
+            alg: .None,
+            use_: .None,
+            key_ops: .None,
+            ext: .None,
+        }
+        let ec_kp: KeyPair = generate_key_pair(
+            "ES256",
+            GenerateKeyPairOptions { modulus_length: 0u64, crv: .None },
+        )?
+        let ec_bare: Key = Key {
+            material: ec_kp.public_key.material.clone(),
+            kid: .None,
+            alg: .None,
+            use_: .None,
+            key_ops: .None,
+            ext: .None,
+        }
+        let okp_kp: KeyPair = generate_key_pair(
+            "Ed25519",
+            GenerateKeyPairOptions { modulus_length: 0u64, crv: .None },
+        )?
+        let okp_bare: Key = Key {
+            material: okp_kp.public_key.material.clone(),
+            kid: .None,
+            alg: .None,
+            use_: .None,
+            key_ops: .None,
+            ext: .None,
+        }
+        jt_assert_verify_fails(hs_tok, rsa_kp.public_key, VerifyOptions.default(), .JwsInvalid, .AlgNotAllowed)
+        jt_assert_verify_fails(hs_tok, rsa_bare, VerifyOptions.default(), .JwsInvalid, .AlgNotAllowed)
+        jt_assert_verify_fails(hs_tok, ec_kp.public_key, VerifyOptions.default(), .JwsInvalid, .AlgNotAllowed)
+        jt_assert_verify_fails(hs_tok, ec_bare, VerifyOptions.default(), .JwsInvalid, .AlgNotAllowed)
+        jt_assert_verify_fails(hs_tok, okp_kp.public_key, VerifyOptions.default(), .JwsInvalid, .AlgNotAllowed)
+        jt_assert_verify_fails(hs_tok, okp_bare, VerifyOptions.default(), .JwsInvalid, .AlgNotAllowed)
+
+        // JWK use: "enc" and mismatched key_ops rejected.
+        let enc_key: Key = Key {
+            material: hs_key.material.clone(),
+            kid: .None,
+            alg: .None,
+            use_: .Some("enc"),
+            key_ops: .None,
+            ext: .None,
+        }
+        jt_assert_verify_fails(hs_tok, enc_key, VerifyOptions.default(), .JwsInvalid, .JwsInvalid)
+
+        let sign_only_ops: Vec<str> = Vec.new<str>()
+        sign_only_ops.push("sign")
+        let sign_only_key: Key = Key {
+            material: hs_key.material.clone(),
+            kid: .None,
+            alg: .None,
+            use_: .None,
+            key_ops: .Some(sign_only_ops),
+            ext: .None,
+        }
+        jt_assert_verify_fails(hs_tok, sign_only_key, VerifyOptions.default(), .JwsInvalid, .JwsInvalid)
+    }
+}
