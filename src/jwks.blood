@@ -25,6 +25,7 @@ pub struct JoseHeader {
     pub x5t: Option<str>,
     pub x5t_s256: Option<str>,
     pub crit: Option<Vec<str>>,
+    pub kid_invalid: bool = false,
 }
 
 /// Returns an empty `JoseHeader`.
@@ -40,6 +41,7 @@ pub fn JoseHeader.new() -> JoseHeader {
         x5t: .None,
         x5t_s256: .None,
         crit: .None,
+        kid_invalid: false,
     }
 }
 
@@ -66,6 +68,7 @@ pub fn JoseHeader.from_jws(hdr: JwsHeader) -> JoseHeader {
         x5t: hdr.x5t.clone(),
         x5t_s256: hdr.x5t_s256.clone(),
         crit: hdr.crit.clone(),
+        kid_invalid: hdr.kid.is_none() && hdr.extra.contains_str("kid"),
     }
 }
 
@@ -82,14 +85,22 @@ pub fn JoseHeader.from_jwe(hdr: JweHeader) -> JoseHeader {
         x5t: hdr.x5t.clone(),
         x5t_s256: hdr.x5t_s256.clone(),
         crit: hdr.crit.clone(),
+        kid_invalid: hdr.kid.is_none() && hdr.extra.contains_str("kid"),
     }
 }
 
 priv fn jwks_overlay_jose_header(base: JoseHeader, overlay: JoseHeader) -> JoseHeader {
+    let (kid, kid_invalid): (Option<str>, bool) = if overlay.kid.is_some() {
+        (overlay.kid.clone(), false)
+    } else if overlay.kid_invalid {
+        (.None, true)
+    } else {
+        (base.kid.clone(), base.kid_invalid)
+    }
     JoseHeader {
         alg: match overlay.alg { .Some(v) => .Some(v.clone()), .None => base.alg.clone() },
         enc: match overlay.enc { .Some(v) => .Some(v.clone()), .None => base.enc.clone() },
-        kid: match overlay.kid { .Some(v) => .Some(v.clone()), .None => base.kid.clone() },
+        kid: kid,
         use_: match overlay.use_ { .Some(v) => .Some(v.clone()), .None => base.use_.clone() },
         crv: match overlay.crv { .Some(v) => .Some(v.clone()), .None => base.crv.clone() },
         jwk: match overlay.jwk { .Some(v) => .Some(v.clone()), .None => base.jwk.clone() },
@@ -97,6 +108,7 @@ priv fn jwks_overlay_jose_header(base: JoseHeader, overlay: JoseHeader) -> JoseH
         x5t: match overlay.x5t { .Some(v) => .Some(v.clone()), .None => base.x5t.clone() },
         x5t_s256: match overlay.x5t_s256 { .Some(v) => .Some(v.clone()), .None => base.x5t_s256.clone() },
         crit: match overlay.crit { .Some(v) => .Some(v.clone()), .None => base.crit.clone() },
+        kid_invalid: kid_invalid,
     }
 }
 
@@ -417,7 +429,7 @@ priv fn jwks_entry_matches(
     alg: str,
     mode: JwksLookupMode,
 ) -> bool {
-    if !entry.ext_valid || !entry.key_ops_valid || !entry.alg_valid || !entry.use_valid {
+    if !entry.ext_valid || !entry.key_ops_valid || !entry.alg_valid || !entry.use_valid || header.kid_invalid {
         return false
     }
     match (header.kid.clone(), entry.kid.clone()) {
@@ -1060,34 +1072,32 @@ priv fn jwks_resolve_remote_candidates_once(
     header: JoseHeader,
     mode: JwksLookupMode,
     max_count: u64,
-    allow_reload: bool,
-) -> (Vec<Key>, u64, bool) needs { JoseCrypto, JwksFetcher, std.sys.Clock } fails { JoseError } {
+    mut reloaded_this_call: bool,
+) -> (Vec<Key>, u64) needs { JoseCrypto, JwksFetcher, std.sys.Clock } fails { JoseError } {
     jwks_check_alg_supported_for_mode(header, mode)?
     let now_ms: i64 = jwks_now_unix_ms()
-    let did_reload: bool = false
-    if r.local.is_none() || (allow_reload && !jwks_is_fresh(r.uat_ms, r.effective_max_age_ms, now_ms)) {
+    if !reloaded_this_call && (r.local.is_none() || !jwks_is_fresh(r.uat_ms, r.effective_max_age_ms, now_ms)) {
+        reloaded_this_call = true
         r.reload()?
-        did_reload = true
     }
     let local: LocalJwkSet = match r.local.clone() {
         .Some(l) => l,
         .None => fail JoseError.new(.JwksInvalid, "remote JWKS cache is empty"),
     }
     let (keys, match_count): (Vec<Key>, u64) = jwks_resolve_candidates(local, header, mode, max_count)?
-    if match_count == 0u64 && !did_reload && allow_reload {
+    if match_count == 0u64 && !reloaded_this_call {
         let after_ms: i64 = jwks_now_unix_ms()
         if !jwks_is_fresh(r.uat_ms, r.opts.cooldown_duration_ms, after_ms) {
+            reloaded_this_call = true
             r.reload()?
-            did_reload = true
             let reloaded: LocalJwkSet = match r.local.clone() {
                 .Some(l) => l,
                 .None => fail JoseError.new(.JwksInvalid, "remote JWKS cache is empty"),
             }
-            let (rkeys, rcount): (Vec<Key>, u64) = jwks_resolve_candidates(reloaded, header, mode, max_count)?
-            return (rkeys, rcount, true)
+            return jwks_resolve_candidates(reloaded, header, mode, max_count)?
         }
     }
-    (keys, match_count, did_reload)
+    (keys, match_count)
 }
 
 priv fn jwks_resolve_remote_candidates(
@@ -1096,9 +1106,8 @@ priv fn jwks_resolve_remote_candidates(
     mode: JwksLookupMode,
     max_count: u64,
 ) -> (Vec<Key>, u64) needs { JoseCrypto, JwksFetcher, std.sys.Clock } fails { JoseError } {
-    let (keys, match_count, _did): (Vec<Key>, u64, bool) =
-        jwks_resolve_remote_candidates_once(mut r, header, mode, max_count, true)?
-    (keys, match_count)
+    let reloaded_this_call: bool = false
+    jwks_resolve_remote_candidates_once(mut r, header, mode, max_count, mut reloaded_this_call)?
 }
 
 priv fn jwks_scan_dots(token: str) -> Vec<u64> {
@@ -1766,13 +1775,10 @@ pub fn general_verify_remote(
             continue
         }
         let remaining: u64 = MAX_JWKS_CANDIDATES_TRIED - tried
-        let resolved: Result<(Vec<Key>, u64, bool), JoseError> =
-            try jwks_resolve_remote_candidates_once(mut jwks, hdr, .JwsVerify, remaining, !reloaded_this_call)
+        let resolved: Result<(Vec<Key>, u64), JoseError> =
+            try jwks_resolve_remote_candidates_once(mut jwks, hdr, .JwsVerify, remaining, mut reloaded_this_call)
         match resolved {
-            .Ok((keys, match_count, did_reload)) => {
-                if did_reload {
-                    reloaded_this_call = true
-                }
+            .Ok((keys, match_count)) => {
                 tried += match_count
                 let k: u64 = 0u64
                 while k < keys.len() {
@@ -1784,7 +1790,9 @@ pub fn general_verify_remote(
                     k += 1u64
                 }
             },
-            .Err(_) => (),
+            .Err(_) => if jwks.local.is_none() {
+                break
+            },
         }
         i += 1u64
     }
@@ -1843,13 +1851,10 @@ pub fn general_decrypt_remote(
             continue
         }
         let remaining: u64 = MAX_JWKS_CANDIDATES_TRIED - tried
-        let resolved: Result<(Vec<Key>, u64, bool), JoseError> =
-            try jwks_resolve_remote_candidates_once(mut jwks, hdr, .JweDecrypt, remaining, !reloaded_this_call)
+        let resolved: Result<(Vec<Key>, u64), JoseError> =
+            try jwks_resolve_remote_candidates_once(mut jwks, hdr, .JweDecrypt, remaining, mut reloaded_this_call)
         match resolved {
-            .Ok((keys, match_count, did_reload)) => {
-                if did_reload {
-                    reloaded_this_call = true
-                }
+            .Ok((keys, match_count)) => {
                 tried += match_count
                 let k: u64 = 0u64
                 while k < keys.len() {
@@ -1861,7 +1866,9 @@ pub fn general_decrypt_remote(
                     k += 1u64
                 }
             },
-            .Err(_) => (),
+            .Err(_) => if jwks.local.is_none() {
+                break
+            },
         }
         i += 1u64
     }

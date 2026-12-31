@@ -308,20 +308,30 @@ describe("Deterministic seeded differential property/fuzz suite (bloody-jose <->
 
       const jOut = await (async () => {
         try {
-          await jose.jwtVerify(tok, hs256, joseOpts);
-          return { ok: true, code: null, claim: null, reason: null };
+          const r = await jose.jwtVerify(tok, hs256, joseOpts);
+          return { ok: true, code: null, claim: null, reason: null, payload: r.payload, alg: r.protectedHeader.alg };
         } catch (err: unknown) {
           const e = err as { code?: string; claim?: string; reason?: string };
-          return { ok: false, code: e.code ?? null, claim: e.claim ?? null, reason: e.reason ?? null };
+          return { ok: false, code: e.code ?? null, claim: e.claim ?? null, reason: e.reason ?? null, payload: null, alg: null };
         }
       })();
       const pOut = await (async () => {
         try {
-          await probe.call("jwt_verify", { jwt: tok, keyJwk: hs256Jwk, ...probeOpts });
-          return { ok: true, code: null, claim: null, reason: null };
+          const r = await probe.call<{ payloadJson: string; protectedHeaderJson: string }>(
+            "jwt_verify",
+            { jwt: tok, keyJwk: hs256Jwk, ...probeOpts },
+          );
+          return {
+            ok: true,
+            code: null,
+            claim: null,
+            reason: null,
+            payload: JSON.parse(r.payloadJson),
+            alg: JSON.parse(r.protectedHeaderJson).alg,
+          };
         } catch (err: unknown) {
           if (err instanceof ProbeRpcError) {
-            return { ok: false, code: err.code, claim: err.claim, reason: err.reason };
+            return { ok: false, code: err.code, claim: err.claim, reason: err.reason, payload: null, alg: null };
           }
           throw err;
         }
@@ -373,34 +383,68 @@ describe("Deterministic seeded differential property/fuzz suite (bloody-jose <->
       expect(pJwe.code, `jwe fuzz ${tok}`).toBe(jJwe.code);
     }
 
-    // Randomized duration strings tested against SignJWT.setExpirationTime + decodeJwt
-    const units = ["s", "sec", "secs", "second", "seconds", "m", "min", "mins", "minute", "minutes", "h", "hr", "hrs", "hour", "hours", "d", "day", "days", "w", "week", "weeks", "y", "yr", "yrs", "year", "years"];
-    for (let i = 0; i < 40; i++) {
-      const num = rng.bool() ? `${rng.int(50)}` : `${rng.int(20)}.${rng.int(10)}`;
+    // Non-canonical base64url fuzz inputs MUST always be rejected cleanly by bloody-jose (zero panics)
+    const nonCanonB64 = [
+      "AA==",
+      "AB", // 2-char trailing 4 pad bits non-zero
+      "AAB", // 3-char trailing 2 pad bits non-zero
+      "AA+A",
+      "AA/A",
+      "AA AA",
+      "AA\nAA",
+      "AA\tAA",
+      "A€AA",
+      "A", // length % 4 === 1
+    ];
+    for (const bad of nonCanonB64) {
+      const r = await runErrCode(() => probe.call("b64url_decode", { input: bad }));
+      expect(r.ok, `non-canon b64url ${JSON.stringify(bad)}`).toBe(false);
+    }
+
+    // Exact deterministic duration parity (zero wall-clock slack) matching panva/jose secs.ts
+    const unitMults: Record<string, number> = {
+      s: 1, sec: 1, secs: 1, second: 1, seconds: 1,
+      m: 60, min: 60, mins: 60, minute: 60, minutes: 60,
+      h: 3600, hr: 3600, hrs: 3600, hour: 3600, hours: 3600,
+      d: 86400, day: 86400, days: 86400,
+      w: 604800, week: 604800, weeks: 604800,
+      y: 31557600, yr: 31557600, yrs: 31557600, year: 31557600, years: 31557600,
+    };
+    const units = Object.keys(unitMults);
+    for (let i = 0; i < 60; i++) {
+      const numVal = rng.bool() ? rng.int(50) : Number(`${rng.int(20)}.${rng.int(10)}`);
+      const numStr = String(numVal);
       const unit = rng.pick(units);
+      const mult = unitMults[unit]!;
       const sp = rng.bool() ? " " : "";
       const mode = rng.int(5);
-      let spec = `${num}${sp}${unit}`;
-      if (mode === 1) spec = `+${sp}${spec}`;
-      else if (mode === 2) spec = `-${sp}${spec}`;
-      else if (mode === 3) spec = `${spec} ago`;
-      else if (mode === 4) spec = `${spec} from now`;
+      let spec = `${numStr}${sp}${unit}`;
+      let sign = 1;
+      if (mode === 1) {
+        spec = `+${sp}${spec}`;
+      } else if (mode === 2) {
+        spec = `-${sp}${spec}`;
+        sign = -1;
+      } else if (mode === 3) {
+        spec = `${spec} ago`;
+        sign = -1;
+      } else if (mode === 4) {
+        spec = `${spec} from now`;
+      }
+      const expectedSecs = sign * Math.round(numVal * mult) || 0;
+      const pDur = await probe.call<{ seconds: number }>("parse_duration_seconds", { spec });
+      expect(pDur.seconds, `spec="${spec}"`).toBe(expectedSecs);
+    }
 
-      const jTok = await new jose.SignJWT({})
-        .setProtectedHeader({ alg: "HS256" })
-        .setIssuedAt(1_000_000)
-        .setExpirationTime(spec)
-        .sign(hs256);
-      const pTok = await probe.call<{ jwt: string }>("jwt_sign", {
-        protectedHeaderJson: JSON.stringify({ alg: "HS256" }),
-        keyJwk: hs256Jwk,
-        iat: 1_000_000,
-        expStr: spec,
-      });
-      // Compare delta relative to current time (within 1s clock skew across both calls)
-      const jExp = jose.decodeJwt(jTok).exp as number;
-      const pExp = jose.decodeJwt(pTok.jwt).exp as number;
-      expect(Math.abs(pExp - jExp), `spec="${spec}"`).toBeLessThanOrEqual(2);
+    // Invalid duration strings rejected differentially against jose.SignJWT.setExpirationTime
+    for (const badSpec of ["", "10", "5ms", "+5s ago", "-5s from now", "5s  ago", "  5s", "5s ", ".5s", "5.s", "NaNs"]) {
+      const [jBad, pBad] = await Promise.all([
+        runErrCode(() => new jose.SignJWT({}).setProtectedHeader({ alg: "HS256" }).setExpirationTime(badSpec).sign(hs256)),
+        runErrCode(() => probe.call("parse_duration_seconds", { spec: badSpec })),
+      ]);
+      expect(jBad.ok, `badSpec="${badSpec}"`).toBe(false);
+      expect(pBad.ok, `badSpec="${badSpec}"`).toBe(false);
+      expect(pBad.code, `badSpec="${badSpec}"`).toBe("ERR_JWT_INVALID");
     }
   }, 60_000);
 });

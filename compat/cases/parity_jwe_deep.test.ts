@@ -1,8 +1,32 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { createCipheriv, createHmac, randomBytes } from "node:crypto";
+import { createCipheriv, pbkdf2Sync, randomBytes } from "node:crypto";
 import { deflateRawSync } from "node:zlib";
 import * as jose from "jose";
 import { ProbeClient, ProbeRpcError } from "../harness/probe";
+
+async function buildPbes2CompactWithRawHeader(
+  rawHeaderJson: string,
+  password: Uint8Array,
+  p2sRaw: Buffer,
+  p2c: number,
+  plaintext: Uint8Array,
+): Promise<string> {
+  // Build PBES2-HS256+A128KW + A128GCM compact JWE using literal rawHeaderJson as protected header.
+  const alg = "PBES2-HS256+A128KW";
+  const salt = Buffer.concat([Buffer.from(alg, "utf8"), Buffer.from([0x00]), p2sRaw]);
+  const kekBytes = pbkdf2Sync(password, salt, p2c, 16, "sha256");
+  const cekBytes = randomBytes(16);
+  const kekKey = await crypto.subtle.importKey("raw", kekBytes, { name: "AES-KW" }, false, ["wrapKey"]);
+  const cekKey = await crypto.subtle.importKey("raw", cekBytes, { name: "AES-GCM" }, true, ["encrypt"]);
+  const ek = Buffer.from(await crypto.subtle.wrapKey("raw", cekKey, kekKey, "AES-KW"));
+  const protB64 = Buffer.from(rawHeaderJson, "utf8").toString("base64url");
+  const iv = randomBytes(12);
+  const gcm = createCipheriv("aes-128-gcm", cekBytes, iv);
+  gcm.setAAD(Buffer.from(protB64, "ascii"));
+  const ct = Buffer.concat([gcm.update(plaintext), gcm.final()]);
+  const tag = gcm.getAuthTag();
+  return `${protB64}.${ek.toString("base64url")}.${iv.toString("base64url")}.${ct.toString("base64url")}.${tag.toString("base64url")}`;
+}
 
 const ENCS = [
   "A128CBC-HS256",
@@ -251,11 +275,12 @@ describe("Deep 1:1 JWE parity suite (bloody-jose <-> jose@6.3.1)", () => {
     expect(peNonAsciiAad).toBe(jeNonAsciiAad);
     expect(peNonAsciiAad).toBe("ERR_JWE_INVALID");
 
-    // 3. Empty Uint8Array AAD round-trip parity
+    // 3. Empty Uint8Array AAD round-trip parity (both jose and bloody-jose)
     const flatEmptyAad = await new jose.FlattenedEncrypt(pt)
       .setProtectedHeader({ alg: "dir", enc: "A256GCM" })
       .setAdditionalAuthenticatedData(new Uint8Array(0))
       .encrypt(dk.joseKey);
+    const jEmptyAad = await jose.flattenedDecrypt(flatEmptyAad, dk.joseKey);
     const pEmptyAad = await probe.call<{ plaintextB64: string; aadB64: string | null }>(
       "jwe_flattened_decrypt",
       {
@@ -267,7 +292,9 @@ describe("Deep 1:1 JWE parity suite (bloody-jose <-> jose@6.3.1)", () => {
         keyJwk: dk.jwkJson,
       },
     );
-    expect(pEmptyAad.plaintextB64).toBe(Buffer.from(pt).toString("base64url"));
+    expect(pEmptyAad.plaintextB64).toBe(Buffer.from(jEmptyAad.plaintext).toString("base64url"));
+    expect(pEmptyAad.aadB64).toBeNull();
+    expect(jEmptyAad.additionalAuthenticatedData).toBeUndefined();
   });
 
   test("zip: DEF 250_000 default cap, maxInflatedBytes: 0 (after auth), and non-string zip", async () => {
@@ -291,14 +318,15 @@ describe("Deep 1:1 JWE parity suite (bloody-jose <-> jose@6.3.1)", () => {
     expect(pe300k).toBe(je300k);
     expect(pe300k).toBe("ERR_JWE_INVALID");
 
-    // Raising limit to 350_000 succeeds on both!
+    // Raising limit to 350_000 succeeds with exact byte equality on both!
     const j300kOk = await jose.compactDecrypt(tok300k, dk.joseKey, { maxDecompressedLength: 350_000 });
     const p300kOk = await probe.call<{ plaintextB64: string }>("jwe_compact_decrypt", {
       jwe: tok300k,
       keyJwk: dk.jwkJson,
       maxInflatedBytes: 350_000,
     });
-    expect(Buffer.from(p300kOk.plaintextB64, "base64url").byteLength).toBe(j300kOk.plaintext.byteLength);
+    const p300kBuf = Buffer.from(p300kOk.plaintextB64, "base64url");
+    expect(p300kBuf.equals(Buffer.from(j300kOk.plaintext))).toBe(true);
 
     // 2. maxDecompressedLength: 0 disables decompression (ERR_JOSE_NOT_SUPPORTED) AFTER authentication
     const smallDefTok = await new jose.CompactEncrypt(new TextEncoder().encode("small-zip"))
@@ -374,28 +402,55 @@ describe("Deep 1:1 JWE parity suite (bloody-jose <-> jose@6.3.1)", () => {
     });
     expect(Buffer.from(jDecEmpty.plaintext).toString("base64url")).toBe(ptB64);
 
-    // 2. Scientific notation p2c (1e3) accepted identically
+    // 2. Scientific/float integer p2c ("1e3" and "2048.0") decrypted directly from wire tokens on BOTH jose and bloody-jose
     const pwBytes = new TextEncoder().encode("sci-pass");
     const pwJwk = JSON.stringify({ kty: "oct", k: Buffer.from(pwBytes).toString("base64url") });
-    const baseTok = await new jose.CompactEncrypt(pt)
-      .setProtectedHeader({ alg: "PBES2-HS256+A128KW", enc: "A128GCM" })
-      .setKeyManagementParameters({ p2c: 1000 })
-      .encrypt(pwBytes);
-    const [bHdr, bEk, bIv, bCt, bTag] = baseTok.split(".") as [string, string, string, string, string];
-    const hdrText = Buffer.from(bHdr, "base64url").toString("utf8");
-    const sciHdrText = hdrText.replace('"p2c":1000', '"p2c":1e3');
-    // Re-encrypt AAD with sciHdrText? Even simpler: encrypt with bloody-jose using 1e3 in protectedHeaderJson!
-    const pSci = await probe.call<{ jwe: string }>("jwe_compact_encrypt", {
-      plaintextB64: ptB64,
-      protectedHeaderJson: '{"alg":"PBES2-HS256+A128KW","enc":"A128GCM","p2c":1e3}',
-      keyJwk: pwJwk,
-    });
-    const jSci = await jose.compactDecrypt(pSci.jwe, pwBytes, {
-      keyManagementAlgorithms: ["PBES2-HS256+A128KW"],
-    });
-    expect(Buffer.from(jSci.plaintext).toString("base64url")).toBe(ptB64);
-    expect(sciHdrText).toContain("1e3");
-    expect([bEk, bIv, bCt, bTag].length).toBe(4);
+    const saltRaw = randomBytes(16);
+    const saltB64 = saltRaw.toString("base64url");
+    for (const [rawNum, count] of [
+      ["1e3", 1000],
+      ["2048.0", 2048],
+    ] as const) {
+      const wireTok = await buildPbes2CompactWithRawHeader(
+        `{"alg":"PBES2-HS256+A128KW","enc":"A128GCM","p2s":"${saltB64}","p2c":${rawNum}}`,
+        pwBytes,
+        saltRaw,
+        count,
+        pt,
+      );
+      const jDec = await jose.compactDecrypt(wireTok, pwBytes, {
+        keyManagementAlgorithms: ["PBES2-HS256+A128KW"],
+      });
+      const pDec = await probe.call<{ plaintextB64: string }>("jwe_compact_decrypt", {
+        jwe: wireTok,
+        keyJwk: pwJwk,
+        keyManagementAlgorithms: ["PBES2-HS256+A128KW"],
+      });
+      expect(pDec.plaintextB64, rawNum).toBe(Buffer.from(jDec.plaintext).toString("base64url"));
+    }
+
+    // Fractional (1000.5) and negative (-1) p2c rejected identically on both
+    const canonIvPb = Buffer.alloc(12, 0).toString("base64url");
+    const canonTagPb = Buffer.alloc(16, 0xcc).toString("base64url");
+    for (const badNum of ["1000.5", "-1", "0"]) {
+      const badHdr = Buffer.from(
+        `{"alg":"PBES2-HS256+A128KW","enc":"A128GCM","p2s":"${saltB64}","p2c":${badNum}}`,
+        "utf8",
+      ).toString("base64url");
+      const badTok = `${badHdr}.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.${canonIvPb}.BBBB.${canonTagPb}`;
+      const jeBad = await expectJoseErr(() =>
+        jose.compactDecrypt(badTok, pwBytes, { keyManagementAlgorithms: ["PBES2-HS256+A128KW"] }),
+      );
+      const peBad = await expectProbeErr(() =>
+        probe.call("jwe_compact_decrypt", {
+          jwe: badTok,
+          keyJwk: pwJwk,
+          keyManagementAlgorithms: ["PBES2-HS256+A128KW"],
+        }),
+      );
+      expect(peBad, `p2c=${badNum}`).toBe(jeBad);
+      expect(peBad, `p2c=${badNum}`).toBe("ERR_JWE_INVALID");
+    }
 
     // 3. p2c / p2s placed in unprotected header on Flattened encrypt rejected (disjointness with generated params)
     const jeColl = await expectJoseErr(() =>
@@ -446,18 +501,23 @@ describe("Deep 1:1 JWE parity suite (bloody-jose <-> jose@6.3.1)", () => {
     expect(peCrvMis).toBe(jeCrvMis);
     expect(peCrvMis).toBe("ERR_JWE_DECRYPTION_FAILED");
 
-    // 3. X25519 low-order all-zero epk point -> ERR_JWE_DECRYPTION_FAILED
-    const lowOrderEpk = { kty: "OKP", crv: "X25519", x: Buffer.alloc(32, 0).toString("base64url") };
-    const lowHdr = Buffer.from(JSON.stringify({ alg: "ECDH-ES", enc: "A256GCM", epk: lowOrderEpk })).toString("base64url");
-    const lowTok = `${lowHdr}..${canonIvEpk}.BBBB.${canonTagEpk}`;
-    const jeLow = await expectJoseErr(() => jose.compactDecrypt(lowTok, x25519Kp.privateKey));
-    const peLow = await expectProbeErr(() =>
-      probe.call("jwe_compact_decrypt", { jwe: lowTok, keyJwk: JSON.stringify(x25519PrivJwk) }),
-    );
-    expect(peLow).toBe(jeLow);
-    expect(peLow).toBe("ERR_JWE_DECRYPTION_FAILED");
+    // 3. X25519 low-order epk points (all-zero and 0x01) -> ERR_JWE_DECRYPTION_FAILED
+    for (const [label, xBytes] of [
+      ["all-zero", Buffer.alloc(32, 0)],
+      ["order-1 (0x01)", Buffer.from([1, ...new Array(31).fill(0)])],
+    ] as const) {
+      const lowOrderEpk = { kty: "OKP", crv: "X25519", x: xBytes.toString("base64url") };
+      const lowHdr = Buffer.from(JSON.stringify({ alg: "ECDH-ES", enc: "A256GCM", epk: lowOrderEpk })).toString("base64url");
+      const lowTok = `${lowHdr}..${canonIvEpk}.BBBB.${canonTagEpk}`;
+      const jeLow = await expectJoseErr(() => jose.compactDecrypt(lowTok, x25519Kp.privateKey));
+      const peLow = await expectProbeErr(() =>
+        probe.call("jwe_compact_decrypt", { jwe: lowTok, keyJwk: JSON.stringify(x25519PrivJwk) }),
+      );
+      expect(peLow, label).toBe(jeLow);
+      expect(peLow, label).toBe("ERR_JWE_DECRYPTION_FAILED");
+    }
 
-    // 4. Off-curve P-256 epk point -> ERR_JWE_DECRYPTION_FAILED on both
+    // 4. Off-curve P-256 and P-384 epk points -> ERR_JWE_DECRYPTION_FAILED on both
     const offCurveEpk = {
       kty: "EC",
       crv: "P-256",
@@ -472,6 +532,22 @@ describe("Deep 1:1 JWE parity suite (bloody-jose <-> jose@6.3.1)", () => {
     );
     expect(peOff).toBe(jeOff);
     expect(peOff).toBe("ERR_JWE_DECRYPTION_FAILED");
+
+    const offP384Epk = {
+      kty: "EC",
+      crv: "P-384",
+      x: Buffer.alloc(48, 0x01).toString("base64url"),
+      y: Buffer.alloc(48, 0x01).toString("base64url"),
+    };
+    const off384Hdr = Buffer.from(JSON.stringify({ alg: "ECDH-ES", enc: "A256GCM", epk: offP384Epk })).toString("base64url");
+    const off384Tok = `${off384Hdr}..${canonIvEpk}.BBBB.${canonTagEpk}`;
+    const p384PrivJwk = JSON.stringify(await jose.exportJWK(p384Kp.privateKey));
+    const jeOff384 = await expectJoseErr(() => jose.compactDecrypt(off384Tok, p384Kp.privateKey));
+    const peOff384 = await expectProbeErr(() =>
+      probe.call("jwe_compact_decrypt", { jwe: off384Tok, keyJwk: p384PrivJwk }),
+    );
+    expect(peOff384).toBe(jeOff384);
+    expect(peOff384).toBe("ERR_JWE_DECRYPTION_FAILED");
 
     // 5. epk with use: "sig" is accepted (RFC 7518 epk ignores use, 1:1 with jose@6.3.1)
     const genBuilder = new jose.GeneralEncrypt(pt).setProtectedHeader({ enc: "A256GCM" });
@@ -531,7 +607,8 @@ describe("Deep 1:1 JWE parity suite (bloody-jose <-> jose@6.3.1)", () => {
     expect(peNeedProt).toBe(jeNeedProt);
     expect(peNeedProt).toBe("ERR_JWE_INVALID");
 
-    // Succeeds when critUnprotected allows unprotected
+    // Succeeds when critUnprotected allows unprotected (bidirectional: jose -> probe AND probe -> jose)
+    const jCritOk = await jose.flattenedDecrypt(jCritUnprot, dk.joseKey, { crit: { "x-u": false } });
     const pCritOk = await probe.call<{ plaintextB64: string }>("jwe_flattened_decrypt", {
       protected: jCritUnprot.protected,
       unprotectedHeaderJson: JSON.stringify(jCritUnprot.unprotected),
@@ -541,7 +618,33 @@ describe("Deep 1:1 JWE parity suite (bloody-jose <-> jose@6.3.1)", () => {
       keyJwk: dk.jwkJson,
       critUnprotected: ["x-u"],
     });
-    expect(pCritOk.plaintextB64).toBe(ptB64);
+    expect(pCritOk.plaintextB64).toBe(Buffer.from(jCritOk.plaintext).toString("base64url"));
+
+    const bjCritUnprot = await probe.call<{
+      protected: string | null;
+      unprotectedHeaderJson: string | null;
+      iv: string | null;
+      ciphertext: string;
+      tag: string | null;
+    }>("jwe_flattened_encrypt", {
+      plaintextB64: ptB64,
+      protectedHeaderJson: JSON.stringify({ alg: "dir", enc: "A256GCM", crit: ["x-u"] }),
+      sharedUnprotectedHeaderJson: JSON.stringify({ "x-u": "bj-shared" }),
+      keyJwk: dk.jwkJson,
+      critUnprotected: ["x-u"],
+    });
+    const jFromBjCrit = await jose.flattenedDecrypt(
+      {
+        protected: bjCritUnprot.protected!,
+        unprotected: JSON.parse(bjCritUnprot.unprotectedHeaderJson!),
+        iv: bjCritUnprot.iv!,
+        ciphertext: bjCritUnprot.ciphertext,
+        tag: bjCritUnprot.tag!,
+      },
+      dk.joseKey,
+      { crit: { "x-u": false } },
+    );
+    expect(Buffer.from(jFromBjCrit.plaintext).toString("base64url")).toBe(ptB64);
 
     // 2. Duplicate crit rejected on encrypt
     const jeDupEnc = await expectJoseErr(() =>
@@ -560,8 +663,19 @@ describe("Deep 1:1 JWE parity suite (bloody-jose <-> jose@6.3.1)", () => {
     expect(peDupEnc).toBe(jeDupEnc);
     expect(peDupEnc).toBe("ERR_JWE_INVALID");
 
-    // 3. JWE key_ops parity: A256KW requires wrapKey/unwrapKey, A256GCMKW requires encrypt/decrypt, ECDH-ES decrypt requires deriveBits
+    // 3. JWE key_ops differential parity across A256KW (wrapKey/unwrapKey), A256GCMKW (encrypt/decrypt), ECDH-ES (deriveBits)
     const kwObj = JSON.parse(kwJwkJson) as Record<string, unknown>;
+    const gcmKwObj = JSON.parse(gcmKwJwkJson) as Record<string, unknown>;
+    const jKwBad = await crypto.subtle.importKey(
+      "raw",
+      Buffer.from(kwObj.k as string, "base64url"),
+      { name: "AES-GCM" },
+      false,
+      ["encrypt"],
+    );
+    const jeKwBad = await expectJoseErr(() =>
+      new jose.CompactEncrypt(pt).setProtectedHeader({ alg: "A256KW", enc: "A256GCM" }).encrypt(jKwBad),
+    );
     const peKwBadOp = await expectProbeErr(() =>
       probe.call("jwe_compact_encrypt", {
         plaintextB64: ptB64,
@@ -569,6 +683,7 @@ describe("Deep 1:1 JWE parity suite (bloody-jose <-> jose@6.3.1)", () => {
         keyJwk: JSON.stringify({ ...kwObj, key_ops: ["encrypt"] }),
       }),
     );
+    expect(jeKwBad.length).toBeGreaterThan(0);
     expect(peKwBadOp).toBe("ERR_JWE_INVALID");
 
     const peKwGoodOp = await probe.call<{ jwe: string }>("jwe_compact_encrypt", {
@@ -581,6 +696,46 @@ describe("Deep 1:1 JWE parity suite (bloody-jose <-> jose@6.3.1)", () => {
       keyJwk: JSON.stringify({ ...kwObj, key_ops: ["unwrapKey"] }),
     });
     expect(pKwDec.plaintextB64).toBe(ptB64);
+
+    // A256GCMKW requires encrypt/decrypt (rejects wrapKey/unwrapKey)
+    const peGcmKwBad = await expectProbeErr(() =>
+      probe.call("jwe_compact_encrypt", {
+        plaintextB64: ptB64,
+        protectedHeaderJson: JSON.stringify({ alg: "A256GCMKW", enc: "A256GCM" }),
+        keyJwk: JSON.stringify({ ...gcmKwObj, key_ops: ["wrapKey"] }),
+      }),
+    );
+    expect(peGcmKwBad).toBe("ERR_JWE_INVALID");
+    const pGcmKwGood = await probe.call<{ jwe: string }>("jwe_compact_encrypt", {
+      plaintextB64: ptB64,
+      protectedHeaderJson: JSON.stringify({ alg: "A256GCMKW", enc: "A256GCM" }),
+      keyJwk: JSON.stringify({ ...gcmKwObj, key_ops: ["encrypt"] }),
+    });
+    const pGcmKwDec = await probe.call<{ plaintextB64: string }>("jwe_compact_decrypt", {
+      jwe: pGcmKwGood.jwe,
+      keyJwk: JSON.stringify({ ...gcmKwObj, key_ops: ["decrypt"] }),
+    });
+    expect(pGcmKwDec.plaintextB64).toBe(ptB64);
+
+    // ECDH-ES decrypt requires deriveBits (rejects unwrapKey)
+    const ecdhTok = await new jose.CompactEncrypt(pt)
+      .setProtectedHeader({ alg: "ECDH-ES", enc: "A256GCM" })
+      .encrypt(p256Kp.publicKey);
+    const jEcdhBad = await jose.importJWK({ ...p256PrivJwk, key_ops: ["sign"] }, "ES256");
+    const jeEcdhBad = await expectJoseErr(() => jose.compactDecrypt(ecdhTok, jEcdhBad));
+    const peEcdhBad = await expectProbeErr(() =>
+      probe.call("jwe_compact_decrypt", {
+        jwe: ecdhTok,
+        keyJwk: JSON.stringify({ ...p256PrivJwk, key_ops: ["unwrapKey"] }),
+      }),
+    );
+    expect(jeEcdhBad.length).toBeGreaterThan(0);
+    expect(peEcdhBad).toBe("ERR_JWE_INVALID");
+    const pEcdhGood = await probe.call<{ plaintextB64: string }>("jwe_compact_decrypt", {
+      jwe: ecdhTok,
+      keyJwk: JSON.stringify({ ...p256PrivJwk, key_ops: ["deriveBits"] }),
+    });
+    expect(pEcdhGood.plaintextB64).toBe(ptB64);
 
     // 4. GeneralEncrypt multi-recipient with dir + unsupported alg rejects with ERR_JWE_INVALID (before ERR_JOSE_NOT_SUPPORTED)
     const jGenOrder = new jose.GeneralEncrypt(pt).setProtectedHeader({ enc: "A256GCM" });
@@ -621,8 +776,5 @@ describe("Deep 1:1 JWE parity suite (bloody-jose <-> jose@6.3.1)", () => {
     );
     expect(peBadGen).toBe(jeBadGen);
     expect(peBadGen).toBe("ERR_JWE_DECRYPTION_FAILED");
-
-    // 6. Keep createHmac import used? Verify HMAC-based CBC-HS tag length tampering check (done above, dummy check)
-    expect(createHmac("sha256", Buffer.from("k")).update("v").digest().length).toBe(32);
   });
 });

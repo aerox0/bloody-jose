@@ -1,7 +1,15 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import * as jose from "jose";
 import { ProbeClient, ProbeRpcError } from "../harness/probe";
+
+function canonicalThumbprintJson(jwk: jose.JWK): string {
+  if (jwk.kty === "RSA") return JSON.stringify({ e: jwk.e, kty: "RSA", n: jwk.n });
+  if (jwk.kty === "EC") return JSON.stringify({ crv: jwk.crv, kty: "EC", x: jwk.x, y: jwk.y });
+  if (jwk.kty === "OKP") return JSON.stringify({ crv: jwk.crv, kty: "OKP", x: jwk.x });
+  if (jwk.kty === "oct") return JSON.stringify({ k: jwk.k, kty: "oct" });
+  throw new Error(`Unsupported kty: ${String(jwk.kty)}`);
+}
 
 const ISSUE_459_CERT = `-----BEGIN CERTIFICATE-----
 MIID5jCCAs6gAwIBAgIBAjANBgkqhkiG9w0BAQsFADB7MQswCQYDVQQGEwJVUzEL
@@ -93,6 +101,7 @@ describe("Deep 1:1 JWT, Keys, and JWKS parity suite (bloody-jose <-> jose@6.3.1)
 
     const ec1Pub = { ...(await jose.exportJWK(ec1.publicKey)), kid: "ec1", alg: "ES256", use: "sig" };
     const ec2Pub = { ...(await jose.exportJWK(ec2.publicKey)), kid: "ec2", alg: "ES256", use: "sig" };
+    const rsaOaepPrivSrv = { ...(await jose.exportJWK(rsaOaep.privateKey)), kid: "enc1", use: "enc" };
 
     server = Bun.serve({
       hostname: "127.0.0.1",
@@ -104,7 +113,7 @@ describe("Deep 1:1 JWT, Keys, and JWKS parity suite (bloody-jose <-> jose@6.3.1)
         lastReqHeaders = Object.fromEntries(req.headers.entries());
 
         if (p === "/ok.json") {
-          return new Response(JSON.stringify({ keys: [ec1Pub] }), {
+          return new Response(JSON.stringify({ keys: [ec1Pub, rsaOaepPrivSrv] }), {
             status: 200,
             headers: { "content-type": "application/jwk-set+json", "cache-control": 'max-age="60"' },
           });
@@ -294,6 +303,18 @@ describe("Deep 1:1 JWT, Keys, and JWKS parity suite (bloody-jose <-> jose@6.3.1)
     );
     expect(peReord).toEqual(jeReord);
 
+    // Numeric aud=[1] vs aud=[1.0] replicated header passes identically on both
+    const numAudProtB64 = Buffer.from('{"alg":"dir","enc":"A256GCM","aud":[1.0]}', "utf8").toString("base64url");
+    const numAudIv = Buffer.alloc(12, 0x11);
+    const { createCipheriv } = await import("node:crypto");
+    const numAudCipher = createCipheriv("aes-256-gcm", Buffer.from(JSON.parse(dirJwkJson).k, "base64url"), numAudIv);
+    numAudCipher.setAAD(Buffer.from(numAudProtB64, "ascii"));
+    const numAudCt = Buffer.concat([numAudCipher.update(Buffer.from('{"aud":[1]}', "utf8")), numAudCipher.final()]);
+    const numAudTok = `${numAudProtB64}..${numAudIv.toString("base64url")}.${numAudCt.toString("base64url")}.${numAudCipher.getAuthTag().toString("base64url")}`;
+    const jNumAud = await jose.jwtDecrypt(numAudTok, dirSecret);
+    const pNumAud = await probe.call<{ payloadJson: string }>("jwt_decrypt", { jwt: numAudTok, keyJwk: dirJwkJson });
+    expect(JSON.parse(pNumAud.payloadJson)).toEqual(jNumAud.payload);
+
     // 8. Float/zero/negative timestamps, maxTokenAge: 0, requiredClaims with falsy values (null/false/0/"")
     const falsyTok = await new jose.SignJWT({ a: null, b: false, c: 0, d: "", iat: 1000.5, exp: 1005.2, nbf: 0 })
       .setProtectedHeader({ alg: "HS256" })
@@ -329,7 +350,7 @@ describe("Deep 1:1 JWT, Keys, and JWKS parity suite (bloody-jose <-> jose@6.3.1)
     });
     expect(pLargeInt.seconds).toBe(4503599627370497);
 
-    // 10. UnsecuredJWT.decode tolerates duplicate crit and non-bool b64 without crit
+    // 10. UnsecuredJWT.decode tolerates duplicate crit (["b64","b64"], b64: true) and non-bool b64 without crit
     const dupUnsecHdr = Buffer.from(
       JSON.stringify({ alg: "none", b64: "nope" }),
     ).toString("base64url");
@@ -339,6 +360,16 @@ describe("Deep 1:1 JWT, Keys, and JWKS parity suite (bloody-jose <-> jose@6.3.1)
       jwt: dupUnsecTok,
     });
     expect(JSON.parse(pUnsecOk.payloadJson)).toEqual(jUnsecOk.payload);
+
+    const dupCritUnsecHdr = Buffer.from(
+      JSON.stringify({ alg: "none", crit: ["b64", "b64"], b64: true }),
+    ).toString("base64url");
+    const dupCritUnsecTok = `${dupCritUnsecHdr}.${payB64}.`;
+    const jDupCritUnsec = jose.UnsecuredJWT.decode(dupCritUnsecTok);
+    const pDupCritUnsec = await probe.call<{ payloadJson: string }>("jwt_unsecured_decode", {
+      jwt: dupCritUnsecTok,
+    });
+    expect(JSON.parse(pDupCritUnsec.payloadJson)).toEqual(jDupCritUnsec.payload);
 
     // 11. Direct base64url encode/decode parity
     for (const hex of ["", "00", "66", "666f", "666f6f", "fbfffe0001020304"]) {
@@ -464,15 +495,19 @@ describe("Deep 1:1 JWT, Keys, and JWKS parity suite (bloody-jose <-> jose@6.3.1)
     const peBlankPem = await expectProbeErr(() => probe.importExportSpki(`\n${ecSpki}`, "ES256"));
     expect(peBlankPem.code).toBe("ERR_JWK_INVALID");
 
-    // 8. SHA-3 thumbprints work across RSA, EC, OKP, oct
-    const edPubJson = JSON.stringify(await jose.exportJWK(ed25519.publicKey));
-    const ecPubJson = JSON.stringify(await jose.exportJWK(ec1.publicKey));
-    for (const jwkJson of [JSON.stringify(rsaPubObj), ecPubJson, edPubJson, hsJwkJson]) {
+    // 8. SHA-3 thumbprints verified byte-for-byte against node:crypto createHash(sha3-*) over RFC 7638 canonical JSON
+    const edPubObj = await jose.exportJWK(ed25519.publicKey);
+    const ecPubObj = await jose.exportJWK(ec1.publicKey);
+    const hsObj = JSON.parse(hsJwkJson) as jose.JWK;
+    for (const jwkObj of [rsaPubObj, ecPubObj, edPubObj, hsObj]) {
+      const jwkJson = JSON.stringify(jwkObj);
+      const canon = canonicalThumbprintJson(jwkObj);
       for (const digest of ["sha3-256", "sha3-384", "sha3-512"] as const) {
+        const expectedTp = createHash(digest).update(canon, "utf8").digest("base64url");
         const tp = await probe.jwkThumbprint(jwkJson, digest);
-        expect(tp.thumbprint.length).toBeGreaterThan(30);
+        expect(tp.thumbprint, `${jwkObj.kty} ${digest}`).toBe(expectedTp);
         const uri = await probe.jwkThumbprintUri(jwkJson, digest);
-        expect(uri.uri.startsWith(`urn:ietf:params:oauth:jwk-thumbprint:${digest}:`)).toBe(true);
+        expect(uri.uri, `${jwkObj.kty} ${digest}`).toBe(`urn:ietf:params:oauth:jwk-thumbprint:${digest}:${expectedTp}`);
       }
     }
   }, 60_000);
@@ -506,6 +541,24 @@ describe("Deep 1:1 JWT, Keys, and JWKS parity suite (bloody-jose <-> jose@6.3.1)
       );
       expect(pe.code, kid).toBe(je.code);
       expect(pe.code, kid).toBe("ERR_JWKS_NO_MATCHING_KEY");
+    }
+
+    // 1b. Non-string header kid (123 / null) MUST match zero keys (ERR_JWKS_NO_MATCHING_KEY), 1:1 with jose@6.3.1
+    const singleJwks = { keys: [ec1Pub] };
+    const singleJwksJson = JSON.stringify(singleJwks);
+    const singleLocalJose = jose.createLocalJWKSet(singleJwks);
+    for (const badKid of [123, null]) {
+      const je = await expectJoseErr(() =>
+        singleLocalJose({ alg: "ES256", kid: badKid as unknown as string }),
+      );
+      const pe = await expectProbeErr(() =>
+        probe.call("jwks_local_get_key", {
+          jwksJson: singleJwksJson,
+          headerJson: JSON.stringify({ alg: "ES256", kid: badKid }),
+        }),
+      );
+      expect(pe.code, `header kid=${String(badKid)}`).toBe(je.code);
+      expect(pe.code, `header kid=${String(badKid)}`).toBe("ERR_JWKS_NO_MATCHING_KEY");
     }
 
     // 2. EdDSA vs Ed25519 matching + extra non-standard header.crv ignored
@@ -550,7 +603,20 @@ describe("Deep 1:1 JWT, Keys, and JWKS parity suite (bloody-jose <-> jose@6.3.1)
     expect(peGenFail.code).toBe(jeGenFail.code);
     expect(peGenFail.code).toBe("ERR_JWS_SIGNATURE_VERIFICATION_FAILED");
 
-    // LocalJwkSet JWT decrypt + General JWE decrypt
+    // LocalJwkSet Flattened JWE, General JWE, and JWT decrypt
+    const flatJwe = await new jose.FlattenedEncrypt(new TextEncoder().encode("flat-jwe-jwks"))
+      .setProtectedHeader({ alg: "RSA-OAEP-256", enc: "A256GCM", kid: "enc1" })
+      .encrypt(rsaOaep.publicKey);
+    const pFlatJwe = await probe.call<{ plaintextB64: string }>("jwks_local_decrypt_flattened", {
+      protected: flatJwe.protected,
+      encryptedKey: flatJwe.encrypted_key,
+      iv: flatJwe.iv,
+      ciphertext: flatJwe.ciphertext,
+      tag: flatJwe.tag,
+      jwksJson: jwksAllJson,
+    });
+    expect(Buffer.from(pFlatJwe.plaintextB64, "base64url").toString("utf8")).toBe("flat-jwe-jwks");
+
     const encJwt = await new jose.EncryptJWT({ sub: "jwe-jwks" })
       .setProtectedHeader({ alg: "RSA-OAEP-256", enc: "A256GCM", kid: "enc1" })
       .encrypt(rsaOaep.publicKey);
@@ -617,6 +683,24 @@ describe("Deep 1:1 JWT, Keys, and JWKS parity suite (bloody-jose <-> jose@6.3.1)
     });
     expect(pEmbFlat.payloadB64).toBe(Buffer.from(jEmbFlat.payload).toString("base64url"));
 
+    const embGen = {
+      payload: embFlat.payload,
+      signatures: [
+        { protected: Buffer.from(JSON.stringify({ alg: "ES256" })).toString("base64url"), signature: "AAAA" },
+        { protected: embFlat.protected!, header: embFlat.header, signature: embFlat.signature },
+      ],
+    };
+    const jEmbGen = await jose.generalVerify(embGen, jose.EmbeddedJWK);
+    const pEmbGen = await probe.call<{ payloadB64: string }>("jwks_embedded_verify_general", {
+      payload: embGen.payload,
+      signatures: embGen.signatures.map((s) => ({
+        protected: s.protected,
+        ...(s.header ? { headerJson: JSON.stringify(s.header) } : {}),
+        signature: s.signature,
+      })),
+    });
+    expect(pEmbGen.payloadB64).toBe(Buffer.from(jEmbGen.payload).toString("base64url"));
+
     // 5. RemoteJWKSet: pre-fetch header/policy validation triggers ZERO HTTP fetches!
     hits.clear();
     await probe.call("remote_jwks_create", {
@@ -646,6 +730,54 @@ describe("Deep 1:1 JWT, Keys, and JWKS parity suite (bloody-jose <-> jose@6.3.1)
     expect(pPreOk.fresh).toBe(true);
     expect(hits.get("/ok.json")).toBe(1);
     expect(lastReqHeaders["x-custom-auth"]).toBe("secret-hdr");
+
+    // Also verify remote_jwks_verify_jws, remote_jwks_decrypt_jwe, and remote_jwks_decrypt_jwt on cached handle
+    const rawJwsEc1 = await new jose.CompactSign(new TextEncoder().encode("rem-jws"))
+      .setProtectedHeader({ alg: "ES256", kid: "ec1" })
+      .sign(ec1.privateKey);
+    const pRemJws = await probe.call<{ payloadB64: string }>("remote_jwks_verify_jws", {
+      handle: "precheck",
+      jws: rawJwsEc1,
+    });
+    expect(Buffer.from(pRemJws.payloadB64, "base64url").toString("utf8")).toBe("rem-jws");
+
+    const rawJweEnc1 = await new jose.CompactEncrypt(new TextEncoder().encode("rem-jwe"))
+      .setProtectedHeader({ alg: "RSA-OAEP-256", enc: "A256GCM", kid: "enc1" })
+      .encrypt(rsaOaep.publicKey);
+    const pRemJwe = await probe.call<{ plaintextB64: string }>("remote_jwks_decrypt_jwe", {
+      handle: "precheck",
+      jwe: rawJweEnc1,
+    });
+    expect(Buffer.from(pRemJwe.plaintextB64, "base64url").toString("utf8")).toBe("rem-jwe");
+
+    const pRemJwtDec = await probe.call<{ payloadJson: string }>("remote_jwks_decrypt_jwt", {
+      handle: "precheck",
+      jwt: encJwt,
+    });
+    expect(JSON.parse(pRemJwtDec.payloadJson).sub).toBe("jwe-jwks");
+    expect(hits.get("/ok.json")).toBe(1);
+
+    // 8b. Cold-cache failing endpoint with 5 General JWS signatures performs AT MOST 1 HTTP fetch (DoS cap)
+    hits.clear();
+    await probe.call("remote_jwks_create", {
+      handle: "cold_fail_gen",
+      url: `${baseUrl}/status-404`,
+      cooldownDurationMs: 0,
+    });
+    const fiveBadSigs = Array.from({ length: 5 }, (_, idx) => ({
+      protected: Buffer.from(JSON.stringify({ alg: "ES256", kid: `cold-${idx}` })).toString("base64url"),
+      signature: "AAAA",
+    }));
+    expect(
+      (await expectProbeErr(() =>
+        probe.call("remote_jwks_verify_general", {
+          handle: "cold_fail_gen",
+          payload: Buffer.from("x").toString("base64url"),
+          signatures: fiveBadSigs,
+        }),
+      )).code,
+    ).toBe("ERR_JWS_SIGNATURE_VERIFICATION_FAILED");
+    expect(hits.get("/status-404")).toBe(1);
 
     // 6. RemoteJWKSet HTTP status / redirect / JSON syntax / body-timeout / timeoutMs=0 parity
     const httpErrCases: Array<[string, string]> = [

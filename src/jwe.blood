@@ -2018,6 +2018,19 @@ priv fn encrypt_single_jwe(
     let (alg, enc, kind, enc_spec): (str, str, JweAlgKind, JweEncSpec) =
         resolve_encrypt_alg_and_enc(jose_header)?
     validate_jwe_key(key, alg, enc, kind, enc_spec, true)?
+    if kind is .Pbes2 { .. } {
+        let bad_unprot: bool = match unprotected {
+            .Some(u) => jwe_header_has_param(u, "p2s") || jwe_header_has_param(u, "p2c"),
+            .None => false,
+        }
+        let bad_hdr: bool = match header {
+            .Some(h) => jwe_header_has_param(h, "p2s") || jwe_header_has_param(h, "p2c"),
+            .None => false,
+        }
+        if bad_unprot || bad_hdr {
+            fail JoseError.new(.JweInvalid, "JWE Protected, JWE Unprotected Header, and JWE Per-Recipient Unprotected Header Parameter names must be disjoint")
+        }
+    }
 
     let init_cek: Vec<u8> = choose_transport_cek(kind, enc_spec, opts.cek_override)?
     defer std.crypto.Wipe.wipe_in_place(mut init_cek)
@@ -2208,8 +2221,6 @@ pub fn general_encrypt(
     // Pass 1: validate structure, disjointness, crit, zip, alg/enc presence, multi-recipient
     // direct-alg exclusion, and enc consistency across ALL recipients BEFORE checking
     // unsupported alg/enc (matching `panva/jose` v6.3.1 `GeneralEncrypt`).
-    let raw_algs: Vec<str> = Vec.with_capacity<str>(recipients.len())
-    let raw_encs: Vec<str> = Vec.with_capacity<str>(recipients.len())
     while i < recipients.len() {
         let r: GeneralEncryptRecipient = recipients[i]
         if protected.is_none() && unprotected.is_none() && r.header.is_none() {
@@ -2259,8 +2270,6 @@ pub fn general_encrypt(
                 fail JoseError.new(.JweInvalid, "JWE \"enc\" (Encryption Algorithm) Header Parameter must be the same for all recipients")
             },
         }
-        raw_algs.push(alg_str)
-        raw_encs.push(enc_str)
         jose_headers.push(jh)
         i += 1u64
     }
@@ -2275,6 +2284,32 @@ pub fn general_encrypt(
             shared_enc_spec = .Some(enc_spec)
         }
         validate_jwe_key(r.key, alg, enc, kind, enc_spec, true)?
+        if kind is .Pbes2 { .. } {
+            let p2_conflict: bool = if multiple {
+                let in_prot: bool = match protected {
+                    .Some(p) => jwe_header_has_param(p, "p2s") || jwe_header_has_param(p, "p2c"),
+                    .None => false,
+                }
+                let in_unprot: bool = match unprotected {
+                    .Some(u) => jwe_header_has_param(u, "p2s") || jwe_header_has_param(u, "p2c"),
+                    .None => false,
+                }
+                in_prot || in_unprot
+            } else {
+                let in_unprot: bool = match unprotected {
+                    .Some(u) => jwe_header_has_param(u, "p2s") || jwe_header_has_param(u, "p2c"),
+                    .None => false,
+                }
+                let in_hdr: bool = match r.header {
+                    .Some(h) => jwe_header_has_param(h, "p2s") || jwe_header_has_param(h, "p2c"),
+                    .None => false,
+                }
+                in_unprot || in_hdr
+            }
+            if p2_conflict {
+                fail JoseError.new(.JweInvalid, "JWE Protected, JWE Unprotected Header, and JWE Per-Recipient Unprotected Header Parameter names must be disjoint")
+            }
+        }
         algs.push(alg)
         kinds.push(kind)
         i += 1u64

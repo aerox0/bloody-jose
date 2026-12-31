@@ -1625,6 +1625,14 @@ priv fn parse_opt_headers_pairs(
                 } catch {
                     _ => fail bloody_jose.JoseError.new(.Generic, "invalid header pair"),
                 }
+                let extra: Option<std.json.Cursor> = try {
+                    pair.next_elem()?
+                } catch {
+                    _ => fail bloody_jose.JoseError.new(.Generic, "invalid header pair"),
+                }
+                if extra.is_some() {
+                    fail bloody_jose.JoseError.new(.Generic, "header pair must have 2 elements")
+                }
                 match (first, second) {
                     (.Some(k_cur), .Some(v_cur)) => {
                         let k: str = try { k_cur.as_str()? } catch {

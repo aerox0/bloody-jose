@@ -94,7 +94,29 @@ pub fn HttpJwksFetcherConfig.default() -> HttpJwksFetcherConfig {
     HttpJwksFetcherConfig { allow_http: false }
 }
 
-/// \`bloody_jose.JwksFetcher\` layer backed by Blood's \`http.Client\`.
+priv fn join_cache_control(headers: http.ClientHeaders) -> Option<str> {
+    let vals: Vec<str> = headers.get_all("cache-control")
+    if vals.len() == 0u64 {
+        return .None
+    }
+    let joined: str = ""
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let v: str = vals[i]
+        if v.len > 0u64 {
+            if count > 0u64 {
+                joined.push(", ")
+            }
+            joined.push(v)
+            count += 1u64
+        }
+        i += 1u64
+    }
+    if count == 0u64 { .None } else { .Some(joined) }
+}
+
+/// \`bloody_jose.JwksFetcher\` layer backed by Blood's streaming \`http.Client\`.
 pub layer HttpJwksFetcher(config: HttpJwksFetcherConfig): bloody_jose.JwksFetcher needs { http.Client } {
     fn fetch_jwks(
         url: str,
@@ -131,26 +153,56 @@ pub layer HttpJwksFetcher(config: HttpJwksFetcherConfig): bloody_jose.JwksFetche
             .with_timeout(timeout)
             .with_max_response_bytes(bloody_jose.MAX_JWKS_BYTES)
 
-        let resp: http.ClientResponse = try {
-            http.Client.execute(req)?
+        let opened: http.OpenedResponse = try {
+            http.Client.open(req)?
         } catch {
             err => fail map_client_error(err),
         }
-        let cache_control: Option<str> = resp.headers.get("cache-control")
-        if resp.status != 200u16 {
+        let (status, resp_headers, body_handle): (u16, http.ClientHeaders, http.BodyHandle) =
+            http.OpenedResponse.into_parts(move opened)
+        let cache_control: Option<str> = join_cache_control(resp_headers)
+        if status != 200u16 {
+            let _ = try http.Client.close_body(move body_handle)
             return bloody_jose.JwksFetchResponse {
-                status: resp.status,
+                status: status,
                 body: "",
                 cache_control: cache_control,
             }
         }
-        if resp.body.len() > bloody_jose.MAX_JWKS_BYTES {
-            fail bloody_jose.JoseError.new(
-                .JwksInvalid,
-                "JWKS response body exceeds maximum allowed size",
-            )
+        let body: Vec<u8> = Vec.new<u8>()
+        let read_err: Option<bloody_jose.JoseError> = .None
+        loop {
+            let remaining: u64 = bloody_jose.MAX_JWKS_BYTES - body.len()
+            let want: u64 = if remaining < http.CLIENT_READ_CHUNK_BYTES {
+                remaining + 1u64
+            } else {
+                http.CLIENT_READ_CHUNK_BYTES
+            }
+            let chunk: http.ClientBodyChunk = match try http.Client.read_body(mut body_handle, want) {
+                .Ok(c) => c,
+                .Err(err) => {
+                    read_err = .Some(map_client_error(err))
+                    break
+                },
+            }
+            if chunk.data.len() > remaining {
+                read_err = .Some(bloody_jose.JoseError.new(
+                    .JwksInvalid,
+                    "JWKS response body exceeds maximum allowed size",
+                ))
+                break
+            }
+            body.push_bytes(chunk.data.view_of())
+            if chunk.done {
+                break
+            }
         }
-        let body_str: str = match try std.bytes.to_str(resp.body.view_of()) {
+        let _ = try http.Client.close_body(move body_handle)
+        match read_err {
+            .Some(e) => fail e,
+            .None => (),
+        }
+        let body_str: str = match try std.bytes.to_str(body.view_of()) {
             .Ok(s) => s,
             .Err(_) => fail bloody_jose.JoseError.new(
                 .JwksInvalid,
@@ -158,7 +210,7 @@ pub layer HttpJwksFetcher(config: HttpJwksFetcherConfig): bloody_jose.JwksFetche
             ),
         }
         bloody_jose.JwksFetchResponse {
-            status: resp.status,
+            status: status,
             body: body_str,
             cache_control: cache_control,
         }

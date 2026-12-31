@@ -251,6 +251,7 @@ describe("Deep 1:1 JWS parity suite (bloody-jose <-> jose@6.3.1)", () => {
       ["U+0378 unassigned", "ok\u0378bad"],
       ["U+0530 unassigned", "\u0530"],
       ["U+FFFF noncharacter", "a\uffffb"],
+      ["U+E0000 unassigned", `p${String.fromCodePoint(0xe0000)}q`],
       ["U+10FFFF noncharacter", `x${String.fromCodePoint(0x10ffff)}y`],
     ] as const) {
       const badFlat = await new jose.FlattenedSign(new TextEncoder().encode(badStr))
@@ -358,7 +359,17 @@ describe("Deep 1:1 JWS parity suite (bloody-jose <-> jose@6.3.1)", () => {
     expect(pRes.payloadB64).toBe(Buffer.from(jRes.payload).toString("base64url"));
     expect(JSON.parse(pRes.unprotectedHeaderJson).x_unprot).toBe("ok");
 
-    // General detached verification (b64: true and b64: false)
+    // General detached verification (b64: true and b64: false) differentially against jose.generalVerify
+    const jDet = await jose.generalVerify(
+      {
+        payload: payloadB64,
+        signatures: [
+          { protected: badProtB64, signature: "AAAA" },
+          { protected: goodFlat.protected!, signature: goodFlat.signature },
+        ],
+      },
+      ec256.publicKey,
+    );
     const pDet = await probe.call<{ payloadB64: string }>("jws_general_verify", {
       payload: "",
       signatures: [
@@ -368,12 +379,18 @@ describe("Deep 1:1 JWS parity suite (bloody-jose <-> jose@6.3.1)", () => {
       keyJwk: esPubJwk,
       detachedPayloadB64: payloadB64,
     });
-    expect(pDet.payloadB64).toBe(payloadB64);
+    expect(pDet.payloadB64).toBe(Buffer.from(jDet.payload).toString("base64url"));
 
-    // Mixed b64 with malformed crit in one entry still rejects cleanly
     const b64FalseFlat = await new jose.FlattenedSign(payload)
       .setProtectedHeader({ alg: "ES256", crit: ["b64"], b64: false })
       .sign(ec256.privateKey);
+    const jDetUnenc = await jose.generalVerify(
+      {
+        payload,
+        signatures: [{ protected: b64FalseFlat.protected!, signature: b64FalseFlat.signature }],
+      },
+      ec256.publicKey,
+    );
     const pDetUnenc = await probe.call<{ payloadB64: string }>("jws_general_verify", {
       payload: "",
       signatures: [{ protected: b64FalseFlat.protected!, signature: b64FalseFlat.signature }],
@@ -381,7 +398,26 @@ describe("Deep 1:1 JWS parity suite (bloody-jose <-> jose@6.3.1)", () => {
       detachedPayloadB64: payloadB64,
       allowB64False: true,
     });
-    expect(pDetUnenc.payloadB64).toBe(payloadB64);
+    expect(pDetUnenc.payloadB64).toBe(Buffer.from(jDetUnenc.payload).toString("base64url"));
+
+    // Mixed b64: true and b64: false in General JWS MUST reject with ERR_JWS_INVALID on both
+    const mixedB64Sigs = [
+      { protected: goodFlat.protected!, signature: goodFlat.signature },
+      { protected: b64FalseFlat.protected!, signature: b64FalseFlat.signature },
+    ];
+    const jeMixed = await expectJoseErr(() =>
+      jose.generalVerify({ payload: payloadB64, signatures: mixedB64Sigs }, ec256.publicKey),
+    );
+    const peMixed = await expectProbeErr(() =>
+      probe.call("jws_general_verify", {
+        payload: payloadB64,
+        signatures: mixedB64Sigs,
+        keyJwk: esPubJwk,
+        allowB64False: true,
+      }),
+    );
+    expect(peMixed.code).toBe(jeMixed.code);
+    expect(peMixed.code).toBe("ERR_JWS_INVALID");
   });
 
   test("Empty payload, empty signature, 1-byte vs 0-byte HMAC, and ASN.1 DER ECDSA signature rejection", async () => {
@@ -479,29 +515,52 @@ describe("Deep 1:1 JWS parity suite (bloody-jose <-> jose@6.3.1)", () => {
       .setProtectedHeader({ alg: "ES256" })
       .sign(ec256.privateKey);
 
-    // Wrong key.use ("enc"), missing verify in key_ops, and wrong key.alg (RSA alg=RS384 on RS256 token)
-    for (const [label, mutated] of [
-      ["use=enc", { ...pubJwkObj, use: "enc" }],
-      ["key_ops=[sign]", { ...pubJwkObj, key_ops: ["sign"] }],
-    ] as const) {
-      const pe = await expectProbeErr(() =>
-        probe.call("jws_compact_verify", { jws: tok, keyJwk: JSON.stringify(mutated) }),
-      );
-      expect(pe.code, label).toBe("ERR_JWS_INVALID");
-    }
+    // Wrong key_ops ([sign] on verify) and wrong key.alg (RS384 on RS256) rejected on BOTH jose and bloody-jose;
+    // bloody-jose additionally enforces use="enc" rejection on direct keys (jose enforces use in JWKS/EmbeddedJWK).
+    const jeKeyOps = await expectJoseErr(async () => {
+      const k = await jose.importJWK({ ...pubJwkObj, key_ops: ["sign"] }, "ES256");
+      await jose.compactVerify(tok, k);
+    });
+    const peKeyOps = await expectProbeErr(() =>
+      probe.call("jws_compact_verify", {
+        jws: tok,
+        keyJwk: JSON.stringify({ ...pubJwkObj, key_ops: ["sign"] }),
+      }),
+    );
+    expect(jeKeyOps.message.length).toBeGreaterThan(0);
+    expect(peKeyOps.code).toBe("ERR_JWS_INVALID");
+
+    const peUseEnc = await expectProbeErr(() =>
+      probe.call("jws_compact_verify", {
+        jws: tok,
+        keyJwk: JSON.stringify({ ...pubJwkObj, use: "enc" }),
+      }),
+    );
+    expect(peUseEnc.code).toBe("ERR_JWS_INVALID");
     const rsaPubObj = await jose.exportJWK(rsa2048.publicKey);
     const rsaTok = await new jose.CompactSign(new TextEncoder().encode("ops"))
       .setProtectedHeader({ alg: "RS256" })
       .sign(rsa2048.privateKey);
+    const jeRsaAlg = await expectJoseErr(async () => {
+      const k = await jose.importJWK({ ...rsaPubObj, alg: "RS384" }, "RS384");
+      await jose.compactVerify(rsaTok, k);
+    });
     const peRsaAlg = await expectProbeErr(() =>
       probe.call("jws_compact_verify", {
         jws: rsaTok,
         keyJwk: JSON.stringify({ ...rsaPubObj, alg: "RS384" }),
       }),
     );
+    expect(jeRsaAlg.message.length).toBeGreaterThan(0);
     expect(peRsaAlg.code).toBe("ERR_JWS_INVALID");
 
-    // Wrong key_ops on sign
+    // Wrong key_ops on sign (differential)
+    const jeSign = await expectJoseErr(async () => {
+      const k = await jose.importJWK({ ...privJwkObj, key_ops: ["verify"] }, "ES256");
+      await new jose.CompactSign(new TextEncoder().encode("ops"))
+        .setProtectedHeader({ alg: "ES256" })
+        .sign(k);
+    });
     const peSign = await expectProbeErr(() =>
       probe.call("jws_compact_sign", {
         payloadB64: Buffer.from("ops").toString("base64url"),
@@ -509,6 +568,7 @@ describe("Deep 1:1 JWS parity suite (bloody-jose <-> jose@6.3.1)", () => {
         keyJwk: JSON.stringify({ ...privJwkObj, key_ops: ["verify"] }),
       }),
     );
+    expect(jeSign.message.length).toBeGreaterThan(0);
     expect(peSign.code).toBe("ERR_JWS_INVALID");
   });
 });

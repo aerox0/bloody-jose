@@ -223,23 +223,41 @@ priv fn validate_json_unencoded_utf8(s: view str) fails { JoseError } {
         let cp: u32 = 0u32
         if (b0 & 0xe0u8) == 0xc0u8 && i + 1u64 < n {
             let b1: u8 = s.byte(i + 1u64)
+            if (b1 & 0xc0u8) != 0x80u8 {
+                fail JoseError.new(.JwsInvalid, "JWS Payload must be a well-formed Unicode string")
+            }
             cp = ((b0 & 0x1fu8).to_u32() << 6u32) | (b1 & 0x3fu8).to_u32()
+            if cp < 0x80u32 {
+                fail JoseError.new(.JwsInvalid, "JWS Payload must be a well-formed Unicode string")
+            }
             i += 2u64
         } else if (b0 & 0xf0u8) == 0xe0u8 && i + 2u64 < n {
             let b1: u8 = s.byte(i + 1u64)
             let b2: u8 = s.byte(i + 2u64)
+            if (b1 & 0xc0u8) != 0x80u8 || (b2 & 0xc0u8) != 0x80u8 {
+                fail JoseError.new(.JwsInvalid, "JWS Payload must be a well-formed Unicode string")
+            }
             cp = ((b0 & 0x0fu8).to_u32() << 12u32)
                 | ((b1 & 0x3fu8).to_u32() << 6u32)
                 | (b2 & 0x3fu8).to_u32()
+            if cp < 0x800u32 {
+                fail JoseError.new(.JwsInvalid, "JWS Payload must be a well-formed Unicode string")
+            }
             i += 3u64
         } else if (b0 & 0xf8u8) == 0xf0u8 && i + 3u64 < n {
             let b1: u8 = s.byte(i + 1u64)
             let b2: u8 = s.byte(i + 2u64)
             let b3: u8 = s.byte(i + 3u64)
+            if (b1 & 0xc0u8) != 0x80u8 || (b2 & 0xc0u8) != 0x80u8 || (b3 & 0xc0u8) != 0x80u8 {
+                fail JoseError.new(.JwsInvalid, "JWS Payload must be a well-formed Unicode string")
+            }
             cp = ((b0 & 0x07u8).to_u32() << 18u32)
                 | ((b1 & 0x3fu8).to_u32() << 12u32)
                 | ((b2 & 0x3fu8).to_u32() << 6u32)
                 | (b3 & 0x3fu8).to_u32()
+            if cp < 0x10000u32 || cp > 0x10ffffu32 {
+                fail JoseError.new(.JwsInvalid, "JWS Payload must be a well-formed Unicode string")
+            }
             i += 4u64
         } else {
             fail JoseError.new(.JwsInvalid, "JWS Payload must be a well-formed Unicode string")
