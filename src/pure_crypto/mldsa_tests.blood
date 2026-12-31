@@ -302,3 +302,73 @@ test "mldsa_expanded_sk_from_seed_openssl_kats" {
     assert std.enc.hex_str(raw_hash_bytes("SHA-256", sk87.view_of())?.view_of()) ==
         "eaa546ba554bc7b878fbcd4209f2ba21c79462a140f1fd5f374de5638bcb6fb1"
 }
+
+test "keccak_f1600_4x_matches_scalar_lanes" {
+    let s0: [u64; 25] = [0u64; 25]
+    let s1: [u64; 25] = [0u64; 25]
+    let s2: [u64; 25] = [0u64; 25]
+    let s3: [u64; 25] = [0u64; 25]
+    let st4: [u64; 100] = [0u64; 100]
+
+    let i: u64 = 0u64
+    while i < 25u64 {
+        let v0: u64 = 0x1020304050607080u64 ^ std.u64.wrapping_mul(i, 0x0101010101010101u64)
+        let v1: u64 = 0xfedcba9876543210u64 ^ std.u64.wrapping_mul(i, 0x1111111111111111u64)
+        let v2: u64 = 0x0123456789abcdefu64 ^ std.u64.wrapping_mul(i, 0x00ff00ff00ff00ffu64)
+        let v3: u64 = 0xdeadbeefcafebabeu64 ^ std.u64.wrapping_mul(i, 0x55aa55aa55aa55aau64)
+        s0[i] = v0
+        s1[i] = v1
+        s2[i] = v2
+        s3[i] = v3
+        st4[i * 4u64] = v0
+        st4[i * 4u64 + 1u64] = v1
+        st4[i * 4u64 + 2u64] = v2
+        st4[i * 4u64 + 3u64] = v3
+        i += 1u64
+    }
+
+    keccak_f1600(mut s0)
+    keccak_f1600(mut s1)
+    keccak_f1600(mut s2)
+    keccak_f1600(mut s3)
+    keccak_f1600_4x(mut st4)
+
+    i = 0u64
+    while i < 25u64 {
+        assert st4[i * 4u64] == s0[i]
+        assert st4[i * 4u64 + 1u64] == s1[i]
+        assert st4[i * 4u64 + 2u64] == s2[i]
+        assert st4[i * 4u64 + 3u64] == s3[i]
+        i += 1u64
+    }
+    keccak_wipe_4x(mut st4)
+    i = 0u64
+    while i < 100u64 {
+        assert st4[i] == 0u64
+        i += 1u64
+    }
+}
+
+test "mldsa_sample_mask_batch_matches_scalar" {
+    let rho_pp: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 64u64 {
+        rho_pp[i] = ((i * 37u64 + 13u64) & 0xffu64).to_u8()
+        i += 1u64
+    }
+    let nonces: [u16; 4] = [0u16, 1u16, 2u16, 3u16]
+    let offs: [u64; 4] = [0u64, MLDSA_N, 2u64 * MLDSA_N, 3u64 * MLDSA_N]
+
+    let batch_out: Vec<i32> = mldsa_zero_i32_vec(4u64 * MLDSA_N)
+    let scalar_out: Vec<i32> = mldsa_zero_i32_vec(4u64 * MLDSA_N)
+    let b_mut: [i32] = Vec.slice_mut<i32>(mut batch_out, 0u64, 4u64 * MLDSA_N)
+    let s_mut: [i32] = Vec.slice_mut<i32>(mut scalar_out, 0u64, 4u64 * MLDSA_N)
+
+    mldsa_sample_mask_batch(rho_pp, nonces, 4u64, MLDSA_GAMMA1_19, 640u64, mut b_mut, offs)
+    let k: u64 = 0u64
+    while k < 4u64 {
+        mldsa_sample_mask_poly_at(rho_pp, nonces[k], MLDSA_GAMMA1_19, 640u64, mut s_mut, offs[k])
+        k += 1u64
+    }
+    assert batch_out == scalar_out
+}

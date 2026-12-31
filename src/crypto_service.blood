@@ -230,6 +230,9 @@ pub shareable service JoseCrypto {
     /// Generates a random key pair on the requested NIST curve.
     fn ec_generate(crv: EcCurve) -> EcRawKeyPair fails { JoseError }
 
+    /// Derives the fixed-width affine public coordinates `(pub_x, pub_y)` from `priv_d` on `crv`.
+    fn ec_public(crv: EcCurve, priv_d: [u8]) -> (Vec<u8>, Vec<u8>) fails { JoseError }
+
     /// Signs `msg` with ECDSA on `crv`, returning fixed-width `r || s` bytes.
     fn ec_sign(
         crv: EcCurve,

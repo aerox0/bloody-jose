@@ -291,6 +291,10 @@ pub layer PureCrypto: JoseCrypto needs { crypto.Crypto, std.sys.Random } {
         pure_ec_generate(crv)?
     }
 
+    fn ec_public(crv: EcCurve, priv_d: [u8]) -> (Vec<u8>, Vec<u8>) fails { JoseError } {
+        pure_ec_public_from_private(crv, priv_d)?
+    }
+
     fn ec_sign(
         crv: EcCurve,
         priv_d: [u8],

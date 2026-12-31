@@ -100,6 +100,9 @@ priv layer AlwaysTrueRsaVerify: JoseCrypto {
     fn ec_generate(_crv: EcCurve) -> EcRawKeyPair fails { JoseError } {
         fail JoseError.new(.NotSupported, "stub")
     }
+    fn ec_public(_crv: EcCurve, _priv_d: [u8]) -> (Vec<u8>, Vec<u8>) fails { JoseError } {
+        fail JoseError.new(.NotSupported, "stub")
+    }
     fn ec_sign(_crv: EcCurve, _priv_d: [u8], _hash: HashAlg, _msg: [u8]) -> Vec<u8> fails { JoseError } {
         fail JoseError.new(.NotSupported, "stub")
     }

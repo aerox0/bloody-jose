@@ -964,7 +964,7 @@ pub fn import_jwk(jwk_json: str, alg: Option<str>) -> Key needs { JoseCrypto } f
                 if !pure_ec_validate_scalar(crv, d.view_of()) {
                     fail JoseError.new(.JwkInvalid, "invalid EC JWK private scalar")
                 }
-                let derived: (Vec<u8>, Vec<u8>) = pure_ec_public_from_private(crv, d.view_of())?
+                let derived: (Vec<u8>, Vec<u8>) = JoseCrypto.ec_public(crv, d.view_of())?
                 if !ct_eq_bytes(derived.0.view_of(), x.view_of())
                     || !ct_eq_bytes(derived.1.view_of(), y.view_of())
                 {
@@ -1296,7 +1296,7 @@ pub fn import_pkcs8(pem: str, alg: str) -> Key needs { JoseCrypto } fails { Jose
             let d: Vec<u8> = Vec.with_capacity<u8>(d_bytes.len())
             errdefer std.crypto.Wipe.wipe_in_place(mut d)
             d.push_bytes(d_bytes)
-            let derived: (Vec<u8>, Vec<u8>) = pure_ec_public_from_private(crv, d.view_of())?
+            let derived: (Vec<u8>, Vec<u8>) = JoseCrypto.ec_public(crv, d.view_of())?
 
             let stage: u64 = 0u64
             while icur.pos < icur.end {

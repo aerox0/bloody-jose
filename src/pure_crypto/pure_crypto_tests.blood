@@ -828,3 +828,75 @@ test "pure_crypto_delegates_supported_ops_through_crypto_service" {
         assert cbc.1.len() == 16u64 && cbc.1[0u64] == 0x11u8
     }
 }
+
+@overflow(wrap)
+priv fn pct_ref_gf_mul(a: u8, b: u8) -> u8 {
+    let r: u8 = 0u8
+    let x: u8 = a
+    let y: u8 = b
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if (y & 1u8) != 0u8 {
+            r = r ^ x
+        }
+        let hi: u8 = x & 0x80u8
+        x = x << 1u8
+        if hi != 0u8 {
+            x = x ^ 0x1bu8
+        }
+        y = y >> 1u8
+        i += 1u64
+    }
+    r
+}
+
+@overflow(wrap)
+priv fn pct_ref_sbox(x: u8) -> u8 {
+    let inv: u8 = 0u8
+    if x != 0u8 {
+        let p: u8 = x
+        let acc: u8 = 1u8
+        let i: u64 = 0u64
+        while i < 7u64 {
+            p = pct_ref_gf_mul(p, p)
+            acc = pct_ref_gf_mul(acc, p)
+            i += 1u64
+        }
+        inv = acc
+    }
+    let r1: u8 = (inv << 1u8) | (inv >> 7u8)
+    let r2: u8 = (inv << 2u8) | (inv >> 6u8)
+    let r3: u8 = (inv << 3u8) | (inv >> 5u8)
+    let r4: u8 = (inv << 4u8) | (inv >> 4u8)
+    inv ^ r1 ^ r2 ^ r3 ^ r4 ^ 0x63u8
+}
+
+test "aes_bitsliced_sbox_and_inv_sbox_exhaustive_256" {
+    let base: u64 = 0u64
+    while base < 256u64 {
+        let blk: [u8; 16] = [0u8; 16]
+        let i: u64 = 0u64
+        while i < 16u64 {
+            blk[i] = (base + i).to_u8()
+            i += 1u64
+        }
+        let fwd: [u8; 16] = blk
+        aes_sub_bytes(mut fwd)
+        i = 0u64
+        while i < 16u64 {
+            assert fwd[i] == pct_ref_sbox(blk[i])
+            i += 1u64
+        }
+        let inv: [u8; 16] = fwd
+        aes_inv_sub_bytes(mut inv)
+        i = 0u64
+        while i < 16u64 {
+            assert inv[i] == blk[i]
+            i += 1u64
+        }
+        // Also verify 4-byte key-expansion helper.
+        let (s0, s1, s2, s3) = aes_sbox4(blk[0u64], blk[1u64], blk[2u64], blk[3u64])
+        assert s0 == fwd[0u64] && s1 == fwd[1u64] && s2 == fwd[2u64] && s3 == fwd[3u64]
+        base += 16u64
+    }
+}

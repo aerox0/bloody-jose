@@ -210,6 +210,181 @@ priv fn keccak_f1600(mut st: [u64; 25]) {
     st[24u64] = a24
 }
 
+/// Applies four independent 24-round Keccak-f[1600] permutations in parallel
+/// using 256-bit SIMD (`simd<u64, 4>`, AVX2 on x86-64-v3) over interleaved
+/// `[u64; 100]` storage (`lane w` at `st[4*w .. 4*w+4]`) so callers can wipe
+/// secret sponge states via `std.mem.volatile_zero_slice`.
+@overflow(wrap)
+priv fn keccak_f1600_4x(mut st: [u64; 100]) {
+    let a0: simd<u64, 4> = std.simd.u64x4.load_slice(st, 0u64)
+    let a1: simd<u64, 4> = std.simd.u64x4.load_slice(st, 4u64)
+    let a2: simd<u64, 4> = std.simd.u64x4.load_slice(st, 8u64)
+    let a3: simd<u64, 4> = std.simd.u64x4.load_slice(st, 12u64)
+    let a4: simd<u64, 4> = std.simd.u64x4.load_slice(st, 16u64)
+    let a5: simd<u64, 4> = std.simd.u64x4.load_slice(st, 20u64)
+    let a6: simd<u64, 4> = std.simd.u64x4.load_slice(st, 24u64)
+    let a7: simd<u64, 4> = std.simd.u64x4.load_slice(st, 28u64)
+    let a8: simd<u64, 4> = std.simd.u64x4.load_slice(st, 32u64)
+    let a9: simd<u64, 4> = std.simd.u64x4.load_slice(st, 36u64)
+    let a10: simd<u64, 4> = std.simd.u64x4.load_slice(st, 40u64)
+    let a11: simd<u64, 4> = std.simd.u64x4.load_slice(st, 44u64)
+    let a12: simd<u64, 4> = std.simd.u64x4.load_slice(st, 48u64)
+    let a13: simd<u64, 4> = std.simd.u64x4.load_slice(st, 52u64)
+    let a14: simd<u64, 4> = std.simd.u64x4.load_slice(st, 56u64)
+    let a15: simd<u64, 4> = std.simd.u64x4.load_slice(st, 60u64)
+    let a16: simd<u64, 4> = std.simd.u64x4.load_slice(st, 64u64)
+    let a17: simd<u64, 4> = std.simd.u64x4.load_slice(st, 68u64)
+    let a18: simd<u64, 4> = std.simd.u64x4.load_slice(st, 72u64)
+    let a19: simd<u64, 4> = std.simd.u64x4.load_slice(st, 76u64)
+    let a20: simd<u64, 4> = std.simd.u64x4.load_slice(st, 80u64)
+    let a21: simd<u64, 4> = std.simd.u64x4.load_slice(st, 84u64)
+    let a22: simd<u64, 4> = std.simd.u64x4.load_slice(st, 88u64)
+    let a23: simd<u64, 4> = std.simd.u64x4.load_slice(st, 92u64)
+    let a24: simd<u64, 4> = std.simd.u64x4.load_slice(st, 96u64)
+
+    let mask: simd<u64, 4> = std.simd.u64x4.splat(0xffffffffffffffffu64)
+    let r: u64 = 0u64
+    while r < 24u64 {
+        // Theta
+        let c0: simd<u64, 4> = a0 ^ a5 ^ a10 ^ a15 ^ a20
+        let c1: simd<u64, 4> = a1 ^ a6 ^ a11 ^ a16 ^ a21
+        let c2: simd<u64, 4> = a2 ^ a7 ^ a12 ^ a17 ^ a22
+        let c3: simd<u64, 4> = a3 ^ a8 ^ a13 ^ a18 ^ a23
+        let c4: simd<u64, 4> = a4 ^ a9 ^ a14 ^ a19 ^ a24
+
+        let d0: simd<u64, 4> = c4 ^ std.simd.u64x4.rotate_left(c1, 1u64)
+        let d1: simd<u64, 4> = c0 ^ std.simd.u64x4.rotate_left(c2, 1u64)
+        let d2: simd<u64, 4> = c1 ^ std.simd.u64x4.rotate_left(c3, 1u64)
+        let d3: simd<u64, 4> = c2 ^ std.simd.u64x4.rotate_left(c4, 1u64)
+        let d4: simd<u64, 4> = c3 ^ std.simd.u64x4.rotate_left(c0, 1u64)
+
+        a0 = a0 ^ d0
+        a5 = a5 ^ d0
+        a10 = a10 ^ d0
+        a15 = a15 ^ d0
+        a20 = a20 ^ d0
+        a1 = a1 ^ d1
+        a6 = a6 ^ d1
+        a11 = a11 ^ d1
+        a16 = a16 ^ d1
+        a21 = a21 ^ d1
+        a2 = a2 ^ d2
+        a7 = a7 ^ d2
+        a12 = a12 ^ d2
+        a17 = a17 ^ d2
+        a22 = a22 ^ d2
+        a3 = a3 ^ d3
+        a8 = a8 ^ d3
+        a13 = a13 ^ d3
+        a18 = a18 ^ d3
+        a23 = a23 ^ d3
+        a4 = a4 ^ d4
+        a9 = a9 ^ d4
+        a14 = a14 ^ d4
+        a19 = a19 ^ d4
+        a24 = a24 ^ d4
+
+        // Rho + Pi
+        let b0: simd<u64, 4> = a0
+        let b10: simd<u64, 4> = std.simd.u64x4.rotate_left(a1, 1u64)
+        let b7: simd<u64, 4> = std.simd.u64x4.rotate_left(a10, 3u64)
+        let b11: simd<u64, 4> = std.simd.u64x4.rotate_left(a7, 6u64)
+        let b17: simd<u64, 4> = std.simd.u64x4.rotate_left(a11, 10u64)
+        let b18: simd<u64, 4> = std.simd.u64x4.rotate_left(a17, 15u64)
+        let b3: simd<u64, 4> = std.simd.u64x4.rotate_left(a18, 21u64)
+        let b5: simd<u64, 4> = std.simd.u64x4.rotate_left(a3, 28u64)
+        let b16: simd<u64, 4> = std.simd.u64x4.rotate_left(a5, 36u64)
+        let b8: simd<u64, 4> = std.simd.u64x4.rotate_left(a16, 45u64)
+        let b21: simd<u64, 4> = std.simd.u64x4.rotate_left(a8, 55u64)
+        let b24: simd<u64, 4> = std.simd.u64x4.rotate_left(a21, 2u64)
+        let b4: simd<u64, 4> = std.simd.u64x4.rotate_left(a24, 14u64)
+        let b15: simd<u64, 4> = std.simd.u64x4.rotate_left(a4, 27u64)
+        let b23: simd<u64, 4> = std.simd.u64x4.rotate_left(a15, 41u64)
+        let b19: simd<u64, 4> = std.simd.u64x4.rotate_left(a23, 56u64)
+        let b13: simd<u64, 4> = std.simd.u64x4.rotate_left(a19, 8u64)
+        let b12: simd<u64, 4> = std.simd.u64x4.rotate_left(a13, 25u64)
+        let b2: simd<u64, 4> = std.simd.u64x4.rotate_left(a12, 43u64)
+        let b20: simd<u64, 4> = std.simd.u64x4.rotate_left(a2, 62u64)
+        let b14: simd<u64, 4> = std.simd.u64x4.rotate_left(a20, 18u64)
+        let b22: simd<u64, 4> = std.simd.u64x4.rotate_left(a14, 39u64)
+        let b9: simd<u64, 4> = std.simd.u64x4.rotate_left(a22, 61u64)
+        let b6: simd<u64, 4> = std.simd.u64x4.rotate_left(a9, 20u64)
+        let b1: simd<u64, 4> = std.simd.u64x4.rotate_left(a6, 44u64)
+
+        // Chi + Iota
+        a0 = (b0 ^ ((b1 ^ mask) & b2)) ^ std.simd.u64x4.splat(KECCAK_RC[r])
+        a1 = b1 ^ ((b2 ^ mask) & b3)
+        a2 = b2 ^ ((b3 ^ mask) & b4)
+        a3 = b3 ^ ((b4 ^ mask) & b0)
+        a4 = b4 ^ ((b0 ^ mask) & b1)
+
+        a5 = b5 ^ ((b6 ^ mask) & b7)
+        a6 = b6 ^ ((b7 ^ mask) & b8)
+        a7 = b7 ^ ((b8 ^ mask) & b9)
+        a8 = b8 ^ ((b9 ^ mask) & b5)
+        a9 = b9 ^ ((b5 ^ mask) & b6)
+
+        a10 = b10 ^ ((b11 ^ mask) & b12)
+        a11 = b11 ^ ((b12 ^ mask) & b13)
+        a12 = b12 ^ ((b13 ^ mask) & b14)
+        a13 = b13 ^ ((b14 ^ mask) & b10)
+        a14 = b14 ^ ((b10 ^ mask) & b11)
+
+        a15 = b15 ^ ((b16 ^ mask) & b17)
+        a16 = b16 ^ ((b17 ^ mask) & b18)
+        a17 = b17 ^ ((b18 ^ mask) & b19)
+        a18 = b18 ^ ((b19 ^ mask) & b15)
+        a19 = b19 ^ ((b15 ^ mask) & b16)
+
+        a20 = b20 ^ ((b21 ^ mask) & b22)
+        a21 = b21 ^ ((b22 ^ mask) & b23)
+        a22 = b22 ^ ((b23 ^ mask) & b24)
+        a23 = b23 ^ ((b24 ^ mask) & b20)
+        a24 = b24 ^ ((b20 ^ mask) & b21)
+
+        r += 1u64
+    }
+
+    std.simd.u64x4.store_slice(a0, mut st, 0u64)
+    std.simd.u64x4.store_slice(a1, mut st, 4u64)
+    std.simd.u64x4.store_slice(a2, mut st, 8u64)
+    std.simd.u64x4.store_slice(a3, mut st, 12u64)
+    std.simd.u64x4.store_slice(a4, mut st, 16u64)
+    std.simd.u64x4.store_slice(a5, mut st, 20u64)
+    std.simd.u64x4.store_slice(a6, mut st, 24u64)
+    std.simd.u64x4.store_slice(a7, mut st, 28u64)
+    std.simd.u64x4.store_slice(a8, mut st, 32u64)
+    std.simd.u64x4.store_slice(a9, mut st, 36u64)
+    std.simd.u64x4.store_slice(a10, mut st, 40u64)
+    std.simd.u64x4.store_slice(a11, mut st, 44u64)
+    std.simd.u64x4.store_slice(a12, mut st, 48u64)
+    std.simd.u64x4.store_slice(a13, mut st, 52u64)
+    std.simd.u64x4.store_slice(a14, mut st, 56u64)
+    std.simd.u64x4.store_slice(a15, mut st, 60u64)
+    std.simd.u64x4.store_slice(a16, mut st, 64u64)
+    std.simd.u64x4.store_slice(a17, mut st, 68u64)
+    std.simd.u64x4.store_slice(a18, mut st, 72u64)
+    std.simd.u64x4.store_slice(a19, mut st, 76u64)
+    std.simd.u64x4.store_slice(a20, mut st, 80u64)
+    std.simd.u64x4.store_slice(a21, mut st, 84u64)
+    std.simd.u64x4.store_slice(a22, mut st, 88u64)
+    std.simd.u64x4.store_slice(a23, mut st, 92u64)
+    std.simd.u64x4.store_slice(a24, mut st, 96u64)
+}
+
+@inline(always)
+priv fn keccak_4x_splat(mut st: [u64; 100], word_idx: u64, val: u64) {
+    let base: u64 = word_idx * 4u64
+    st[base] = val
+    st[base + 1u64] = val
+    st[base + 2u64] = val
+    st[base + 3u64] = val
+}
+
+priv fn keccak_wipe_4x(mut st: [u64; 100]) {
+    std.mem.volatile_zero_slice(mut st)
+}
+
 /// Keccak-f[1600] sponge state over 25 `u64` lanes.
 pub struct KeccakState {
     lanes: [u64; 25],

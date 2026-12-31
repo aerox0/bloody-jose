@@ -44,7 +44,8 @@ priv fn decode_b64url_sextet(b: u8) -> u8 fails { JoseError } {
 /// Decodes strict unpadded base64url (RFC 4648 section 5), rejecting `=`,
 /// whitespace, non-alphabet characters, `len % 4 == 1`, and non-zero trailing pad bits.
 pub fn b64url_decode(encoded: str) -> Vec<u8> fails { JoseError } {
-    let n: u64 = encoded.len
+    let src: [u8] = encoded
+    let n: u64 = src.len()
     if n == 0u64 {
         return Vec.new<u8>()
     }
@@ -59,10 +60,10 @@ pub fn b64url_decode(encoded: str) -> Vec<u8> fails { JoseError } {
     let full_end: u64 = n - rem
     let i: u64 = 0u64
     while i < full_end {
-        let v0: u8 = decode_b64url_sextet(encoded.byte(i))?
-        let v1: u8 = decode_b64url_sextet(encoded.byte(i + 1u64))?
-        let v2: u8 = decode_b64url_sextet(encoded.byte(i + 2u64))?
-        let v3: u8 = decode_b64url_sextet(encoded.byte(i + 3u64))?
+        let v0: u8 = decode_b64url_sextet(src[i])?
+        let v1: u8 = decode_b64url_sextet(src[i + 1u64])?
+        let v2: u8 = decode_b64url_sextet(src[i + 2u64])?
+        let v3: u8 = decode_b64url_sextet(src[i + 3u64])?
         out.push((v0 << 2u8) | (v1 >> 4u8))
         out.push(((v1 & 0x0fu8) << 4u8) | (v2 >> 2u8))
         out.push(((v2 & 0x03u8) << 6u8) | v3)
@@ -70,16 +71,16 @@ pub fn b64url_decode(encoded: str) -> Vec<u8> fails { JoseError } {
     }
 
     if rem == 2u64 {
-        let v0: u8 = decode_b64url_sextet(encoded.byte(i))?
-        let v1: u8 = decode_b64url_sextet(encoded.byte(i + 1u64))?
+        let v0: u8 = decode_b64url_sextet(src[i])?
+        let v1: u8 = decode_b64url_sextet(src[i + 1u64])?
         if (v1 & 0x0fu8) != 0u8 {
             fail JoseError.new(.Generic, "invalid base64url trailing pad bits")
         }
         out.push((v0 << 2u8) | (v1 >> 4u8))
     } else if rem == 3u64 {
-        let v0: u8 = decode_b64url_sextet(encoded.byte(i))?
-        let v1: u8 = decode_b64url_sextet(encoded.byte(i + 1u64))?
-        let v2: u8 = decode_b64url_sextet(encoded.byte(i + 2u64))?
+        let v0: u8 = decode_b64url_sextet(src[i])?
+        let v1: u8 = decode_b64url_sextet(src[i + 1u64])?
+        let v2: u8 = decode_b64url_sextet(src[i + 2u64])?
         if (v2 & 0x03u8) != 0u8 {
             fail JoseError.new(.Generic, "invalid base64url trailing pad bits")
         }

@@ -27,62 +27,275 @@ priv fn pure_ct_gt_u8(a: u8, b: u8) -> u8 {
     pure_ct_lt_u8(b, a)
 }
 
-/// Multiplication in GF(2^8) with AES irreducible polynomial x^8+x^4+x^3+x+1.
-/// Branchless over operand bytes.
+/// SWAR 8x8 bit-matrix transpose on 8 packed bytes (involution).
 @inline(always)
 @overflow(wrap)
-priv fn aes_gf_mul(a: u8, b: u8) -> u8 {
-    let result: u8 = 0u8
-    let left: u8 = a
-    let right: u8 = b
-    let i: u64 = 0u64
-    while i < 8u64 {
-        let bit: u8 = right & 1u8
-        let mask: u8 = std.u8.wrapping_sub(0u8, bit)
-        result = result ^ (left & mask)
-        let high: u8 = (left >> 7u8) & 1u8
-        let high_mask: u8 = std.u8.wrapping_sub(0u8, high)
-        left = (left << 1u8) ^ (high_mask & 0x1bu8)
-        right = right >> 1u8
-        i += 1u64
-    }
-    result
-}
-
-/// Multiplicative inverse in GF(2^8), mapping 0 -> 0, via x^254.
-@overflow(wrap)
-priv fn aes_gf_inv(x: u8) -> u8 {
-    let x2: u8 = aes_gf_mul(x, x)
-    let x4: u8 = aes_gf_mul(x2, x2)
-    let x8: u8 = aes_gf_mul(x4, x4)
-    let x16: u8 = aes_gf_mul(x8, x8)
-    let x32: u8 = aes_gf_mul(x16, x16)
-    let x64: u8 = aes_gf_mul(x32, x32)
-    let x128: u8 = aes_gf_mul(x64, x64)
-    let result: u8 = aes_gf_mul(x2, x4)
-    result = aes_gf_mul(result, x8)
-    result = aes_gf_mul(result, x16)
-    result = aes_gf_mul(result, x32)
-    result = aes_gf_mul(result, x64)
-    aes_gf_mul(result, x128)
+priv fn aes_swar_transpose8x8(v: u64) -> u64 {
+    let x: u64 = v
+    let t0: u64 = (x ^ (x >> 7u64)) & 0x00aa00aa00aa00aau64
+    x = x ^ t0 ^ (t0 << 7u64)
+    let t1: u64 = (x ^ (x >> 14u64)) & 0x0000cccc0000ccccu64
+    x = x ^ t1 ^ (t1 << 14u64)
+    let t2: u64 = (x ^ (x >> 28u64)) & 0x00000000f0f0f0f0u64
+    x ^ t2 ^ (t2 << 28u64)
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn aes_rotl8(x: u8, n: u8) -> u8 {
-    (x << n) | (x >> (8u8 - n))
+priv fn aes_load_le8(s: [u8; 16], off: u64) -> u64 {
+    s[off].to_u64()
+        | (s[off + 1u64].to_u64() << 8u64)
+        | (s[off + 2u64].to_u64() << 16u64)
+        | (s[off + 3u64].to_u64() << 24u64)
+        | (s[off + 4u64].to_u64() << 32u64)
+        | (s[off + 5u64].to_u64() << 40u64)
+        | (s[off + 6u64].to_u64() << 48u64)
+        | (s[off + 7u64].to_u64() << 56u64)
 }
 
+@inline(always)
 @overflow(wrap)
-priv fn aes_sbox(x: u8) -> u8 {
-    let m: u8 = aes_gf_inv(x)
-    m ^ aes_rotl8(m, 1u8) ^ aes_rotl8(m, 2u8) ^ aes_rotl8(m, 3u8) ^ aes_rotl8(m, 4u8) ^ 0x63u8
+priv fn aes_store_le8(mut s: [u8; 16], off: u64, v: u64) {
+    s[off] = (v & 0xffu64).to_u8()
+    s[off + 1u64] = ((v >> 8u64) & 0xffu64).to_u8()
+    s[off + 2u64] = ((v >> 16u64) & 0xffu64).to_u8()
+    s[off + 3u64] = ((v >> 24u64) & 0xffu64).to_u8()
+    s[off + 4u64] = ((v >> 32u64) & 0xffu64).to_u8()
+    s[off + 5u64] = ((v >> 40u64) & 0xffu64).to_u8()
+    s[off + 6u64] = ((v >> 48u64) & 0xffu64).to_u8()
+    s[off + 7u64] = ((v >> 56u64) & 0xffu64).to_u8()
 }
 
+/// Constant-time 16-byte parallel Boyar-Peralta (2012) bitsliced AES S-box.
+/// Zero lookup tables, zero secret-dependent branches.
+/// `b[0]` is LSB bitplane, `b[7]` is MSB bitplane across 16 simultaneous bytes.
+@inline(always)
 @overflow(wrap)
-priv fn aes_inv_sbox(s: u8) -> u8 {
-    let y: u8 = aes_rotl8(s, 1u8) ^ aes_rotl8(s, 3u8) ^ aes_rotl8(s, 6u8) ^ 0x05u8
-    aes_gf_inv(y)
+priv fn aes_bp_sbox_u16(b: [u16; 8]) -> [u16; 8] {
+    let mask: u16 = 0xffffu16
+    let u0: u16 = b[7u64]
+    let u1: u16 = b[6u64]
+    let u2: u16 = b[5u64]
+    let u3: u16 = b[4u64]
+    let u4: u16 = b[3u64]
+    let u5: u16 = b[2u64]
+    let u6: u16 = b[1u64]
+    let u7: u16 = b[0u64]
+
+    // Top linear transformation
+    let y14: u16 = u3 ^ u5
+    let y13: u16 = u0 ^ u6
+    let y9: u16 = u0 ^ u3
+    let y8: u16 = u0 ^ u5
+    let t0: u16 = u1 ^ u2
+    let y1: u16 = t0 ^ u7
+    let y4: u16 = y1 ^ u3
+    let y12: u16 = y13 ^ y14
+    let y2: u16 = y1 ^ u0
+    let y5: u16 = y1 ^ u6
+    let y3: u16 = y5 ^ y8
+    let t1: u16 = u4 ^ y12
+    let y15: u16 = t1 ^ u5
+    let y20: u16 = t1 ^ u1
+    let y6: u16 = y15 ^ u7
+    let y10: u16 = y15 ^ t0
+    let y11: u16 = y20 ^ y9
+    let y7: u16 = u7 ^ y11
+    let y17: u16 = y10 ^ y11
+    let y19: u16 = y10 ^ y8
+    let y16: u16 = t0 ^ y11
+    let y21: u16 = y13 ^ y16
+    let y18: u16 = u0 ^ y16
+
+    // Non-linear middle (GF(2^4) tower inversion)
+    let t2: u16 = y12 & y15
+    let t3: u16 = y3 & y6
+    let t4: u16 = t3 ^ t2
+    let t5: u16 = y4 & u7
+    let t6: u16 = t5 ^ t2
+    let t7: u16 = y13 & y16
+    let t8: u16 = y5 & y1
+    let t9: u16 = t8 ^ t7
+    let t10: u16 = y2 & y7
+    let t11: u16 = t10 ^ t7
+    let t12: u16 = y9 & y11
+    let t13: u16 = y14 & y17
+    let t14: u16 = t13 ^ t12
+    let t15: u16 = y8 & y10
+    let t16: u16 = t15 ^ t12
+    let t17: u16 = t4 ^ t14
+    let t18: u16 = t6 ^ t16
+    let t19: u16 = t9 ^ t14
+    let t20: u16 = t11 ^ t16
+    let t21: u16 = t17 ^ y20
+    let t22: u16 = t18 ^ y19
+    let t23: u16 = t19 ^ y21
+    let t24: u16 = t20 ^ y18
+    let t25: u16 = t21 ^ t22
+    let t26: u16 = t21 & t23
+    let t27: u16 = t24 ^ t26
+    let t28: u16 = t25 & t27
+    let t29: u16 = t28 ^ t22
+    let t30: u16 = t23 ^ t24
+    let t31: u16 = t22 ^ t26
+    let t32: u16 = t31 & t30
+    let t33: u16 = t32 ^ t24
+    let t34: u16 = t23 ^ t33
+    let t35: u16 = t27 ^ t33
+    let t36: u16 = t24 & t35
+    let t37: u16 = t36 ^ t34
+    let t38: u16 = t27 ^ t36
+    let t39: u16 = t29 & t38
+    let t40: u16 = t25 ^ t39
+    let t41: u16 = t40 ^ t37
+    let t42: u16 = t29 ^ t33
+    let t43: u16 = t29 ^ t40
+    let t44: u16 = t33 ^ t37
+    let t45: u16 = t42 ^ t41
+    let z0: u16 = t44 & y15
+    let z1: u16 = t37 & y6
+    let z2: u16 = t33 & u7
+    let z3: u16 = t43 & y16
+    let z4: u16 = t40 & y1
+    let z5: u16 = t29 & y7
+    let z6: u16 = t42 & y11
+    let z7: u16 = t45 & y17
+    let z8: u16 = t41 & y10
+    let z9: u16 = t44 & y12
+    let z10: u16 = t37 & y3
+    let z11: u16 = t33 & y4
+    let z12: u16 = t43 & y13
+    let z13: u16 = t40 & y5
+    let z14: u16 = t29 & y2
+    let z15: u16 = t42 & y9
+    let z16: u16 = t45 & y14
+    let z17: u16 = t41 & y8
+
+    // Bottom linear transformation + affine constant 0x63
+    let t46: u16 = z15 ^ z16
+    let t47: u16 = z10 ^ z11
+    let t48: u16 = z5 ^ z13
+    let t49: u16 = z9 ^ z10
+    let t50: u16 = z2 ^ z12
+    let t51: u16 = z2 ^ z5
+    let t52: u16 = z7 ^ z8
+    let t53: u16 = z0 ^ z3
+    let t54: u16 = z6 ^ z7
+    let t55: u16 = z16 ^ z17
+    let t56: u16 = z12 ^ t48
+    let t57: u16 = t50 ^ t53
+    let t58: u16 = z4 ^ t46
+    let t59: u16 = z3 ^ t54
+    let t60: u16 = t46 ^ t57
+    let t61: u16 = z14 ^ t57
+    let t62: u16 = t52 ^ t58
+    let t63: u16 = t49 ^ t58
+    let t64: u16 = z4 ^ t59
+    let t65: u16 = t61 ^ t62
+    let t66: u16 = z1 ^ t63
+    let s0: u16 = t59 ^ t63
+    let s6: u16 = t56 ^ (t62 ^ mask)
+    let s7: u16 = t48 ^ (t60 ^ mask)
+    let t67: u16 = t64 ^ t65
+    let s3: u16 = t53 ^ t66
+    let s4: u16 = t51 ^ t66
+    let s5: u16 = t47 ^ t65
+    let s1: u16 = t64 ^ (s3 ^ mask)
+    let s2: u16 = t55 ^ (t67 ^ mask)
+    [s7, s6, s5, s4, s3, s2, s1, s0]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn aes_bp_inv_affine_u16(b: [u16; 8]) -> [u16; 8] {
+    let mask: u16 = 0xffffu16
+    [
+        b[7u64] ^ b[5u64] ^ b[2u64] ^ mask,
+        b[0u64] ^ b[6u64] ^ b[3u64],
+        b[1u64] ^ b[7u64] ^ b[4u64] ^ mask,
+        b[2u64] ^ b[0u64] ^ b[5u64],
+        b[3u64] ^ b[1u64] ^ b[6u64],
+        b[4u64] ^ b[2u64] ^ b[7u64],
+        b[5u64] ^ b[3u64] ^ b[0u64],
+        b[6u64] ^ b[4u64] ^ b[1u64],
+    ]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn aes_block_to_bitplanes(state: [u8; 16]) -> [u16; 8] {
+    let tlo: u64 = aes_swar_transpose8x8(aes_load_le8(state, 0u64))
+    let thi: u64 = aes_swar_transpose8x8(aes_load_le8(state, 8u64))
+    [
+        ((tlo & 0xffu64) | ((thi & 0xffu64) << 8u64)).to_u16(),
+        (((tlo >> 8u64) & 0xffu64) | (((thi >> 8u64) & 0xffu64) << 8u64)).to_u16(),
+        (((tlo >> 16u64) & 0xffu64) | (((thi >> 16u64) & 0xffu64) << 8u64)).to_u16(),
+        (((tlo >> 24u64) & 0xffu64) | (((thi >> 24u64) & 0xffu64) << 8u64)).to_u16(),
+        (((tlo >> 32u64) & 0xffu64) | (((thi >> 32u64) & 0xffu64) << 8u64)).to_u16(),
+        (((tlo >> 40u64) & 0xffu64) | (((thi >> 40u64) & 0xffu64) << 8u64)).to_u16(),
+        (((tlo >> 48u64) & 0xffu64) | (((thi >> 48u64) & 0xffu64) << 8u64)).to_u16(),
+        (((tlo >> 56u64) & 0xffu64) | (((thi >> 56u64) & 0xffu64) << 8u64)).to_u16(),
+    ]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn aes_bitplanes_to_block(b: [u16; 8], mut state: [u8; 16]) {
+    let tlo: u64 = (b[0u64].to_u64() & 0xffu64)
+        | ((b[1u64].to_u64() & 0xffu64) << 8u64)
+        | ((b[2u64].to_u64() & 0xffu64) << 16u64)
+        | ((b[3u64].to_u64() & 0xffu64) << 24u64)
+        | ((b[4u64].to_u64() & 0xffu64) << 32u64)
+        | ((b[5u64].to_u64() & 0xffu64) << 40u64)
+        | ((b[6u64].to_u64() & 0xffu64) << 48u64)
+        | ((b[7u64].to_u64() & 0xffu64) << 56u64)
+    let thi: u64 = ((b[0u64].to_u64() >> 8u64) & 0xffu64)
+        | (((b[1u64].to_u64() >> 8u64) & 0xffu64) << 8u64)
+        | (((b[2u64].to_u64() >> 8u64) & 0xffu64) << 16u64)
+        | (((b[3u64].to_u64() >> 8u64) & 0xffu64) << 24u64)
+        | (((b[4u64].to_u64() >> 8u64) & 0xffu64) << 32u64)
+        | (((b[5u64].to_u64() >> 8u64) & 0xffu64) << 40u64)
+        | (((b[6u64].to_u64() >> 8u64) & 0xffu64) << 48u64)
+        | (((b[7u64].to_u64() >> 8u64) & 0xffu64) << 56u64)
+    aes_store_le8(mut state, 0u64, aes_swar_transpose8x8(tlo))
+    aes_store_le8(mut state, 8u64, aes_swar_transpose8x8(thi))
+}
+
+/// Constant-time 4-byte parallel AES S-box for FIPS 197 key expansion (`SubWord`).
+@inline(always)
+@overflow(wrap)
+priv fn aes_sbox4(x0: u8, x1: u8, x2: u8, x3: u8) -> (u8, u8, u8, u8) {
+    let packed: u64 = x0.to_u64()
+        | (x1.to_u64() << 8u64)
+        | (x2.to_u64() << 16u64)
+        | (x3.to_u64() << 24u64)
+    let t: u64 = aes_swar_transpose8x8(packed)
+    let b: [u16; 8] = [
+        (t & 0xffu64).to_u16(),
+        ((t >> 8u64) & 0xffu64).to_u16(),
+        ((t >> 16u64) & 0xffu64).to_u16(),
+        ((t >> 24u64) & 0xffu64).to_u16(),
+        ((t >> 32u64) & 0xffu64).to_u16(),
+        ((t >> 40u64) & 0xffu64).to_u16(),
+        ((t >> 48u64) & 0xffu64).to_u16(),
+        ((t >> 56u64) & 0xffu64).to_u16(),
+    ]
+    let s: [u16; 8] = aes_bp_sbox_u16(b)
+    let tout: u64 = (s[0u64].to_u64() & 0xffu64)
+        | ((s[1u64].to_u64() & 0xffu64) << 8u64)
+        | ((s[2u64].to_u64() & 0xffu64) << 16u64)
+        | ((s[3u64].to_u64() & 0xffu64) << 24u64)
+        | ((s[4u64].to_u64() & 0xffu64) << 32u64)
+        | ((s[5u64].to_u64() & 0xffu64) << 40u64)
+        | ((s[6u64].to_u64() & 0xffu64) << 48u64)
+        | ((s[7u64].to_u64() & 0xffu64) << 56u64)
+    let out: u64 = aes_swar_transpose8x8(tout)
+    (
+        (out & 0xffu64).to_u8(),
+        ((out >> 8u64) & 0xffu64).to_u8(),
+        ((out >> 16u64) & 0xffu64).to_u8(),
+        ((out >> 24u64) & 0xffu64).to_u8(),
+    )
 }
 
 @inline(always)
@@ -161,16 +374,18 @@ priv fn aes_expand_key(key: [u8], mut rk: [u8; 240]) -> Option<u64> {
         let t3: u8 = rk[prev + 3u64]
         let at: u64 = 4u64 * i
         if (i % nk) == 0u64 {
-            rk[at] = aes_sbox(t1) ^ rcon
-            rk[at + 1u64] = aes_sbox(t2)
-            rk[at + 2u64] = aes_sbox(t3)
-            rk[at + 3u64] = aes_sbox(t0)
+            let (s0, s1, s2, s3) = aes_sbox4(t1, t2, t3, t0)
+            rk[at] = s0 ^ rcon
+            rk[at + 1u64] = s1
+            rk[at + 2u64] = s2
+            rk[at + 3u64] = s3
             rcon = aes_xtime(rcon)
         } else if nk > 6u64 && (i % nk) == 4u64 {
-            rk[at] = aes_sbox(t0)
-            rk[at + 1u64] = aes_sbox(t1)
-            rk[at + 2u64] = aes_sbox(t2)
-            rk[at + 3u64] = aes_sbox(t3)
+            let (s0, s1, s2, s3) = aes_sbox4(t0, t1, t2, t3)
+            rk[at] = s0
+            rk[at + 1u64] = s1
+            rk[at + 2u64] = s2
+            rk[at + 3u64] = s3
         } else {
             rk[at] = t0
             rk[at + 1u64] = t1
@@ -199,20 +414,16 @@ priv fn aes_add_round_key(mut state: [u8; 16], rk: [u8; 240], round: u64) {
 
 @inline(always)
 priv fn aes_sub_bytes(mut state: [u8; 16]) {
-    let i: u64 = 0u64
-    while i < 16u64 {
-        state[i] = aes_sbox(state[i])
-        i += 1u64
-    }
+    let bp: [u16; 8] = aes_block_to_bitplanes(state)
+    let out: [u16; 8] = aes_bp_sbox_u16(bp)
+    aes_bitplanes_to_block(out, mut state)
 }
 
 @inline(always)
 priv fn aes_inv_sub_bytes(mut state: [u8; 16]) {
-    let i: u64 = 0u64
-    while i < 16u64 {
-        state[i] = aes_inv_sbox(state[i])
-        i += 1u64
-    }
+    let bp: [u16; 8] = aes_block_to_bitplanes(state)
+    let out: [u16; 8] = aes_bp_inv_affine_u16(aes_bp_sbox_u16(aes_bp_inv_affine_u16(bp)))
+    aes_bitplanes_to_block(out, mut state)
 }
 
 @inline(always)
