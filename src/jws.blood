@@ -749,12 +749,12 @@ priv fn validate_jws_key(
                 }
             } else {
                 match key.material {
-                    .AkpPublic { alg: key_alg, .. } | .AkpPrivate { alg: key_alg, .. } => {
+                    .AkpPublic { alg: key_alg, .. } => {
                         if key_alg != expected_alg {
                             fail JoseError.new(.JwsInvalid, "AKP key algorithm does not match ${alg}")
                         }
                     },
-                    _ => fail JoseError.new(.JwsInvalid, "algorithm ${alg} verification requires an AKP key"),
+                    _ => fail JoseError.new(.JwsInvalid, "algorithm ${alg} verification requires an AKP public key"),
                 }
             }
         },
@@ -854,14 +854,13 @@ priv fn jws_crypto_verify(
         .MlDsa44 | .MlDsa65 | .MlDsa87 => {
             let expected_alg: MldsaAlg = jws_mldsa_alg(kind)
             match key.material {
-                .AkpPublic { alg: key_alg, pub_bytes }
-                | .AkpPrivate { alg: key_alg, pub_bytes, .. } => {
+                .AkpPublic { alg: key_alg, pub_bytes } => {
                     if key_alg != expected_alg {
                         return false
                     }
                     JoseCrypto.mldsa_verify(expected_alg, pub_bytes.view_of(), signing_input, sig)
                 },
-                _ => fail JoseError.new(.JwsInvalid, "expected AKP key"),
+                _ => fail JoseError.new(.JwsInvalid, "expected AKP public key"),
             }
         },
     }

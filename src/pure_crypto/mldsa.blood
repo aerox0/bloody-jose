@@ -14,6 +14,9 @@ priv const MLDSA_K_SEED_LEN: u64 = 32u64
 priv const MLDSA_TR_LEN: u64 = 64u64
 priv const MLDSA_MU_LEN: u64 = 64u64
 priv const MLDSA_POLYT1_BYTES: u64 = 320u64
+priv const MLDSA_POLYT0_BYTES: u64 = 416u64
+priv const MLDSA_POLYETA2_BYTES: u64 = 96u64
+priv const MLDSA_POLYETA4_BYTES: u64 = 128u64
 priv const MLDSA_MAX_SIGN_ATTEMPTS: u32 = 65000u32
 priv const MLDSA_GAMMA1_17: i32 = 131072i32
 priv const MLDSA_GAMMA1_19: i32 = 524288i32
@@ -408,6 +411,66 @@ priv fn mldsa_rej_bounded_poly(rho_prime: [u8; 64], nonce: u16, eta: i32, mut ou
                 }
             }
         }
+    }
+}
+
+/// FIPS 204 Algorithm 17 (`BitPack` for secret polynomials `s1`/`s2` with bounds `[-eta, eta]`).
+priv fn mldsa_polyeta_pack(a: [i32], eta: i32, mut out: [u8]) {
+    if eta == 2i32 {
+        let i: u64 = 0u64
+        while i < 32u64 {
+            let t0: u32 = (2i32 - a[8u64 * i]).to_u32()
+            let t1: u32 = (2i32 - a[8u64 * i + 1u64]).to_u32()
+            let t2: u32 = (2i32 - a[8u64 * i + 2u64]).to_u32()
+            let t3: u32 = (2i32 - a[8u64 * i + 3u64]).to_u32()
+            let t4: u32 = (2i32 - a[8u64 * i + 4u64]).to_u32()
+            let t5: u32 = (2i32 - a[8u64 * i + 5u64]).to_u32()
+            let t6: u32 = (2i32 - a[8u64 * i + 6u64]).to_u32()
+            let t7: u32 = (2i32 - a[8u64 * i + 7u64]).to_u32()
+            let p: u64 = 3u64 * i
+            out[p] = ((t0 | (t1 << 3u32) | (t2 << 6u32)) & 0xffu32).to_u8()
+            out[p + 1u64] = (((t2 >> 2u32) | (t3 << 1u32) | (t4 << 4u32) | (t5 << 7u32)) & 0xffu32).to_u8()
+            out[p + 2u64] = (((t5 >> 1u32) | (t6 << 2u32) | (t7 << 5u32)) & 0xffu32).to_u8()
+            i += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < 128u64 {
+            let t0: u32 = (4i32 - a[2u64 * i]).to_u32()
+            let t1: u32 = (4i32 - a[2u64 * i + 1u64]).to_u32()
+            out[i] = ((t0 | (t1 << 4u32)) & 0xffu32).to_u8()
+            i += 1u64
+        }
+    }
+}
+
+/// FIPS 204 Algorithm 17 (`BitPack` for `t0` with bounds `[-(2^12-1), 2^12]`, 13 bits/coeff).
+priv fn mldsa_polyt0_pack(a: [i32], mut out: [u8]) {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let t0: u32 = (4096i32 - a[8u64 * i]).to_u32()
+        let t1: u32 = (4096i32 - a[8u64 * i + 1u64]).to_u32()
+        let t2: u32 = (4096i32 - a[8u64 * i + 2u64]).to_u32()
+        let t3: u32 = (4096i32 - a[8u64 * i + 3u64]).to_u32()
+        let t4: u32 = (4096i32 - a[8u64 * i + 4u64]).to_u32()
+        let t5: u32 = (4096i32 - a[8u64 * i + 5u64]).to_u32()
+        let t6: u32 = (4096i32 - a[8u64 * i + 6u64]).to_u32()
+        let t7: u32 = (4096i32 - a[8u64 * i + 7u64]).to_u32()
+        let p: u64 = 13u64 * i
+        out[p] = (t0 & 0xffu32).to_u8()
+        out[p + 1u64] = (((t0 >> 8u32) | (t1 << 5u32)) & 0xffu32).to_u8()
+        out[p + 2u64] = ((t1 >> 3u32) & 0xffu32).to_u8()
+        out[p + 3u64] = (((t1 >> 11u32) | (t2 << 2u32)) & 0xffu32).to_u8()
+        out[p + 4u64] = (((t2 >> 6u32) | (t3 << 7u32)) & 0xffu32).to_u8()
+        out[p + 5u64] = ((t3 >> 1u32) & 0xffu32).to_u8()
+        out[p + 6u64] = (((t3 >> 9u32) | (t4 << 4u32)) & 0xffu32).to_u8()
+        out[p + 7u64] = ((t4 >> 4u32) & 0xffu32).to_u8()
+        out[p + 8u64] = (((t4 >> 12u32) | (t5 << 1u32)) & 0xffu32).to_u8()
+        out[p + 9u64] = (((t5 >> 7u32) | (t6 << 6u32)) & 0xffu32).to_u8()
+        out[p + 10u64] = ((t6 >> 2u32) & 0xffu32).to_u8()
+        out[p + 11u64] = (((t6 >> 10u32) | (t7 << 3u32)) & 0xffu32).to_u8()
+        out[p + 12u64] = ((t7 >> 5u32) & 0xffu32).to_u8()
+        i += 1u64
     }
 }
 
@@ -865,6 +928,148 @@ pub fn mldsa_public_from_seed(alg: MldsaAlg, seed: [u8; 32]) -> Vec<u8> {
     pk
 }
 
+/// Derives the exact FIPS 204 Algorithm 24 (`skEncode`) expanded private key bytes
+/// from a 32-byte `seed` (used to enforce RFC 9881 §8.2 `both` CHOICE consistency).
+pub fn mldsa_expanded_sk_from_seed(alg: MldsaAlg, seed: [u8; 32]) -> Vec<u8> {
+    let params: MldsaParams = mldsa_params(alg)
+    let polyeta_bytes: u64 = if params.eta == 2i32 { MLDSA_POLYETA2_BYTES } else { MLDSA_POLYETA4_BYTES }
+    let sk_len: u64 = MLDSA_RHO_LEN + MLDSA_K_SEED_LEN + MLDSA_TR_LEN
+        + (params.l + params.k) * polyeta_bytes
+        + params.k * MLDSA_POLYT0_BYTES
+
+    let expand_xof: Shake256 = Shake256.new()
+    defer expand_xof.wipe()
+    let domain: [u8; 2] = [params.k.to_u8(), params.l.to_u8()]
+    expand_xof.absorb(seed)
+    expand_xof.absorb(domain)
+    expand_xof.finalize()
+
+    let seed_buf: [u8; 128] = [0u8; 128]
+    defer std.mem.volatile_zero_slice(mut seed_buf)
+    expand_xof.squeeze(mut seed_buf)
+
+    let rho: [u8; 32] = [0u8; 32]
+    let rho_prime: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero_slice(mut rho_prime)
+    let k_seed: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero_slice(mut k_seed)
+
+    let idx: u64 = 0u64
+    while idx < MLDSA_RHO_LEN {
+        rho[idx] = seed_buf[idx]
+        idx += 1u64
+    }
+    idx = 0u64
+    while idx < MLDSA_RHO_PRIME_LEN {
+        rho_prime[idx] = seed_buf[MLDSA_RHO_LEN + idx]
+        idx += 1u64
+    }
+    idx = 0u64
+    while idx < MLDSA_K_SEED_LEN {
+        k_seed[idx] = seed_buf[MLDSA_RHO_LEN + MLDSA_RHO_PRIME_LEN + idx]
+        idx += 1u64
+    }
+
+    let sk: Vec<u8> = std.Vec.zeroed_u8(sk_len)
+    let s_idx: u64 = 0u64
+    while s_idx < MLDSA_RHO_LEN {
+        sk[s_idx] = rho[s_idx]
+        s_idx += 1u64
+    }
+    s_idx = 0u64
+    while s_idx < MLDSA_K_SEED_LEN {
+        sk[MLDSA_RHO_LEN + s_idx] = k_seed[s_idx]
+        s_idx += 1u64
+    }
+
+    let s1_hat: Vec<i32> = mldsa_zero_i32_vec(params.l * MLDSA_N)
+    defer mldsa_wipe_i32_vec(mut s1_hat)
+    let s1_poly: Vec<i32> = mldsa_zero_i32_vec(MLDSA_N)
+    defer mldsa_wipe_i32_vec(mut s1_poly)
+    let s1_base: u64 = MLDSA_RHO_LEN + MLDSA_K_SEED_LEN + MLDSA_TR_LEN
+    let j: u64 = 0u64
+    while j < params.l {
+        let raw_dst: [i32] = Vec.slice_mut<i32>(mut s1_poly, 0u64, MLDSA_N)
+        mldsa_rej_bounded_poly(rho_prime, j.to_u16(), params.eta, mut raw_dst)
+        let sk_off: u64 = s1_base + j * polyeta_bytes
+        let sk_dst: [u8] = Vec.slice_mut<u8>(mut sk, sk_off, sk_off + polyeta_bytes)
+        mldsa_polyeta_pack(s1_poly.view_of(), params.eta, mut sk_dst)
+
+        let off: u64 = j * MLDSA_N
+        let hat_dst: [i32] = Vec.slice_mut<i32>(mut s1_hat, off, off + MLDSA_N)
+        let c: u64 = 0u64
+        while c < MLDSA_N {
+            hat_dst[c] = s1_poly[c]
+            c += 1u64
+        }
+        mldsa_ntt(mut hat_dst)
+        j += 1u64
+    }
+
+    let pk: Vec<u8> = std.Vec.zeroed_u8(params.pk_len)
+    let p_idx: u64 = 0u64
+    while p_idx < MLDSA_RHO_LEN {
+        pk[p_idx] = rho[p_idx]
+        p_idx += 1u64
+    }
+
+    let a_row: Vec<i32> = mldsa_zero_i32_vec(params.l * MLDSA_N)
+    let s2_poly: Vec<i32> = mldsa_zero_i32_vec(MLDSA_N)
+    defer mldsa_wipe_i32_vec(mut s2_poly)
+    let t_poly: Vec<i32> = mldsa_zero_i32_vec(MLDSA_N)
+    defer mldsa_wipe_i32_vec(mut t_poly)
+    let t1_poly: Vec<i32> = mldsa_zero_i32_vec(MLDSA_N)
+    let t0_poly: Vec<i32> = mldsa_zero_i32_vec(MLDSA_N)
+    defer mldsa_wipe_i32_vec(mut t0_poly)
+
+    let s2_base: u64 = s1_base + params.l * polyeta_bytes
+    let t0_base: u64 = s2_base + params.k * polyeta_bytes
+    let i: u64 = 0u64
+    while i < params.k {
+        let s: u64 = 0u64
+        while s < params.l {
+            let off: u64 = s * MLDSA_N
+            let a_dst: [i32] = Vec.slice_mut<i32>(mut a_row, off, off + MLDSA_N)
+            mldsa_rej_ntt_poly(rho, s.to_u8(), i.to_u8(), mut a_dst)
+            s += 1u64
+        }
+        let s2_mut: [i32] = Vec.slice_mut<i32>(mut s2_poly, 0u64, MLDSA_N)
+        mldsa_rej_bounded_poly(rho_prime, (params.l + i).to_u16(), params.eta, mut s2_mut)
+        let s2_off: u64 = s2_base + i * polyeta_bytes
+        let s2_dst: [u8] = Vec.slice_mut<u8>(mut sk, s2_off, s2_off + polyeta_bytes)
+        mldsa_polyeta_pack(s2_poly.view_of(), params.eta, mut s2_dst)
+
+        let t_mut: [i32] = Vec.slice_mut<i32>(mut t_poly, 0u64, MLDSA_N)
+        mldsa_mat_row_dot(mut t_mut, a_row.view_of(), s1_hat.view_of(), params.l)
+        mldsa_invntt_tomont(mut t_mut)
+
+        let c: u64 = 0u64
+        while c < MLDSA_N {
+            let val: i32 = mldsa_freeze(t_mut[c] + s2_poly[c])
+            let (t1_c, t0_c) = mldsa_power2round(val)
+            t1_poly[c] = t1_c
+            t0_poly[c] = t0_c
+            c += 1u64
+        }
+        let pk_off: u64 = MLDSA_RHO_LEN + i * MLDSA_POLYT1_BYTES
+        let pk_dst: [u8] = Vec.slice_mut<u8>(mut pk, pk_off, pk_off + MLDSA_POLYT1_BYTES)
+        mldsa_polyt1_pack(t1_poly.view_of(), mut pk_dst)
+
+        let t0_off: u64 = t0_base + i * MLDSA_POLYT0_BYTES
+        let t0_dst: [u8] = Vec.slice_mut<u8>(mut sk, t0_off, t0_off + MLDSA_POLYT0_BYTES)
+        mldsa_polyt0_pack(t0_poly.view_of(), mut t0_dst)
+        i += 1u64
+    }
+
+    let tr: [u8; 64] = mldsa_hash_pk(pk.view_of())
+    let t_idx: u64 = 0u64
+    while t_idx < MLDSA_TR_LEN {
+        sk[MLDSA_RHO_LEN + MLDSA_K_SEED_LEN + t_idx] = tr[t_idx]
+        t_idx += 1u64
+    }
+    sk
+}
+
 /// FIPS 204 Algorithm 26 (`sigEncode`).
 priv fn mldsa_sig_encode(
     params: MldsaParams,
@@ -987,12 +1192,15 @@ pub fn mldsa_sign_pure(
     let y_hat: Vec<i32> = mldsa_zero_i32_vec(params.l * MLDSA_N)
     defer mldsa_wipe_i32_vec(mut y_hat)
     let w_vec: Vec<i32> = mldsa_zero_i32_vec(params.k * MLDSA_N)
+    defer mldsa_wipe_i32_vec(mut w_vec)
     let w1_poly: Vec<i32> = mldsa_zero_i32_vec(MLDSA_N)
     let w1_bytes: Vec<u8> = std.Vec.zeroed_u8(params.k * params.polyw1_bytes)
     let c_tilde: Vec<u8> = std.Vec.zeroed_u8(params.c_tilde_bytes)
     let c_hat: Vec<i32> = mldsa_zero_i32_vec(MLDSA_N)
     let z_vec: Vec<i32> = mldsa_zero_i32_vec(params.l * MLDSA_N)
+    defer mldsa_wipe_i32_vec(mut z_vec)
     let cs2_vec: Vec<i32> = mldsa_zero_i32_vec(params.k * MLDSA_N)
+    defer mldsa_wipe_i32_vec(mut cs2_vec)
     let tmp_poly: Vec<i32> = mldsa_zero_i32_vec(MLDSA_N)
     defer mldsa_wipe_i32_vec(mut tmp_poly)
     let h_vec: Vec<u8> = std.Vec.zeroed_u8(params.k * MLDSA_N)

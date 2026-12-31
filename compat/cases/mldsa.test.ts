@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as jose from "jose";
 import { ProbeClient, ProbeRpcError, type ThumbprintDigest } from "../harness/probe";
+import bothFixtures from "./fixtures/mldsa_both_pkcs8.json";
 
 const MLDSA_ALGS = ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"] as const;
 type MldsaAlg = (typeof MLDSA_ALGS)[number];
@@ -82,6 +83,14 @@ function buildPkcs8BothPem(alg: MldsaAlg, seed: Uint8Array, expandedLen: number)
     concatBytes(derTlv(0x02, Uint8Array.of(0x00)), algId, derTlv(0x04, bothSeq)),
   );
   return toPem("PRIVATE KEY", pki);
+}
+
+function flipLastExpandedByte(bothPem: string): string {
+  const der = new Uint8Array(
+    Buffer.from(bothPem.replace(/-----.*-----/g, "").replace(/\s+/g, ""), "base64"),
+  );
+  der[der.byteLength - 1] = der[der.byteLength - 1]! ^ 0x01;
+  return toPem("PRIVATE KEY", der);
 }
 
 function buildSpkiWithNullParamPem(alg: MldsaAlg, pubBytes: Uint8Array): string {
@@ -201,18 +210,29 @@ describe("ML-DSA (FIPS 204 / RFC 9881 / AKP) differential parity (bloody-jose <-
         const reimportedPkcs8 = await jose.importPKCS8(pkcs8Rt.pem, alg, { extractable: true });
         expect(await jose.calculateJwkThumbprint(reimportedPkcs8, "sha3-256")).toBe(expectedTp);
 
-        // RFC 9881 `both` CHOICE accepted by bloody-jose (and wrong expanded length rejected)
+        // RFC 9881 §8.2 `both` CHOICE: valid OpenSSL 3.6.1 (seed + expandedKey) accepted,
+        // while 1-bit tampered, all-zero, and wrong-length expandedKey must all be rejected.
         const seedBytes = new Uint8Array(Buffer.from(josePrivJwk.priv!, "base64url"));
         const pubBytes = new Uint8Array(Buffer.from(josePubJwk.pub!, "base64url"));
         expect(seedBytes.byteLength).toBe(32);
         expect(pubBytes.byteLength).toBe(EXPECTED_PUB_LEN[alg]);
 
-        const bothPem = buildPkcs8BothPem(alg, seedBytes, EXPECTED_EXPANDED_SK_LEN[alg]);
-        const bothRt = await probe.importExportPkcs8(bothPem, alg);
-        expect(bothRt.pem.trim()).toBe(josePkcs8.trim());
+        const fixture = bothFixtures[alg];
+        const bothRt = await probe.importExportPkcs8(fixture.bothPem, alg);
+        expect(bothRt.pem.trim()).toBe(fixture.seedPem.trim());
 
-        const badBothPem = buildPkcs8BothPem(alg, seedBytes, EXPECTED_EXPANDED_SK_LEN[alg] - 1);
-        expect(await expectProbeErr(() => probe.importExportPkcs8(badBothPem, alg))).toBe(
+        const tamperedBothPem = flipLastExpandedByte(fixture.bothPem);
+        expect(await expectProbeErr(() => probe.importExportPkcs8(tamperedBothPem, alg))).toBe(
+          "ERR_JWK_INVALID",
+        );
+
+        const zeroExpandedBothPem = buildPkcs8BothPem(alg, seedBytes, EXPECTED_EXPANDED_SK_LEN[alg]);
+        expect(await expectProbeErr(() => probe.importExportPkcs8(zeroExpandedBothPem, alg))).toBe(
+          "ERR_JWK_INVALID",
+        );
+
+        const badLenBothPem = buildPkcs8BothPem(alg, seedBytes, EXPECTED_EXPANDED_SK_LEN[alg] - 1);
+        expect(await expectProbeErr(() => probe.importExportPkcs8(badLenBothPem, alg))).toBe(
           "ERR_JWK_INVALID",
         );
 
@@ -598,6 +618,18 @@ describe("ML-DSA (FIPS 204 / RFC 9881 / AKP) differential parity (bloody-jose <-
         }),
       ),
     ).toBe("ERR_JWS_SIGNATURE_VERIFICATION_FAILED");
+
+    // AKP private key passed for verification rejected (matches RSA/EC/Ed25519)
+    const priv65 = await jose.exportJWK(kp65.privateKey);
+    expect(
+      await expectProbeErr(() =>
+        probe.call("jws_compact_verify", {
+          jws: jws65,
+          keyJwk: JSON.stringify(priv65),
+          algorithms: ["ML-DSA-65"],
+        }),
+      ),
+    ).toBe("ERR_JWS_INVALID");
 
     // AKP public key used for HS256 rejected
     const secret = await jose.generateSecret("HS256");

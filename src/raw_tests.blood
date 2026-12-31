@@ -397,6 +397,66 @@ test "raw_verify_ed25519_and_aes_cbc_decrypt" {
     }
 }
 
+test "raw_verify_mldsa_all_parameter_sets" {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Live } {
+        let kp44: KeyPair = generate_key_pair(
+            ALG_ML_DSA_44,
+            GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None },
+        )?
+        let kp65: KeyPair = generate_key_pair(
+            ALG_ML_DSA_65,
+            GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None },
+        )?
+        let kp87: KeyPair = generate_key_pair(
+            ALG_ML_DSA_87,
+            GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None },
+        )?
+        let sym: Key = generate_secret(ALG_HS256)?
+        let msg: Vec<u8> = std.bytes.of_str("bloody-jose-raw-mldsa")
+        let bad_msg: Vec<u8> = std.bytes.of_str("bloody-jose-raw-mldsb")
+
+        let cases: [(str, MldsaAlg, KeyPair)] = [
+            (ALG_ML_DSA_44, .MlDsa44, kp44.clone()),
+            (ALG_ML_DSA_65, .MlDsa65, kp65.clone()),
+            (ALG_ML_DSA_87, .MlDsa87, kp87),
+        ]
+        let i: u64 = 0u64
+        while i < cases.len() {
+            let (alg_name, mldsa_alg, kp) = cases[i]
+            let seed: [u8; 32] = match kp.private_key.material {
+                .AkpPrivate { priv_seed, .. } => priv_seed,
+                _ => {
+                    assert false
+                    return
+                },
+            }
+            let sig: Vec<u8> = JoseCrypto.mldsa_sign(mldsa_alg, seed, msg.view_of())?
+            assert raw_verify_mldsa(alg_name, kp.public_key, msg.view_of(), sig.view_of())
+            assert !raw_verify_mldsa(alg_name, kp.public_key, bad_msg.view_of(), sig.view_of())
+            let tampered: Vec<u8> = sig.clone()
+            tampered[0u64] = tampered[0u64] ^ 0x01u8
+            assert !raw_verify_mldsa(alg_name, kp.public_key, msg.view_of(), tampered.view_of())
+            // Private key and non-AKP key must fail closed.
+            assert !raw_verify_mldsa(alg_name, kp.private_key, msg.view_of(), sig.view_of())
+            assert !raw_verify_mldsa(alg_name, sym, msg.view_of(), sig.view_of())
+            i += 1u64
+        }
+
+        // Mismatched parameter set and unknown algorithm must fail closed.
+        let seed44: [u8; 32] = match kp44.private_key.material {
+            .AkpPrivate { priv_seed, .. } => priv_seed,
+            _ => {
+                assert false
+                return
+            },
+        }
+        let sig44: Vec<u8> = JoseCrypto.mldsa_sign(.MlDsa44, seed44, msg.view_of())?
+        assert !raw_verify_mldsa(ALG_ML_DSA_65, kp44.public_key, msg.view_of(), sig44.view_of())
+        assert !raw_verify_mldsa(ALG_ML_DSA_44, kp65.public_key, msg.view_of(), sig44.view_of())
+        assert !raw_verify_mldsa(ALG_ED25519, kp44.public_key, msg.view_of(), sig44.view_of())
+    }
+}
+
 test "lib_facade_algorithm_constants" {
     assert VERSION == "0.2.0"
     assert ALG_HS256 == "HS256"

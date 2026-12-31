@@ -279,3 +279,26 @@ test "mldsa_sign_deterministic_matches_node_verify" {
     assert sig == sig2
     // Verify signature bytes against FIPS 204 node check when running live.
 }
+
+test "mldsa_expanded_sk_from_seed_openssl_kats" {
+    let seed44: [u8; 32] = mt_hex_32("25cbdf0516a0ed04f364774d3014a754376130c29494fd520bcaaeb0509db9b4")?
+    let sk44: Vec<u8> = mldsa_expanded_sk_from_seed(.MlDsa44, seed44)
+    defer std.crypto.Wipe.wipe_in_place(mut sk44)
+    assert sk44.len() == 2560u64
+    assert std.enc.hex_str(raw_hash_bytes("SHA-256", sk44.view_of())?.view_of()) ==
+        "ef679923686df7094c295fc57acdc638c4d9649acad33b24596e004aeae1e0a2"
+
+    let seed65: [u8; 32] = mt_hex_32("5ca0218e6d31e371088469cdcd41879033a1f62fd583f867dfdeacac075d9465")?
+    let sk65: Vec<u8> = mldsa_expanded_sk_from_seed(.MlDsa65, seed65)
+    defer std.crypto.Wipe.wipe_in_place(mut sk65)
+    assert sk65.len() == 4032u64
+    assert std.enc.hex_str(raw_hash_bytes("SHA-256", sk65.view_of())?.view_of()) ==
+        "0e918b8d664aa068b542cfbd06499721bb04e045ce3e6d7063a492dd28e3c368"
+
+    let seed87: [u8; 32] = mt_hex_32("895e4b06fb765b9b98ec50eac50f04302e06a60521991c057cb51e6bbb8f72e7")?
+    let sk87: Vec<u8> = mldsa_expanded_sk_from_seed(.MlDsa87, seed87)
+    defer std.crypto.Wipe.wipe_in_place(mut sk87)
+    assert sk87.len() == 4896u64
+    assert std.enc.hex_str(raw_hash_bytes("SHA-256", sk87.view_of())?.view_of()) ==
+        "eaa546ba554bc7b878fbcd4209f2ba21c79462a140f1fd5f374de5638bcb6fb1"
+}

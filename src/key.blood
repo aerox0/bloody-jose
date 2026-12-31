@@ -1354,11 +1354,19 @@ pub fn import_pkcs8(pem: str, alg: str) -> Key needs { JoseCrypto } fails { Jose
                 let seed_tlv: DerTlv = der_expect_tlv(priv_slice, mut bcur, DER_TAG_OCTET_STRING)?
                 let expanded_tlv: DerTlv = der_expect_tlv(priv_slice, mut bcur, DER_TAG_OCTET_STRING)?
                 der_expect_end(bcur)?
-                let expanded_len: u64 = expanded_tlv.content_end - expanded_tlv.content_start
-                if expanded_len != mldsa_expanded_sk_len(mldsa_alg) {
+                let expanded_slice: [u8] = priv_slice[expanded_tlv.content_start..expanded_tlv.content_end]
+                if expanded_slice.len() != mldsa_expanded_sk_len(mldsa_alg) {
                     fail JoseError.new(.JwkInvalid, "invalid ML-DSA expanded private key length")
                 }
-                slice_to_32(priv_slice[seed_tlv.content_start..seed_tlv.content_end])?
+                let parsed_seed: [u8; 32] = slice_to_32(priv_slice[seed_tlv.content_start..seed_tlv.content_end])?
+                errdefer std.mem.volatile_zero_slice(mut parsed_seed)
+                // RFC 9881 §8.2: verify expandedKey matches ML-DSA.KeyGen_internal(seed).
+                let expected_sk: Vec<u8> = mldsa_expanded_sk_from_seed(mldsa_alg, parsed_seed)
+                defer std.crypto.Wipe.wipe_in_place(mut expected_sk)
+                if !ct_eq_bytes(expanded_slice, expected_sk.view_of()) {
+                    fail JoseError.new(.JwkInvalid, "ML-DSA PKCS#8 expanded private key does not match seed")
+                }
+                parsed_seed
             } else {
                 fail JoseError.new(.JwkInvalid, "unsupported ML-DSA PKCS#8 private key encoding")
             }

@@ -67,6 +67,7 @@ priv fn keccak_store_u64_le(mut out: [u8], offset: u64, value: u64) {
 @overflow(wrap)
 priv fn keccak_f1600(mut st: [u64; 25]) {
     let bc: [u64; 5] = [0u64; 5]
+    defer std.mem.volatile_zero_slice(mut bc)
     let r: u64 = 0u64
     while r < 24u64 {
         // Theta
@@ -127,6 +128,7 @@ pub struct KeccakState {
 
 /// Creates a fresh `KeccakState` for the given byte `rate`.
 pub fn KeccakState.new(rate: u64) -> KeccakState {
+    assert rate > 0u64 && rate < 200u64 && (rate & 7u64) == 0u64
     KeccakState {
         lanes: [0u64; 25],
         rate: rate,
