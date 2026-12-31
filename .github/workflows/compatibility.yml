@@ -83,7 +83,7 @@ jobs:
 
       - name: Verify zero FFI in root package.lock
         run: |
-          if [ -f package.lock ] && grep -E 'allow_ffi|ffi' package.lock; then
+          if [ -f package.lock ] && grep -iE 'allow_ffi|ffi' package.lock; then
             echo "::error::Root package.lock must remain strictly FFI-free"
             exit 1
           fi
@@ -179,8 +179,9 @@ jobs:
           path: |
             ~/.blood
             ~/.cache/blood
-          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-awslc-${{ hashFiles('package.lock', 'workspace.blood') }}
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-awslc-${{ hashFiles('package.lock', 'awslc/package.blood', 'workspace.blood', 'awslc/jose_shim.c', 'awslc/src/**/*.blood', 'core/src/**/*.blood', 'compat/probes_awslc/**/*.blood') }}
           restore-keys: |
+            blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-awslc-
             blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
 
       - name: Cache compat dependencies
