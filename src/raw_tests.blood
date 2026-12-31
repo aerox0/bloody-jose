@@ -458,7 +458,7 @@ test "raw_verify_mldsa_all_parameter_sets" {
 }
 
 test "lib_facade_algorithm_constants" {
-    assert VERSION == "0.2.0"
+    assert VERSION == "0.2.1"
     assert ALG_HS256 == "HS256"
     assert ALG_HS384 == "HS384"
     assert ALG_HS512 == "HS512"

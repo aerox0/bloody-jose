@@ -43,14 +43,14 @@ Blood uses Git-based package management targeting **Blood `0.0.28`**. The root `
 Installs `bloody_jose` + native AWS-LC acceleration across **every** algorithm (RSA, EC, X25519, AES-CBC/KW/GCM, HMAC, Ed25519, and post-quantum `ML-DSA-44/65/87`):
 
 ```sh
-blood pkg add github:aerox0/bloody-jose@v0.2.0 --name bloody_jose --caps Clock,Random
-blood pkg add github:aerox0/bloody-jose-awslc@v0.2.0 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose@v0.2.1 --name bloody_jose --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose-awslc@v0.2.1 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
 ```
 
 ### Pure Blood Only (Zero FFI / Offline, Unaudited)
 
 ```sh
-blood pkg add github:aerox0/bloody-jose@v0.2.0 --name bloody_jose --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose@v0.2.1 --name bloody_jose --caps Clock,Random
 ```
 
 ### Built-in Blood AWS-LC (`crypto.awslc` — Subset Acceleration, No Companion Repo)
@@ -58,7 +58,7 @@ blood pkg add github:aerox0/bloody-jose@v0.2.0 --name bloody_jose --caps Clock,R
 Accelerates HMAC, PBKDF2-SHA-256, Ed25519, and AES-128/256-GCM only (keeps RSA, EC, X25519, AES-CBC/KW, and ML-DSA in `PureCrypto`):
 
 ```sh
-blood pkg add github:aerox0/bloody-jose@v0.2.0 --name bloody_jose --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose@v0.2.1 --name bloody_jose --caps Clock,Random
 blood pkg add crypto
 blood pkg add crypto.awslc --allow-ffi
 ```
@@ -101,7 +101,7 @@ grants: [
 Requires only `caps: [.Clock, .Random]` (plus `.Stdio` if printing) and zero `Grant` entries (add `crypto` directly when wiring `crypto.Unaudited`):
 
 ```sh
-blood pkg add github:aerox0/bloody-jose@v0.2.0 --name bloody_jose --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose@v0.2.1 --name bloody_jose --caps Clock,Random
 blood pkg add crypto
 ```
 
@@ -144,7 +144,7 @@ pub fn main() -> u8 {
 Reuses Blood's built-in `crypto.awslc` without adding `bloody_jose_awslc`. Accelerates HMAC-SHA-256/384/512, PBKDF2-SHA-256, Ed25519, and AES-128/256-GCM while keeping RSA, P-256/384/521, X25519, AES-192-GCM, AES-CBC, and RFC 3394 AES-KW in pure Blood:
 
 ```sh
-blood pkg add github:aerox0/bloody-jose@v0.2.0 --name bloody_jose --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose@v0.2.1 --name bloody_jose --caps Clock,Random
 blood pkg add crypto
 blood pkg add crypto.awslc --allow-ffi
 ```
@@ -178,8 +178,8 @@ provide {
 Routes **100% of JOSE algorithms** through `bloody_jose_awslc.Live` and fetches remote JWKS over TLS 1.3 via `tls.awslc` (coexists in one binary with `crypto.awslc`, `tls.awslc`, and `bloody_jose_awslc` with zero symbol conflicts):
 
 ```sh
-blood pkg add github:aerox0/bloody-jose@v0.2.0 --name bloody_jose --caps Clock,Random
-blood pkg add github:aerox0/bloody-jose-awslc@v0.2.0 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose@v0.2.1 --name bloody_jose --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose-awslc@v0.2.1 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
 blood pkg add github:aerox0/bloody-jose-http@v0.1.0 --name bloody_jose_http --caps Clock,Fs,Net,Process,Random,Scheduler
 blood pkg add http --caps Clock,Fs,Net,Process,Random,Scheduler
 blood pkg add tls --caps Fs
@@ -305,27 +305,28 @@ Measured sequentially on the same host across **`bloody-jose` (`--release`)**, c
 
 | Workload | bloody-jose (Pure) | bloody-jose (AWS-LC) | jose@6.3.1 (Bun) | jose@6.3.1 (Node) | AWS-LC vs Bun | AWS-LC vs Node |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `SignJWT+jwtVerify HS256` | 462,843 ops/s (2.1 us / 2.3 us) | 397,949 ops/s (2.5 us / 2.6 us) | 30,325 ops/s (27.7 us / 79.1 us) | 22,460 ops/s (39.0 us / 114 us) | **13.1x** | **17.7x** |
-| `SignJWT+jwtVerify EdDSA` | 23,875 ops/s (41.6 us / 46.8 us) | 24,163 ops/s (40.6 us / 55.8 us) | 11,289 ops/s (79.9 us / 162 us) | 6,153 ops/s (153 us / 281 us) | **2.14x** | **3.93x** |
-| `SignJWT+jwtVerify ES256` | 798.3 ops/s (1.25 ms / 1.31 ms) | 19,128 ops/s (51.2 us / 65.2 us) | 11,208 ops/s (82.1 us / 152 us) | 7,594 ops/s (120 us / 304 us) | **1.71x** | **2.52x** |
-| `SignJWT+jwtVerify RS256` | 593.0 ops/s (1.68 ms / 1.74 ms) | 1,797 ops/s (555 us / 578 us) | 1,796 ops/s (489 us / 1.59 ms) | 3,782 ops/s (253 us / 482 us) | **1.00x** | **0.48x** |
-| `SignJWT+jwtVerify PS256` | 612.8 ops/s (1.63 ms / 1.66 ms) | 1,766 ops/s (564 us / 609 us) | 1,947 ops/s (479 us / 967 us) | 3,812 ops/s (250 us / 453 us) | **0.91x** | **0.46x** |
-| `SignJWT+jwtVerify ML-DSA-44` | 2,207 ops/s (391 us / 1.11 ms) | 11,660 ops/s (76.6 us / 179 us) | 6,112 ops/s (141 us / 481 us) | 1,852 ops/s (432 us / 1.64 ms) | **1.91x** | **6.29x** |
-| `SignJWT+jwtVerify ML-DSA-65` | 1,352 ops/s (652 us / 1.87 ms) | 7,297 ops/s (123 us / 321 us) | 3,947 ops/s (220 us / 721 us) | 1,117 ops/s (728 us / 2.70 ms) | **1.85x** | **6.53x** |
-| `SignJWT+jwtVerify ML-DSA-87` | 992.9 ops/s (918 us / 2.37 ms) | 5,530 ops/s (168 us / 318 us) | 3,456 ops/s (255 us / 760 us) | 969.2 ops/s (907 us / 2.69 ms) | **1.60x** | **5.71x** |
-| `LocalJwkSet (10 ES256) jwtVerify` | 1,356 ops/s (736 us / 759 us) | 25,260 ops/s (39.3 us / 45.1 us) | 18,173 ops/s (52.4 us / 78.4 us) | 11,397 ops/s (79.2 us / 175 us) | **1.39x** | **2.22x** |
-| `EncryptJWT+jwtDecrypt dir+A256GCM` | 247,107 ops/s (4.0 us / 4.8 us) | 255,788 ops/s (3.9 us / 4.6 us) | 26,574 ops/s (32.0 us / 84.0 us) | 15,535 ops/s (53.8 us / 208 us) | **9.63x** | **16.5x** |
-| `EncryptJWT+jwtDecrypt dir+A256CBC-HS512` | 5,780 ops/s (171 us / 187 us) | 164,571 ops/s (6.0 us / 7.8 us) | 10,651 ops/s (85.7 us / 172 us) | 6,211 ops/s (149 us / 388 us) | **15.5x** | **26.5x** |
-| `EncryptJWT+jwtDecrypt A256KW+A256GCM` | 2,031 ops/s (493 us / 503 us) | 184,569 ops/s (5.4 us / 5.9 us) | 22,610 ops/s (39.1 us / 91.4 us) | 8,095 ops/s (108 us / 390 us) | **8.16x** | **22.8x** |
-| `EncryptJWT+jwtDecrypt RSA-OAEP-256+A256GCM` | 562.7 ops/s (1.76 ms / 2.31 ms) | 1,776 ops/s (562 us / 595 us) | 1,841 ops/s (528 us / 736 us) | 2,934 ops/s (314 us / 758 us) | **0.96x** | **0.61x** |
-| `EncryptJWT+jwtDecrypt ECDH-ES+A256KW+A256GCM` | 494.8 ops/s (2.02 ms / 2.06 ms) | 11,820 ops/s (82.5 us / 115 us) | 4,584 ops/s (207 us / 364 us) | 2,433 ops/s (392 us / 943 us) | **2.58x** | **4.86x** |
+| `SignJWT+jwtVerify HS256` | 465,703 ops/s (2.1 us / 2.4 us) | 403,391 ops/s (2.5 us / 2.5 us) | 36,053 ops/s (25.8 us / 46.9 us) | 26,417 ops/s (34.9 us / 88.4 us) | **11.2x** | **15.3x** |
+| `SignJWT+jwtVerify EdDSA` | 24,418 ops/s (40.7 us / 45.1 us) | 24,737 ops/s (40.1 us / 46.3 us) | 12,702 ops/s (74.7 us / 116 us) | 6,742 ops/s (141 us / 227 us) | **1.95x** | **3.67x** |
+| `SignJWT+jwtVerify ES256` | 819.8 ops/s (1.22 ms / 1.26 ms) | 19,831 ops/s (50.1 us / 55.1 us) | 12,074 ops/s (79.2 us / 114 us) | 9,524 ops/s (99.1 us / 183 us) | **1.64x** | **2.08x** |
+| `SignJWT+jwtVerify RS256` | 608.3 ops/s (1.64 ms / 1.69 ms) | 2,795 ops/s (357 us / 373 us) | 2,088 ops/s (467 us / 689 us) | 4,047 ops/s (231 us / 443 us) | **1.34x** | **0.69x** |
+| `SignJWT+jwtVerify PS256` | 595.7 ops/s (1.68 ms / 1.74 ms) | 2,799 ops/s (357 us / 370 us) | 2,105 ops/s (467 us / 689 us) | 4,094 ops/s (232 us / 425 us) | **1.33x** | **0.68x** |
+| `SignJWT+jwtVerify ML-DSA-44` | 3,680 ops/s (230 us / 756 us) | 11,824 ops/s (74.0 us / 210 us) | 6,741 ops/s (126 us / 413 us) | 1,915 ops/s (445 us / 1.50 ms) | **1.75x** | **6.17x** |
+| `SignJWT+jwtVerify ML-DSA-65` | 2,213 ops/s (385 us / 1.36 ms) | 7,633 ops/s (116 us / 282 us) | 4,562 ops/s (188 us / 617 us) | 1,250 ops/s (688 us / 2.61 ms) | **1.67x** | **6.11x** |
+| `SignJWT+jwtVerify ML-DSA-87` | 1,665 ops/s (536 us / 1.51 ms) | 5,706 ops/s (164 us / 313 us) | 3,712 ops/s (238 us / 703 us) | 1,035 ops/s (819 us / 2.55 ms) | **1.54x** | **5.51x** |
+| `LocalJwkSet (10 ES256) jwtVerify` | 1,413 ops/s (702 us / 867 us) | 25,896 ops/s (38.4 us / 43.3 us) | 18,880 ops/s (50.3 us / 82.4 us) | 14,261 ops/s (66.4 us / 123 us) | **1.37x** | **1.82x** |
+| `EncryptJWT+jwtDecrypt dir+A256GCM` | 258,283 ops/s (3.8 us / 5.3 us) | 263,104 ops/s (3.8 us / 3.9 us) | 30,132 ops/s (29.9 us / 61.1 us) | 21,422 ops/s (43.6 us / 98.0 us) | **8.73x** | **12.3x** |
+| `EncryptJWT+jwtDecrypt dir+A256CBC-HS512` | 5,921 ops/s (167 us / 187 us) | 169,569 ops/s (5.9 us / 6.3 us) | 11,656 ops/s (80.6 us / 140 us) | 7,020 ops/s (133 us / 338 us) | **14.5x** | **24.2x** |
+| `EncryptJWT+jwtDecrypt A256KW+A256GCM` | 2,063 ops/s (483 us / 526 us) | 188,306 ops/s (5.3 us / 5.8 us) | 24,193 ops/s (37.9 us / 74.4 us) | 9,333 ops/s (101 us / 220 us) | **7.78x** | **20.2x** |
+| `EncryptJWT+jwtDecrypt RSA-OAEP-256+A256GCM` | 585.6 ops/s (1.70 ms / 1.80 ms) | 2,755 ops/s (361 us / 399 us) | 1,911 ops/s (507 us / 749 us) | 3,222 ops/s (292 us / 555 us) | **1.44x** | **0.86x** |
+| `EncryptJWT+jwtDecrypt ECDH-ES+A256KW+A256GCM` | 506.3 ops/s (1.97 ms / 2.10 ms) | 12,363 ops/s (80.0 us / 93.0 us) | 5,067 ops/s (190 us / 278 us) | 2,556 ops/s (371 us / 926 us) | **2.44x** | **4.84x** |
 
 *Cell format: `ops/sec (p50 / p99 latency)`. All runs use fixed `iss`/`aud`/`sub`/`iat`/`exp` claims, pre-generated keys, warmup iterations, and at least 500 ms measured steady-state per workload.*
 
 > **Notes on Post-Quantum ML-DSA, RSA-2048 & `HS256`:**
-> - On `ML-DSA-44/65/87`, even 100% pure-Blood `PureCrypto` (`2,207` / `1,352` / `993 ops/s`) outperforms Node `v26.15.1` (`1,852` / `1,117` / `969 ops/s`), while `bloody_jose_awslc.Live` reaches `11,660` / `7,297` / `5,530 ops/s` (`1.60x–1.91x` faster than Bun, `5.71x–6.53x` faster than Node).
-> - On `RS256`, `PS256`, and `RSA-OAEP-256+A256GCM`, `bloody_jose_awslc`'s `jose_shim.c` is intentionally stateless and reconstructs `RSA_new_private_key(...)` plus runs `RSA_check_key(rsa)` on every private-key call, putting AWS-LC private-key round-trips around `555–564 us` compared to Node's cached `KeyObject` (`250–314 us`).
-> - On `HS256`, `PureCrypto` (`462,843 ops/s`) edges out `bloody_jose_awslc.Live` (`397,949 ops/s`) because `crypto.Unaudited` runs in pure Blood without crossing the C FFI boundary.
+> - `bloody_jose_awslc.Live` beats `jose@6.3.1` on Bun across **all 14 / 14 workloads** (`1.33x–14.5x`).
+> - On `ML-DSA-44/65/87`, even 100% pure-Blood `PureCrypto` (`3,680` / `2,213` / `1,665 ops/s`) runs `1.61x–1.92x` faster than Node `v26.15.1` (`1,915` / `1,250` / `1,035 ops/s`), while `bloody_jose_awslc.Live` reaches `11,824` / `7,633` / `5,706 ops/s` (`1.54x–1.75x` faster than Bun, `5.51x–6.17x` faster than Node).
+> - On `RS256`, `PS256`, and `RSA-OAEP-256+A256GCM`, `bloody_jose_awslc`'s `jose_shim.c` is intentionally stateless (constructing a fresh `RSA` context per call so zero secret material is retained past return), reaching `2,755–2,799 ops/s` (`1.33x–1.44x` faster than Bun) compared to Node's cached `KeyObject` (`3,222–4,094 ops/s`).
+> - On `HS256`, `PureCrypto` (`465,703 ops/s`) edges out `bloody_jose_awslc.Live` (`403,391 ops/s`) because `crypto.Unaudited` runs in pure Blood without crossing the C FFI boundary.
 
 Reproduce locally (Pure vs Bun vs Node; automatically adds an AWS-LC column if `.blood/bloody_jose_bench_awslc` is present):
 

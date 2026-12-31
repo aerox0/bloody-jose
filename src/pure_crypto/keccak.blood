@@ -11,18 +11,6 @@ priv const KECCAK_RC: [u64; 24] = [
     0x8000000080008081u64, 0x8000000000008080u64, 0x0000000080000001u64, 0x8000000080008008u64,
 ]
 
-priv const KECCAK_ROTC: [u64; 24] = [
-    1u64, 3u64, 6u64, 10u64, 15u64, 21u64, 28u64, 36u64,
-    45u64, 55u64, 2u64, 14u64, 27u64, 41u64, 56u64, 8u64,
-    25u64, 43u64, 62u64, 18u64, 39u64, 61u64, 20u64, 44u64,
-]
-
-priv const KECCAK_PILN: [u64; 24] = [
-    10u64, 7u64, 11u64, 17u64, 18u64, 3u64, 5u64, 16u64,
-    8u64, 21u64, 24u64, 4u64, 15u64, 23u64, 19u64, 13u64,
-    12u64, 2u64, 20u64, 14u64, 22u64, 9u64, 6u64, 1u64,
-]
-
 priv const KECCAK_DOMAIN_SHA3: u8 = 0x06u8
 priv const KECCAK_DOMAIN_SHAKE: u8 = 0x1fu8
 priv const SHA3_256_RATE: u64 = 136u64
@@ -63,59 +51,163 @@ priv fn keccak_store_u64_le(mut out: [u8], offset: u64, value: u64) {
     out[offset + 7u64] = ((value >> 56u64) & 0xffu64).to_u8()
 }
 
-/// Applies the 24-round Keccak-f[1600] permutation to `st`.
+/// Applies the 24-round Keccak-f[1600] permutation to `st` (unrolled 25-lane scalar kernel).
 @overflow(wrap)
 priv fn keccak_f1600(mut st: [u64; 25]) {
-    let bc: [u64; 5] = [0u64; 5]
-    defer std.mem.volatile_zero_slice(mut bc)
+    let a0: u64 = st[0u64]
+    let a1: u64 = st[1u64]
+    let a2: u64 = st[2u64]
+    let a3: u64 = st[3u64]
+    let a4: u64 = st[4u64]
+    let a5: u64 = st[5u64]
+    let a6: u64 = st[6u64]
+    let a7: u64 = st[7u64]
+    let a8: u64 = st[8u64]
+    let a9: u64 = st[9u64]
+    let a10: u64 = st[10u64]
+    let a11: u64 = st[11u64]
+    let a12: u64 = st[12u64]
+    let a13: u64 = st[13u64]
+    let a14: u64 = st[14u64]
+    let a15: u64 = st[15u64]
+    let a16: u64 = st[16u64]
+    let a17: u64 = st[17u64]
+    let a18: u64 = st[18u64]
+    let a19: u64 = st[19u64]
+    let a20: u64 = st[20u64]
+    let a21: u64 = st[21u64]
+    let a22: u64 = st[22u64]
+    let a23: u64 = st[23u64]
+    let a24: u64 = st[24u64]
+
     let r: u64 = 0u64
     while r < 24u64 {
         // Theta
-        let i: u64 = 0u64
-        while i < 5u64 {
-            bc[i] = st[i] ^ st[i + 5u64] ^ st[i + 10u64] ^ st[i + 15u64] ^ st[i + 20u64]
-            i += 1u64
-        }
-        i = 0u64
-        while i < 5u64 {
-            let t: u64 = bc[(i + 4u64) % 5u64] ^ keccak_rotl64(bc[(i + 1u64) % 5u64], 1u64)
-            let j: u64 = 0u64
-            while j < 25u64 {
-                st[j + i] = st[j + i] ^ t
-                j += 5u64
-            }
-            i += 1u64
-        }
+        let c0: u64 = a0 ^ a5 ^ a10 ^ a15 ^ a20
+        let c1: u64 = a1 ^ a6 ^ a11 ^ a16 ^ a21
+        let c2: u64 = a2 ^ a7 ^ a12 ^ a17 ^ a22
+        let c3: u64 = a3 ^ a8 ^ a13 ^ a18 ^ a23
+        let c4: u64 = a4 ^ a9 ^ a14 ^ a19 ^ a24
+
+        let d0: u64 = c4 ^ keccak_rotl64(c1, 1u64)
+        let d1: u64 = c0 ^ keccak_rotl64(c2, 1u64)
+        let d2: u64 = c1 ^ keccak_rotl64(c3, 1u64)
+        let d3: u64 = c2 ^ keccak_rotl64(c4, 1u64)
+        let d4: u64 = c3 ^ keccak_rotl64(c0, 1u64)
+
+        a0 = a0 ^ d0
+        a5 = a5 ^ d0
+        a10 = a10 ^ d0
+        a15 = a15 ^ d0
+        a20 = a20 ^ d0
+        a1 = a1 ^ d1
+        a6 = a6 ^ d1
+        a11 = a11 ^ d1
+        a16 = a16 ^ d1
+        a21 = a21 ^ d1
+        a2 = a2 ^ d2
+        a7 = a7 ^ d2
+        a12 = a12 ^ d2
+        a17 = a17 ^ d2
+        a22 = a22 ^ d2
+        a3 = a3 ^ d3
+        a8 = a8 ^ d3
+        a13 = a13 ^ d3
+        a18 = a18 ^ d3
+        a23 = a23 ^ d3
+        a4 = a4 ^ d4
+        a9 = a9 ^ d4
+        a14 = a14 ^ d4
+        a19 = a19 ^ d4
+        a24 = a24 ^ d4
+
         // Rho + Pi
-        let t: u64 = st[1u64]
-        i = 0u64
-        while i < 24u64 {
-            let j: u64 = KECCAK_PILN[i]
-            bc[0u64] = st[j]
-            st[j] = keccak_rotl64(t, KECCAK_ROTC[i])
-            t = bc[0u64]
-            i += 1u64
-        }
-        // Chi
-        let j: u64 = 0u64
-        while j < 25u64 {
-            i = 0u64
-            while i < 5u64 {
-                bc[i] = st[j + i]
-                i += 1u64
-            }
-            i = 0u64
-            while i < 5u64 {
-                let not_next: u64 = bc[(i + 1u64) % 5u64] ^ 0xffffffffffffffffu64
-                st[j + i] = st[j + i] ^ (not_next & bc[(i + 2u64) % 5u64])
-                i += 1u64
-            }
-            j += 5u64
-        }
-        // Iota
-        st[0u64] = st[0u64] ^ KECCAK_RC[r]
+        let b0: u64 = a0
+        let b10: u64 = keccak_rotl64(a1, 1u64)
+        let b7: u64 = keccak_rotl64(a10, 3u64)
+        let b11: u64 = keccak_rotl64(a7, 6u64)
+        let b17: u64 = keccak_rotl64(a11, 10u64)
+        let b18: u64 = keccak_rotl64(a17, 15u64)
+        let b3: u64 = keccak_rotl64(a18, 21u64)
+        let b5: u64 = keccak_rotl64(a3, 28u64)
+        let b16: u64 = keccak_rotl64(a5, 36u64)
+        let b8: u64 = keccak_rotl64(a16, 45u64)
+        let b21: u64 = keccak_rotl64(a8, 55u64)
+        let b24: u64 = keccak_rotl64(a21, 2u64)
+        let b4: u64 = keccak_rotl64(a24, 14u64)
+        let b15: u64 = keccak_rotl64(a4, 27u64)
+        let b23: u64 = keccak_rotl64(a15, 41u64)
+        let b19: u64 = keccak_rotl64(a23, 56u64)
+        let b13: u64 = keccak_rotl64(a19, 8u64)
+        let b12: u64 = keccak_rotl64(a13, 25u64)
+        let b2: u64 = keccak_rotl64(a12, 43u64)
+        let b20: u64 = keccak_rotl64(a2, 62u64)
+        let b14: u64 = keccak_rotl64(a20, 18u64)
+        let b22: u64 = keccak_rotl64(a14, 39u64)
+        let b9: u64 = keccak_rotl64(a22, 61u64)
+        let b6: u64 = keccak_rotl64(a9, 20u64)
+        let b1: u64 = keccak_rotl64(a6, 44u64)
+
+        // Chi + Iota
+        let mask: u64 = 0xffffffffffffffffu64
+        a0 = (b0 ^ ((b1 ^ mask) & b2)) ^ KECCAK_RC[r]
+        a1 = b1 ^ ((b2 ^ mask) & b3)
+        a2 = b2 ^ ((b3 ^ mask) & b4)
+        a3 = b3 ^ ((b4 ^ mask) & b0)
+        a4 = b4 ^ ((b0 ^ mask) & b1)
+
+        a5 = b5 ^ ((b6 ^ mask) & b7)
+        a6 = b6 ^ ((b7 ^ mask) & b8)
+        a7 = b7 ^ ((b8 ^ mask) & b9)
+        a8 = b8 ^ ((b9 ^ mask) & b5)
+        a9 = b9 ^ ((b5 ^ mask) & b6)
+
+        a10 = b10 ^ ((b11 ^ mask) & b12)
+        a11 = b11 ^ ((b12 ^ mask) & b13)
+        a12 = b12 ^ ((b13 ^ mask) & b14)
+        a13 = b13 ^ ((b14 ^ mask) & b10)
+        a14 = b14 ^ ((b10 ^ mask) & b11)
+
+        a15 = b15 ^ ((b16 ^ mask) & b17)
+        a16 = b16 ^ ((b17 ^ mask) & b18)
+        a17 = b17 ^ ((b18 ^ mask) & b19)
+        a18 = b18 ^ ((b19 ^ mask) & b15)
+        a19 = b19 ^ ((b15 ^ mask) & b16)
+
+        a20 = b20 ^ ((b21 ^ mask) & b22)
+        a21 = b21 ^ ((b22 ^ mask) & b23)
+        a22 = b22 ^ ((b23 ^ mask) & b24)
+        a23 = b23 ^ ((b24 ^ mask) & b20)
+        a24 = b24 ^ ((b20 ^ mask) & b21)
+
         r += 1u64
     }
+
+    st[0u64] = a0
+    st[1u64] = a1
+    st[2u64] = a2
+    st[3u64] = a3
+    st[4u64] = a4
+    st[5u64] = a5
+    st[6u64] = a6
+    st[7u64] = a7
+    st[8u64] = a8
+    st[9u64] = a9
+    st[10u64] = a10
+    st[11u64] = a11
+    st[12u64] = a12
+    st[13u64] = a13
+    st[14u64] = a14
+    st[15u64] = a15
+    st[16u64] = a16
+    st[17u64] = a17
+    st[18u64] = a18
+    st[19u64] = a19
+    st[20u64] = a20
+    st[21u64] = a21
+    st[22u64] = a22
+    st[23u64] = a23
+    st[24u64] = a24
 }
 
 /// Keccak-f[1600] sponge state over 25 `u64` lanes.

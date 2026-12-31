@@ -219,7 +219,7 @@ priv fn mldsa_use_hint(h: i32, r: i32, gamma2: i32) -> i32 {
     }
 }
 
-/// Forward NTT over `Z_q[X]/(X^256 + 1)`. Output coefficients lie in `(-q, q)`.
+/// Forward NTT over `Z_q[X]/(X^256 + 1)`. Output coefficients lie in `(-9q, 9q)`.
 priv fn mldsa_ntt(mut a: [i32]) {
     let k: u64 = 0u64
     let len: u64 = 128u64
@@ -233,8 +233,8 @@ priv fn mldsa_ntt(mut a: [i32]) {
             while j < end {
                 let t: i32 = mldsa_montgomery_reduce(zeta * a[j + len].to_i64())
                 let aj: i32 = a[j]
-                a[j + len] = mldsa_reduce32(aj - t)
-                a[j] = mldsa_reduce32(aj + t)
+                a[j + len] = aj - t
+                a[j] = aj + t
                 j += 1u64
             }
             start += 2u64 * len
