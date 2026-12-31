@@ -1,0 +1,756 @@
+namespace bloody_jose
+
+priv struct CurveParams {
+    p: std.bigint.BigInt,
+    a: std.bigint.BigInt,
+    b: std.bigint.BigInt,
+    n: std.bigint.BigInt,
+    gx: std.bigint.BigInt,
+    gy: std.bigint.BigInt,
+    coord_len: u64,
+}
+
+priv struct EcAffine {
+    x: std.bigint.BigInt,
+    y: std.bigint.BigInt,
+    infinity: bool,
+}
+
+priv struct EcJacobian {
+    x: std.bigint.BigInt,
+    y: std.bigint.BigInt,
+    z: std.bigint.BigInt,
+    infinity: bool,
+}
+
+priv fn curve_params(crv: EcCurve) -> Option<CurveParams> {
+    let three: std.bigint.BigInt = std.bigint.BigInt.from_u64(3u64)
+    match crv {
+        .P256 => {
+            let p: std.bigint.BigInt = bn_from_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff")?
+            let b: std.bigint.BigInt = bn_from_hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b")?
+            let n: std.bigint.BigInt = bn_from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")?
+            let gx: std.bigint.BigInt = bn_from_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296")?
+            let gy: std.bigint.BigInt = bn_from_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")?
+            let a: std.bigint.BigInt = bn_mod_sub(p, three, p)?
+            .Some(CurveParams { p: p, a: a, b: b, n: n, gx: gx, gy: gy, coord_len: 32u64 })
+        },
+        .P384 => {
+            let p: std.bigint.BigInt = bn_from_hex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff")?
+            let b: std.bigint.BigInt = bn_from_hex("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef")?
+            let n: std.bigint.BigInt = bn_from_hex("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973")?
+            let gx: std.bigint.BigInt = bn_from_hex("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7")?
+            let gy: std.bigint.BigInt = bn_from_hex("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f")?
+            let a: std.bigint.BigInt = bn_mod_sub(p, three, p)?
+            .Some(CurveParams { p: p, a: a, b: b, n: n, gx: gx, gy: gy, coord_len: 48u64 })
+        },
+        .P521 => {
+            let p: std.bigint.BigInt = bn_from_hex("01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")?
+            let b: std.bigint.BigInt = bn_from_hex("0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00")?
+            let n: std.bigint.BigInt = bn_from_hex("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409")?
+            let gx: std.bigint.BigInt = bn_from_hex("00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66")?
+            let gy: std.bigint.BigInt = bn_from_hex("011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650")?
+            let a: std.bigint.BigInt = bn_mod_sub(p, three, p)?
+            .Some(CurveParams { p: p, a: a, b: b, n: n, gx: gx, gy: gy, coord_len: 66u64 })
+        },
+    }
+}
+
+priv fn ec_affine_inf() -> EcAffine {
+    EcAffine {
+        x: std.bigint.BigInt.zero(),
+        y: std.bigint.BigInt.zero(),
+        infinity: true,
+    }
+}
+
+priv fn ec_jac_inf() -> EcJacobian {
+    EcJacobian {
+        x: std.bigint.BigInt.zero(),
+        y: std.bigint.BigInt.one(),
+        z: std.bigint.BigInt.zero(),
+        infinity: true,
+    }
+}
+
+priv fn ec_jac_from_affine(pt: EcAffine) -> EcJacobian {
+    if pt.infinity {
+        return ec_jac_inf()
+    }
+    EcJacobian {
+        x: pt.x.clone(),
+        y: pt.y.clone(),
+        z: std.bigint.BigInt.one(),
+        infinity: false,
+    }
+}
+
+priv fn ec_validate_point(
+    x: std.bigint.BigInt,
+    y: std.bigint.BigInt,
+    curve: CurveParams,
+) -> Option<EcAffine> {
+    if x.is_neg() || y.is_neg() || x >= curve.p || y >= curve.p {
+        return .None
+    }
+    let y2: std.bigint.BigInt = bn_mod_mul(y, y, curve.p)?
+    let x2: std.bigint.BigInt = bn_mod_mul(x, x, curve.p)?
+    let x3: std.bigint.BigInt = bn_mod_mul(x2, x, curve.p)?
+    let ax: std.bigint.BigInt = bn_mod_mul(curve.a, x, curve.p)?
+    let t: std.bigint.BigInt = bn_mod_add(x3, ax, curve.p)?
+    let rhs: std.bigint.BigInt = bn_mod_add(t, curve.b, curve.p)?
+    if y2 != rhs {
+        return .None
+    }
+    .Some(EcAffine { x: x.clone(), y: y.clone(), infinity: false })
+}
+
+priv fn ec_jac_double(pt: EcJacobian, curve: CurveParams) -> Option<EcJacobian> {
+    if pt.infinity || pt.y.is_zero() || pt.z.is_zero() {
+        return .Some(ec_jac_inf())
+    }
+    let xx: std.bigint.BigInt = bn_mod_mul(pt.x, pt.x, curve.p)?
+    let yy: std.bigint.BigInt = bn_mod_mul(pt.y, pt.y, curve.p)?
+    let yyyy: std.bigint.BigInt = bn_mod_mul(yy, yy, curve.p)?
+    let zz: std.bigint.BigInt = bn_mod_mul(pt.z, pt.z, curve.p)?
+    let zzzz: std.bigint.BigInt = bn_mod_mul(zz, zz, curve.p)?
+    let x_yy: std.bigint.BigInt = bn_mod_mul(pt.x, yy, curve.p)?
+    let s: std.bigint.BigInt = bn_mod(std.bigint.BigInt.mul(std.bigint.BigInt.from_u64(4u64), x_yy), curve.p)?
+    let three_xx: std.bigint.BigInt = std.bigint.BigInt.mul(std.bigint.BigInt.from_u64(3u64), xx)
+    let a_zzzz: std.bigint.BigInt = bn_mod_mul(curve.a, zzzz, curve.p)?
+    let m: std.bigint.BigInt = bn_mod_add(three_xx, a_zzzz, curve.p)?
+    let m2: std.bigint.BigInt = bn_mod_mul(m, m, curve.p)?
+    let two_s: std.bigint.BigInt = bn_mod_add(s, s, curve.p)?
+    let x3: std.bigint.BigInt = bn_mod_sub(m2, two_s, curve.p)?
+    let s_minus_x3: std.bigint.BigInt = bn_mod_sub(s, x3, curve.p)?
+    let m_diff: std.bigint.BigInt = bn_mod_mul(m, s_minus_x3, curve.p)?
+    let eight_yyyy: std.bigint.BigInt = bn_mod(std.bigint.BigInt.mul(std.bigint.BigInt.from_u64(8u64), yyyy), curve.p)?
+    let y3: std.bigint.BigInt = bn_mod_sub(m_diff, eight_yyyy, curve.p)?
+    let yz: std.bigint.BigInt = bn_mod_mul(pt.y, pt.z, curve.p)?
+    let z3: std.bigint.BigInt = bn_mod_add(yz, yz, curve.p)?
+    .Some(EcJacobian { x: x3, y: y3, z: z3, infinity: false })
+}
+
+priv fn ec_jac_add(a: EcJacobian, b: EcJacobian, curve: CurveParams) -> Option<EcJacobian> {
+    if a.infinity || a.z.is_zero() {
+        return .Some(b.clone())
+    }
+    if b.infinity || b.z.is_zero() {
+        return .Some(a.clone())
+    }
+    let z1z1: std.bigint.BigInt = bn_mod_mul(a.z, a.z, curve.p)?
+    let z2z2: std.bigint.BigInt = bn_mod_mul(b.z, b.z, curve.p)?
+    let u1: std.bigint.BigInt = bn_mod_mul(a.x, z2z2, curve.p)?
+    let u2: std.bigint.BigInt = bn_mod_mul(b.x, z1z1, curve.p)?
+    let z2z2z2: std.bigint.BigInt = bn_mod_mul(b.z, z2z2, curve.p)?
+    let z1z1z1: std.bigint.BigInt = bn_mod_mul(a.z, z1z1, curve.p)?
+    let s1: std.bigint.BigInt = bn_mod_mul(a.y, z2z2z2, curve.p)?
+    let s2: std.bigint.BigInt = bn_mod_mul(b.y, z1z1z1, curve.p)?
+    let h: std.bigint.BigInt = bn_mod_sub(u2, u1, curve.p)?
+    let r: std.bigint.BigInt = bn_mod_sub(s2, s1, curve.p)?
+    if h.is_zero() {
+        if r.is_zero() {
+            return ec_jac_double(a, curve)
+        }
+        return .Some(ec_jac_inf())
+    }
+    let hh: std.bigint.BigInt = bn_mod_mul(h, h, curve.p)?
+    let hhh: std.bigint.BigInt = bn_mod_mul(h, hh, curve.p)?
+    let v: std.bigint.BigInt = bn_mod_mul(u1, hh, curve.p)?
+    let r2: std.bigint.BigInt = bn_mod_mul(r, r, curve.p)?
+    let two_v: std.bigint.BigInt = bn_mod_add(v, v, curve.p)?
+    let r2_minus_hhh: std.bigint.BigInt = bn_mod_sub(r2, hhh, curve.p)?
+    let x3: std.bigint.BigInt = bn_mod_sub(r2_minus_hhh, two_v, curve.p)?
+    let v_minus_x3: std.bigint.BigInt = bn_mod_sub(v, x3, curve.p)?
+    let r_diff: std.bigint.BigInt = bn_mod_mul(r, v_minus_x3, curve.p)?
+    let s1_hhh: std.bigint.BigInt = bn_mod_mul(s1, hhh, curve.p)?
+    let y3: std.bigint.BigInt = bn_mod_sub(r_diff, s1_hhh, curve.p)?
+    let z1z2: std.bigint.BigInt = bn_mod_mul(a.z, b.z, curve.p)?
+    let z3: std.bigint.BigInt = bn_mod_mul(z1z2, h, curve.p)?
+    .Some(EcJacobian { x: x3, y: y3, z: z3, infinity: false })
+}
+
+priv fn ec_jac_to_affine(pt: EcJacobian, curve: CurveParams) -> Option<EcAffine> {
+    if pt.infinity || pt.z.is_zero() {
+        return .Some(ec_affine_inf())
+    }
+    let z_inv: std.bigint.BigInt = bn_modinv(pt.z, curve.p)?
+    let z_inv2: std.bigint.BigInt = bn_mod_mul(z_inv, z_inv, curve.p)?
+    let z_inv3: std.bigint.BigInt = bn_mod_mul(z_inv2, z_inv, curve.p)?
+    let x: std.bigint.BigInt = bn_mod_mul(pt.x, z_inv2, curve.p)?
+    let y: std.bigint.BigInt = bn_mod_mul(pt.y, z_inv3, curve.p)?
+    .Some(EcAffine { x: x, y: y, infinity: false })
+}
+
+/// Jacobian projective `w=4` windowed scalar multiplication.
+priv fn ec_scalar_mul_w4(
+    scalar: std.bigint.BigInt,
+    point: EcAffine,
+    curve: CurveParams,
+) -> Option<EcAffine> {
+    if scalar.is_neg() {
+        return .None
+    }
+    if point.infinity || scalar.is_zero() {
+        return .Some(ec_affine_inf())
+    }
+    let base: EcJacobian = ec_jac_from_affine(point)
+    let table: Vec<EcJacobian> = Vec.with_capacity<EcJacobian>(16u64)
+    table.push(ec_jac_inf())
+    table.push(base.clone())
+    let ti: u64 = 2u64
+    while ti < 16u64 {
+        let next: EcJacobian = ec_jac_add(table[ti - 1u64], base, curve)?
+        table.push(next)
+        ti += 1u64
+    }
+    let bits: u64 = std.bigint.BigInt.bit_len(scalar)
+    let num_windows: u64 = (bits + 3u64) / 4u64
+    let acc: EcJacobian = ec_jac_inf()
+    let started: bool = false
+    let w: u64 = num_windows
+    while w > 0u64 {
+        w -= 1u64
+        if started {
+            acc = ec_jac_double(acc, curve)?
+            acc = ec_jac_double(acc, curve)?
+            acc = ec_jac_double(acc, curve)?
+            acc = ec_jac_double(acc, curve)?
+        }
+        let nib: u64 = bn_nibble_at(scalar, w * 4u64)
+        if nib != 0u64 {
+            acc = if started {
+                ec_jac_add(acc, table[nib], curve)?
+            } else {
+                started = true
+                table[nib].clone()
+            }
+        }
+    }
+    ec_jac_to_affine(acc, curve)
+}
+
+/// Simultaneous double scalar multiplication `u1 * G + u2 * Q` via Shamir's trick.
+priv fn ec_shamir_mul(
+    u1: std.bigint.BigInt,
+    g: EcAffine,
+    u2: std.bigint.BigInt,
+    q: EcAffine,
+    curve: CurveParams,
+) -> Option<EcAffine> {
+    let gj: EcJacobian = ec_jac_from_affine(g)
+    let qj: EcJacobian = ec_jac_from_affine(q)
+    let gqj: EcJacobian = ec_jac_add(gj, qj, curve)?
+    let b1_len: u64 = std.bigint.BigInt.bit_len(u1)
+    let b2_len: u64 = std.bigint.BigInt.bit_len(u2)
+    let max_bits: u64 = if b1_len > b2_len { b1_len } else { b2_len }
+    if max_bits == 0u64 {
+        return .Some(ec_affine_inf())
+    }
+    let one: std.bigint.BigInt = std.bigint.BigInt.one()
+    let acc: EcJacobian = ec_jac_inf()
+    let i: u64 = max_bits
+    while i > 0u64 {
+        i -= 1u64
+        acc = ec_jac_double(acc, curve)?
+        let bit1: bool = !std.bigint.BigInt.bit_and(
+            std.bigint.BigInt.shr(u1, i),
+            one,
+        ).is_zero()
+        let bit2: bool = !std.bigint.BigInt.bit_and(
+            std.bigint.BigInt.shr(u2, i),
+            one,
+        ).is_zero()
+        if bit1 && bit2 {
+            acc = ec_jac_add(acc, gqj, curve)?
+        } else if bit1 {
+            acc = ec_jac_add(acc, gj, curve)?
+        } else if bit2 {
+            acc = ec_jac_add(acc, qj, curve)?
+        }
+    }
+    ec_jac_to_affine(acc, curve)
+}
+
+priv fn ec_random_scalar(order: std.bigint.BigInt) -> Option<std.bigint.BigInt> needs { std.sys.Random } fails { JoseError } {
+    let one: std.bigint.BigInt = std.bigint.BigInt.one()
+    let bound: std.bigint.BigInt = std.bigint.BigInt.sub(order, one)
+    let attempt: u64 = 0u64
+    while attempt < 256u64 {
+        attempt += 1u64
+        match bn_random_below(bound)? {
+            .Some(raw) => {
+                let cand: std.bigint.BigInt = std.bigint.BigInt.add(raw, one)
+                if cand.is_pos() && cand < order {
+                    return .Some(cand)
+                }
+            },
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+priv fn ec_hash_to_int(digest: [u8], curve: CurveParams) -> Option<std.bigint.BigInt> {
+    let z: std.bigint.BigInt = bn_from_bytes(digest)?
+    let hash_bits: u64 = digest.len() * 8u64
+    let n_bits: u64 = std.bigint.BigInt.bit_len(curve.n)
+    if hash_bits > n_bits {
+        .Some(std.bigint.BigInt.shr(z, hash_bits - n_bits))
+    } else {
+        .Some(z)
+    }
+}
+
+pub fn pure_ec_generate(crv: EcCurve) -> EcRawKeyPair needs { std.sys.Random } fails { JoseError } {
+    let curve: CurveParams = match curve_params(crv) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.Generic, "EC curve initialization failed"),
+    }
+    let d: std.bigint.BigInt = match ec_random_scalar(curve.n)? {
+        .Some(v) => v,
+        .None => fail JoseError.new(.Generic, "EC key generation failed"),
+    }
+    let g: EcAffine = EcAffine { x: curve.gx.clone(), y: curve.gy.clone(), infinity: false }
+    let pub_pt: EcAffine = match ec_scalar_mul_w4(d, g, curve) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.Generic, "EC key generation failed"),
+    }
+    if pub_pt.infinity {
+        fail JoseError.new(.Generic, "EC key generation failed")
+    }
+    let priv_d: Vec<u8> = match bn_to_bytes_padded(d, curve.coord_len) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.Generic, "EC key generation failed"),
+    }
+    let pub_x: Vec<u8> = match bn_to_bytes_padded(pub_pt.x, curve.coord_len) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.Generic, "EC key generation failed"),
+    }
+    let pub_y: Vec<u8> = match bn_to_bytes_padded(pub_pt.y, curve.coord_len) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.Generic, "EC key generation failed"),
+    }
+    EcRawKeyPair { priv_d: priv_d, pub_x: pub_x, pub_y: pub_y }
+}
+
+pub fn pure_ec_sign(
+    crv: EcCurve,
+    priv_d: [u8],
+    hash: HashAlg,
+    msg: [u8],
+) -> Vec<u8> needs { std.sys.Random } fails { JoseError } {
+    if hash == .Sha1 {
+        fail JoseError.new(.NotSupported, "unsupported ECDSA hash algorithm")
+    }
+    let curve: CurveParams = match curve_params(crv) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.Generic, "EC curve initialization failed"),
+    }
+    if priv_d.len() != curve.coord_len {
+        fail JoseError.new(.JwkInvalid, "invalid EC private key length")
+    }
+    let d: std.bigint.BigInt = match bn_from_bytes(priv_d) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JwkInvalid, "invalid EC private key"),
+    }
+    if d.is_zero() || d.is_neg() || d >= curve.n {
+        fail JoseError.new(.JwkInvalid, "invalid EC private scalar")
+    }
+    let digest: Vec<u8> = pure_hash_bytes(hash, msg)
+    let z: std.bigint.BigInt = match ec_hash_to_int(digest.view_of(), curve) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.Generic, "ECDSA signing failed"),
+    }
+    let g: EcAffine = EcAffine { x: curve.gx.clone(), y: curve.gy.clone(), infinity: false }
+    let attempt: u64 = 0u64
+    while attempt < 64u64 {
+        attempt += 1u64
+        let k: std.bigint.BigInt = match ec_random_scalar(curve.n)? {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let kg: EcAffine = match ec_scalar_mul_w4(k, g, curve) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if kg.infinity {
+            continue
+        }
+        let r: std.bigint.BigInt = match bn_mod(kg.x, curve.n) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if r.is_zero() {
+            continue
+        }
+        let rd: std.bigint.BigInt = match bn_mod_mul(r, d, curve.n) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let sum: std.bigint.BigInt = match bn_mod_add(z, rd, curve.n) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let k_inv: std.bigint.BigInt = match bn_modinv(k, curve.n) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let s: std.bigint.BigInt = match bn_mod_mul(k_inv, sum, curve.n) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if s.is_zero() {
+            continue
+        }
+        let rb: Vec<u8> = match bn_to_bytes_padded(r, curve.coord_len) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let sb: Vec<u8> = match bn_to_bytes_padded(s, curve.coord_len) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let sig: Vec<u8> = Vec.with_capacity<u8>(curve.coord_len * 2u64)
+        sig.push_bytes(rb.view_of())
+        sig.push_bytes(sb.view_of())
+        return sig
+    }
+    fail JoseError.new(.Generic, "ECDSA signing failed")
+}
+
+pub fn pure_ec_verify(
+    crv: EcCurve,
+    pub_x: [u8],
+    pub_y: [u8],
+    hash: HashAlg,
+    msg: [u8],
+    sig: [u8],
+) -> bool {
+    if hash == .Sha1 {
+        return false
+    }
+    let curve: CurveParams = match curve_params(crv) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let cl: u64 = curve.coord_len
+    if pub_x.len() != cl || pub_y.len() != cl || sig.len() != cl * 2u64 {
+        return false
+    }
+    let px: std.bigint.BigInt = match bn_from_bytes(pub_x) { .Some(v) => v, .None => return false }
+    let py: std.bigint.BigInt = match bn_from_bytes(pub_y) { .Some(v) => v, .None => return false }
+    let q: EcAffine = match ec_validate_point(px, py, curve) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let r: std.bigint.BigInt = match bn_from_bytes(sig[0u64..cl]) { .Some(v) => v, .None => return false }
+    let s: std.bigint.BigInt = match bn_from_bytes(sig[cl..cl * 2u64]) { .Some(v) => v, .None => return false }
+    if r.is_zero() || r.is_neg() || r >= curve.n || s.is_zero() || s.is_neg() || s >= curve.n {
+        return false
+    }
+    let digest: Vec<u8> = pure_hash_bytes(hash, msg)
+    let z: std.bigint.BigInt = match ec_hash_to_int(digest.view_of(), curve) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let w: std.bigint.BigInt = match bn_modinv(s, curve.n) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let u1: std.bigint.BigInt = match bn_mod_mul(z, w, curve.n) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let u2: std.bigint.BigInt = match bn_mod_mul(r, w, curve.n) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let g: EcAffine = EcAffine { x: curve.gx.clone(), y: curve.gy.clone(), infinity: false }
+    let sum: EcAffine = match ec_shamir_mul(u1, g, u2, q, curve) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if sum.infinity {
+        return false
+    }
+    match bn_mod(sum.x, curve.n) {
+        .Some(v) => v == r,
+        .None => false,
+    }
+}
+
+pub fn pure_ec_ecdh(
+    crv: EcCurve,
+    priv_d: [u8],
+    peer_x: [u8],
+    peer_y: [u8],
+) -> Vec<u8> fails { JoseError } {
+    let curve: CurveParams = match curve_params(crv) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.Generic, "EC curve initialization failed"),
+    }
+    let cl: u64 = curve.coord_len
+    if priv_d.len() != cl || peer_x.len() != cl || peer_y.len() != cl {
+        fail JoseError.new(.JweDecryptionFailed, "invalid ECDH key length")
+    }
+    let d: std.bigint.BigInt = match bn_from_bytes(priv_d) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JwkInvalid, "invalid EC private key"),
+    }
+    if d.is_zero() || d.is_neg() || d >= curve.n {
+        fail JoseError.new(.JwkInvalid, "invalid EC private scalar")
+    }
+    let px: std.bigint.BigInt = match bn_from_bytes(peer_x) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JweDecryptionFailed, "invalid ECDH peer point"),
+    }
+    let py: std.bigint.BigInt = match bn_from_bytes(peer_y) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JweDecryptionFailed, "invalid ECDH peer point"),
+    }
+    let peer: EcAffine = match ec_validate_point(px, py, curve) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JweDecryptionFailed, "ECDH peer point is not on curve"),
+    }
+    let shared: EcAffine = match ec_scalar_mul_w4(d, peer, curve) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JweDecryptionFailed, "ECDH derivation failed"),
+    }
+    if shared.infinity {
+        fail JoseError.new(.JweDecryptionFailed, "ECDH derivation failed")
+    }
+    match bn_to_bytes_padded(shared.x, cl) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JweDecryptionFailed, "ECDH derivation failed"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constant-time X25519 Montgomery ladder over GF(2^255 - 19) (RFC 7748)
+// ---------------------------------------------------------------------------
+
+priv const FE_P: [i64; 16] = [
+    0xffedi64, 0xffffi64, 0xffffi64, 0xffffi64,
+    0xffffi64, 0xffffi64, 0xffffi64, 0xffffi64,
+    0xffffi64, 0xffffi64, 0xffffi64, 0xffffi64,
+    0xffffi64, 0xffffi64, 0xffffi64, 0x7fffi64,
+]
+
+priv const FE_A24: [i64; 16] = [
+    0xdb41i64, 0x0001i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64,
+    0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64,
+]
+
+priv const FE_ONE: [i64; 16] = [
+    1i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64,
+    0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64,
+]
+
+priv const FE_ZERO: [i64; 16] = [0i64; 16]
+
+priv const X25519_BASEPOINT: [u8; 32] = [
+    9u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+@inline(always)
+@overflow(wrap)
+priv fn fe_carry(mut a: [i64; 16]) {
+    let pass: u64 = 0u64
+    while pass < 3u64 {
+        let i: u64 = 0u64
+        while i < 16u64 {
+            let c: i64 = a[i] >> 16i64
+            a[i] = a[i] & 0xffffi64
+            if i < 15u64 {
+                a[i + 1u64] = a[i + 1u64] + c
+            } else {
+                a[0u64] = a[0u64] + 38i64 * c
+            }
+            i += 1u64
+        }
+        pass += 1u64
+    }
+}
+
+priv fn fe_add(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let out: [i64; 16] = [0i64; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = a[i] + b[i]
+        i += 1u64
+    }
+    fe_carry(mut out)
+    out
+}
+
+/// Computes `a - b` in GF(2^255 - 19) keeping all intermediate limbs non-negative.
+priv fn fe_sub(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let out: [i64; 16] = [0i64; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = a[i] - b[i] + 4i64 * FE_P[i]
+        i += 1u64
+    }
+    fe_carry(mut out)
+    out
+}
+
+priv fn fe_mul(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let t: [i64; 31] = [0i64; 31]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let j: u64 = 0u64
+        while j < 16u64 {
+            t[i + j] = t[i + j] + a[i] * b[j]
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let out: [i64; 16] = [0i64; 16]
+    i = 0u64
+    while i < 15u64 {
+        out[i] = t[i] + 38i64 * t[i + 16u64]
+        i += 1u64
+    }
+    out[15u64] = t[15u64]
+    fe_carry(mut out)
+    out
+}
+
+priv fn fe_sq(a: [i64; 16]) -> [i64; 16] {
+    fe_mul(a, a)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fe_cswap(mut a: [i64; 16], mut b: [i64; 16], swap: i64) {
+    let mask: i64 = std.i64.wrapping_sub(0i64, swap)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let d: i64 = mask & (a[i] ^ b[i])
+        a[i] = a[i] ^ d
+        b[i] = b[i] ^ d
+        i += 1u64
+    }
+}
+
+priv fn fe_unpack(bytes: [u8; 32]) -> [i64; 16] {
+    let out: [i64; 16] = [0i64; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = bytes[2u64 * i].to_i64() + (bytes[2u64 * i + 1u64].to_i64() << 8i64)
+        i += 1u64
+    }
+    // RFC 7748 section 5: mask bit 255 of u-coordinate.
+    out[15u64] = out[15u64] & 0x7fffi64
+    out
+}
+
+@overflow(wrap)
+priv fn fe_pack(a: [i64; 16]) -> [u8; 32] {
+    let t: [i64; 16] = a
+    fe_carry(mut t)
+    let pass: u64 = 0u64
+    while pass < 2u64 {
+        let m: [i64; 16] = [0i64; 16]
+        let borrow: i64 = 0i64
+        let i: u64 = 0u64
+        while i < 16u64 {
+            let diff: i64 = t[i] - FE_P[i] - borrow
+            let neg: i64 = (diff.to_u64() >> 63u64).to_i64()
+            m[i] = diff + (neg << 16i64)
+            borrow = neg
+            i += 1u64
+        }
+        let swap: i64 = 1i64 - borrow
+        fe_cswap(mut t, mut m, swap)
+        pass += 1u64
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[2u64 * i] = (t[i] & 0xffi64).to_u8()
+        out[2u64 * i + 1u64] = ((t[i] >> 8i64) & 0xffi64).to_u8()
+        i += 1u64
+    }
+    out
+}
+
+/// Computes `z^(2^255 - 21) mod (2^255 - 19)` in constant time.
+priv fn fe_inv(z: [i64; 16]) -> [i64; 16] {
+    let c: [i64; 16] = z
+    let i: u64 = 254u64
+    while i > 0u64 {
+        i -= 1u64
+        c = fe_sq(c)
+        if i != 2u64 && i != 4u64 {
+            c = fe_mul(c, z)
+        }
+    }
+    c
+}
+
+priv fn x25519_scalarmult(scalar: [u8; 32], u_bytes: [u8; 32]) -> [u8; 32] {
+    let k: [u8; 32] = scalar
+    defer std.mem.volatile_zero_slice(mut k)
+    k[0u64] = k[0u64] & 248u8
+    k[31u64] = (k[31u64] & 127u8) | 64u8
+
+    let x1: [i64; 16] = fe_unpack(u_bytes)
+    let x2: [i64; 16] = FE_ONE
+    let z2: [i64; 16] = FE_ZERO
+    let x3: [i64; 16] = x1
+    let z3: [i64; 16] = FE_ONE
+    let swap: i64 = 0i64
+
+    let t: u64 = 255u64
+    while t > 0u64 {
+        t -= 1u64
+        let kt: i64 = ((k[t / 8u64] >> (t % 8u64).to_u8()) & 1u8).to_i64()
+        swap = swap ^ kt
+        fe_cswap(mut x2, mut x3, swap)
+        fe_cswap(mut z2, mut z3, swap)
+        swap = kt
+
+        let a: [i64; 16] = fe_add(x2, z2)
+        let aa: [i64; 16] = fe_sq(a)
+        let b: [i64; 16] = fe_sub(x2, z2)
+        let bb: [i64; 16] = fe_sq(b)
+        let e: [i64; 16] = fe_sub(aa, bb)
+        let c: [i64; 16] = fe_add(x3, z3)
+        let d: [i64; 16] = fe_sub(x3, z3)
+        let da: [i64; 16] = fe_mul(d, a)
+        let cb: [i64; 16] = fe_mul(c, b)
+        x3 = fe_sq(fe_add(da, cb))
+        z3 = fe_mul(x1, fe_sq(fe_sub(da, cb)))
+        x2 = fe_mul(aa, bb)
+        z2 = fe_mul(e, fe_add(aa, fe_mul(FE_A24, e)))
+    }
+    fe_cswap(mut x2, mut x3, swap)
+    fe_cswap(mut z2, mut z3, swap)
+    let res: [i64; 16] = fe_mul(x2, fe_inv(z2))
+    fe_pack(res)
+}
+
+pub fn pure_x25519_public(scalar: [u8; 32]) -> [u8; 32] fails { JoseError } {
+    let pub_key: [u8; 32] = x25519_scalarmult(scalar, X25519_BASEPOINT)
+    let zero: [u8; 32] = [0u8; 32]
+    if ct_eq_bytes(pub_key, zero) {
+        fail JoseError.new(.Generic, "invalid X25519 public key")
+    }
+    pub_key
+}
+
+pub fn pure_x25519_ecdh(scalar: [u8; 32], peer_pub: [u8; 32]) -> [u8; 32] fails { JoseError } {
+    let shared: [u8; 32] = x25519_scalarmult(scalar, peer_pub)
+    let zero: [u8; 32] = [0u8; 32]
+    if ct_eq_bytes(shared, zero) {
+        std.mem.volatile_zero_slice(mut shared)
+        fail JoseError.new(.JweDecryptionFailed, "invalid X25519 shared secret")
+    }
+    shared
+}

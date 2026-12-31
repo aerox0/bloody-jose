@@ -1,0 +1,270 @@
+namespace bloody_jose
+
+/// Hash algorithms supported by `JoseCrypto` primitives.
+///
+/// `Sha1` is accepted exclusively for `RSA-OAEP` (RFC 7518 section 4.3) and is
+/// rejected by signing, HMAC, and PBKDF2 operations.
+@derive(Copy, Eq, Hash, Show)
+pub enum HashAlg {
+    Sha1,
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+/// Returns the digest output size in bytes for `hash`.
+pub fn HashAlg.digest_len(hash: HashAlg) -> u64 {
+    match hash {
+        .Sha1 => 20u64,
+        .Sha256 => 32u64,
+        .Sha384 => 48u64,
+        .Sha512 => 64u64,
+    }
+}
+
+/// JWE content encryption algorithms (`enc`) per RFC 7518 section 5.
+@derive(Copy, Eq, Hash, Show)
+pub enum ContentEncAlg {
+    A128CbcHs256,
+    A192CbcHs384,
+    A256CbcHs512,
+    A128Gcm,
+    A192Gcm,
+    A256Gcm,
+}
+
+/// Returns the required CEK length in bytes for `enc`.
+pub fn ContentEncAlg.key_len(enc: ContentEncAlg) -> u64 {
+    match enc {
+        .A128CbcHs256 => 32u64,
+        .A192CbcHs384 => 48u64,
+        .A256CbcHs512 => 64u64,
+        .A128Gcm => 16u64,
+        .A192Gcm => 24u64,
+        .A256Gcm => 32u64,
+    }
+}
+
+/// Returns the authentication tag length in bytes for `enc`.
+pub fn ContentEncAlg.tag_len(enc: ContentEncAlg) -> u64 {
+    match enc {
+        .A128CbcHs256 => 16u64,
+        .A192CbcHs384 => 24u64,
+        .A256CbcHs512 => 32u64,
+        .A128Gcm | .A192Gcm | .A256Gcm => 16u64,
+    }
+}
+
+/// NIST elliptic curves supported by `JoseCrypto`.
+@derive(Copy, Eq, Hash, Show)
+pub enum EcCurve {
+    P256,
+    P384,
+    P521,
+}
+
+/// Returns the fixed big-endian coordinate/scalar byte length for `crv`.
+pub fn EcCurve.coord_len(crv: EcCurve) -> u64 {
+    match crv {
+        .P256 => 32u64,
+        .P384 => 48u64,
+        .P521 => 66u64,
+    }
+}
+
+/// Raw big-endian coordinates and private scalar for a generated NIST EC key pair.
+///
+/// Omits `Show` to avoid accidentally formatting private key material.
+pub struct EcRawKeyPair {
+    pub priv_d: Vec<u8>,
+    pub pub_x: Vec<u8>,
+    pub pub_y: Vec<u8>,
+}
+
+/// Raw big-endian unsigned integer parameters for an RSA public key.
+@derive(Eq)
+pub struct RsaRawPublic {
+    pub n: Vec<u8>,
+    pub e: Vec<u8>,
+}
+
+/// Raw big-endian unsigned integer parameters for an RSA private key, with optional CRT fields.
+///
+/// Omits `Show` to avoid accidentally formatting private key material.
+pub struct RsaRawPrivate {
+    pub n: Vec<u8>,
+    pub e: Vec<u8>,
+    pub d: Vec<u8>,
+    pub p: Option<Vec<u8>>,
+    pub q: Option<Vec<u8>>,
+    pub dp: Option<Vec<u8>>,
+    pub dq: Option<Vec<u8>>,
+    pub qi: Option<Vec<u8>>,
+}
+
+/// Generated RSA key pair containing both public and private raw parameters.
+///
+/// Omits `Show` to avoid accidentally formatting private key material.
+pub struct RsaRawKeyPair {
+    pub public_key: RsaRawPublic,
+    pub private_key: RsaRawPrivate,
+}
+
+/// Shareable cryptographic backend service for `bloody_jose` with no `default` layer.
+///
+/// Callers wire a concrete provider explicitly (for example, `provide { crypto.Unaudited,
+/// bloody_jose.PureCrypto }`, `crypto.awslc.Live` + `PureCrypto`, or `bloody_jose_awslc.Live`).
+pub shareable service JoseCrypto {
+    /// Computes the RFC 2104 HMAC tag of `data` under `key` (`Sha256`, `Sha384`, `Sha512`).
+    fn hmac(hash: HashAlg, key: [u8], data: [u8]) -> Vec<u8> fails { JoseError }
+
+    /// Derives `out_len` bytes using RFC 8018 section 5.2 PBKDF2-HMAC (`Sha256`, `Sha384`, `Sha512`).
+    fn pbkdf2(
+        hash: HashAlg,
+        password: [u8],
+        salt: [u8],
+        iterations: u32,
+        out_len: u64,
+    ) -> Vec<u8> fails { JoseError }
+
+    /// Seals `plain` with NIST SP 800-38D AES-GCM for 16-, 24-, or 32-byte keys.
+    fn aes_gcm_seal(
+        key: [u8],
+        nonce: [u8; 12],
+        aad: [u8],
+        plain: [u8],
+    ) -> (Vec<u8>, [u8; 16]) fails { JoseError }
+
+    /// Opens AES-GCM `cipher` and `tag` for 16-, 24-, or 32-byte keys.
+    fn aes_gcm_open(
+        key: [u8],
+        nonce: [u8; 12],
+        aad: [u8],
+        cipher: [u8],
+        tag: [u8; 16],
+    ) -> Vec<u8> fails { JoseError }
+
+    /// Encrypts and authenticates `plain` with RFC 7518 section 5.2 `A*CBC-HS*`.
+    fn aes_cbc_hmac_encrypt(
+        enc: ContentEncAlg,
+        cek: [u8],
+        iv: [u8; 16],
+        aad: [u8],
+        plain: [u8],
+    ) -> (Vec<u8>, Vec<u8>) fails { JoseError }
+
+    /// Verifies the truncated HMAC tag in constant time and decrypts `A*CBC-HS*`.
+    fn aes_cbc_hmac_decrypt(
+        enc: ContentEncAlg,
+        cek: [u8],
+        iv: [u8; 16],
+        aad: [u8],
+        cipher: [u8],
+        tag: [u8],
+    ) -> Vec<u8> fails { JoseError }
+
+    /// Decrypts AES-128/192/256-CBC ciphertext with optional constant-time PKCS#7 unpadding.
+    fn aes_cbc_decrypt_raw(
+        key: [u8],
+        iv: [u8; 16],
+        cipher: [u8],
+        pkcs7_unpad: bool,
+    ) -> Vec<u8> fails { JoseError }
+
+    /// Wraps `cek` under a 16-, 24-, or 32-byte `kek` using RFC 3394 AES Key Wrap.
+    fn aes_kw_wrap(kek: [u8], cek: [u8]) -> Vec<u8> fails { JoseError }
+
+    /// Unwraps `wrapped` under a 16-, 24-, or 32-byte `kek` using RFC 3394 AES Key Unwrap.
+    fn aes_kw_unwrap(kek: [u8], wrapped: [u8]) -> Vec<u8> fails { JoseError }
+
+    /// Derives the 32-byte RFC 8032 Ed25519 public key from a 32-byte secret seed.
+    fn ed25519_public(seed: [u8; 32]) -> [u8; 32] fails { JoseError }
+
+    /// Deterministically signs `msg` with a 32-byte RFC 8032 Ed25519 secret seed.
+    fn ed25519_sign(seed: [u8; 32], msg: [u8]) -> [u8; 64] fails { JoseError }
+
+    /// Verifies an RFC 8032 Ed25519 signature, failing closed to `false`.
+    fn ed25519_verify(pub_key: [u8; 32], msg: [u8], sig: [u8; 64]) -> bool
+
+    /// Computes the RFC 7748 X25519 public key for `scalar`.
+    fn x25519_public(scalar: [u8; 32]) -> [u8; 32] fails { JoseError }
+
+    /// Computes the RFC 7748 X25519 shared secret, rejecting all-zero outputs.
+    fn x25519_ecdh(scalar: [u8; 32], peer_pub: [u8; 32]) -> [u8; 32] fails { JoseError }
+
+    /// Generates a random key pair on the requested NIST curve.
+    fn ec_generate(crv: EcCurve) -> EcRawKeyPair fails { JoseError }
+
+    /// Signs `msg` with ECDSA on `crv`, returning fixed-width `r || s` bytes.
+    fn ec_sign(
+        crv: EcCurve,
+        priv_d: [u8],
+        hash: HashAlg,
+        msg: [u8],
+    ) -> Vec<u8> fails { JoseError }
+
+    /// Verifies a fixed-width `r || s` ECDSA signature on `crv`.
+    fn ec_verify(
+        crv: EcCurve,
+        pub_x: [u8],
+        pub_y: [u8],
+        hash: HashAlg,
+        msg: [u8],
+        sig: [u8],
+    ) -> bool
+
+    /// Computes the ECDH shared x-coordinate on `crv`, validating `peer_pub` is on curve.
+    fn ec_ecdh(
+        crv: EcCurve,
+        priv_d: [u8],
+        peer_x: [u8],
+        peer_y: [u8],
+    ) -> Vec<u8> fails { JoseError }
+
+    /// Generates an RSA key pair with `modulus_bits >= MIN_RSA_MODULUS_BITS`.
+    fn rsa_generate(modulus_bits: u64) -> RsaRawKeyPair fails { JoseError }
+
+    /// Signs `msg` with RSASSA-PKCS1-v1_5 (`Sha256`, `Sha384`, `Sha512`).
+    fn rsa_sign_pkcs1(
+        priv_key: RsaRawPrivate,
+        hash: HashAlg,
+        msg: [u8],
+    ) -> Vec<u8> fails { JoseError }
+
+    /// Verifies an RSASSA-PKCS1-v1_5 signature (`Sha256`, `Sha384`, `Sha512`).
+    fn rsa_verify_pkcs1(
+        pub_key: RsaRawPublic,
+        hash: HashAlg,
+        msg: [u8],
+        sig: [u8],
+    ) -> bool
+
+    /// Signs `msg` with RSASSA-PSS (`Sha256`, `Sha384`, `Sha512`, salt length = digest length).
+    fn rsa_sign_pss(
+        priv_key: RsaRawPrivate,
+        hash: HashAlg,
+        msg: [u8],
+    ) -> Vec<u8> fails { JoseError }
+
+    /// Verifies an RSASSA-PSS signature (`Sha256`, `Sha384`, `Sha512`, salt length = digest length).
+    fn rsa_verify_pss(
+        pub_key: RsaRawPublic,
+        hash: HashAlg,
+        msg: [u8],
+        sig: [u8],
+    ) -> bool
+
+    /// Encrypts `plain` with RSAES-OAEP (`Sha1`, `Sha256`, `Sha384`, `Sha512`, empty label).
+    fn rsa_oaep_encrypt(
+        pub_key: RsaRawPublic,
+        hash: HashAlg,
+        plain: [u8],
+    ) -> Vec<u8> fails { JoseError }
+
+    /// Decrypts `cipher` with RSAES-OAEP using blinding and branchless implicit-rejection decoding.
+    fn rsa_oaep_decrypt(
+        priv_key: RsaRawPrivate,
+        hash: HashAlg,
+        cipher: [u8],
+    ) -> Vec<u8> fails { JoseError }
+}

@@ -1,0 +1,770 @@
+namespace bloody_jose
+
+priv const AES_BLOCK_LEN: u64 = 16u64
+priv const AES_MAX_CIPHERTEXT_LEN: u64 = MAX_PLAINTEXT_BYTES + AES_BLOCK_LEN
+priv const AES_KW_MAX_CEK_LEN: u64 = 65_536u64
+priv const AES_KW_DEFAULT_IV: [u8; 8] = [
+    0xa6u8, 0xa6u8, 0xa6u8, 0xa6u8, 0xa6u8, 0xa6u8, 0xa6u8, 0xa6u8,
+]
+
+@inline(always)
+@overflow(wrap)
+priv fn pure_ct_is_zero_u8(x: u8) -> u8 {
+    let neg: u8 = std.u8.wrapping_sub(0u8, x)
+    ((x | neg) >> 7u8) ^ 1u8
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pure_ct_lt_u8(a: u8, b: u8) -> u8 {
+    let diff: u16 = std.u16.wrapping_sub(a.to_u16(), b.to_u16())
+    ((diff >> 8u16) & 1u16).to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pure_ct_gt_u8(a: u8, b: u8) -> u8 {
+    pure_ct_lt_u8(b, a)
+}
+
+/// Multiplication in GF(2^8) with AES irreducible polynomial x^8+x^4+x^3+x+1.
+/// Branchless over operand bytes.
+@inline(always)
+@overflow(wrap)
+priv fn aes_gf_mul(a: u8, b: u8) -> u8 {
+    let result: u8 = 0u8
+    let left: u8 = a
+    let right: u8 = b
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let bit: u8 = right & 1u8
+        let mask: u8 = std.u8.wrapping_sub(0u8, bit)
+        result = result ^ (left & mask)
+        let high: u8 = (left >> 7u8) & 1u8
+        let high_mask: u8 = std.u8.wrapping_sub(0u8, high)
+        left = (left << 1u8) ^ (high_mask & 0x1bu8)
+        right = right >> 1u8
+        i += 1u64
+    }
+    result
+}
+
+/// Multiplicative inverse in GF(2^8), mapping 0 -> 0, via x^254.
+@overflow(wrap)
+priv fn aes_gf_inv(x: u8) -> u8 {
+    let x2: u8 = aes_gf_mul(x, x)
+    let x4: u8 = aes_gf_mul(x2, x2)
+    let x8: u8 = aes_gf_mul(x4, x4)
+    let x16: u8 = aes_gf_mul(x8, x8)
+    let x32: u8 = aes_gf_mul(x16, x16)
+    let x64: u8 = aes_gf_mul(x32, x32)
+    let x128: u8 = aes_gf_mul(x64, x64)
+    let result: u8 = aes_gf_mul(x2, x4)
+    result = aes_gf_mul(result, x8)
+    result = aes_gf_mul(result, x16)
+    result = aes_gf_mul(result, x32)
+    result = aes_gf_mul(result, x64)
+    aes_gf_mul(result, x128)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn aes_rotl8(x: u8, n: u8) -> u8 {
+    (x << n) | (x >> (8u8 - n))
+}
+
+@overflow(wrap)
+priv fn aes_sbox(x: u8) -> u8 {
+    let m: u8 = aes_gf_inv(x)
+    m ^ aes_rotl8(m, 1u8) ^ aes_rotl8(m, 2u8) ^ aes_rotl8(m, 3u8) ^ aes_rotl8(m, 4u8) ^ 0x63u8
+}
+
+@overflow(wrap)
+priv fn aes_inv_sbox(s: u8) -> u8 {
+    let y: u8 = aes_rotl8(s, 1u8) ^ aes_rotl8(s, 3u8) ^ aes_rotl8(s, 6u8) ^ 0x05u8
+    aes_gf_inv(y)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn aes_xtime(x: u8) -> u8 {
+    let high: u8 = (x >> 7u8) & 1u8
+    let mask: u8 = std.u8.wrapping_sub(0u8, high)
+    (x << 1u8) ^ (mask & 0x1bu8)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn aes_mul2(x: u8) -> u8 { aes_xtime(x) }
+
+@inline(always)
+@overflow(wrap)
+priv fn aes_mul3(x: u8) -> u8 { aes_xtime(x) ^ x }
+
+@inline(always)
+@overflow(wrap)
+priv fn aes_mul9(x: u8) -> u8 {
+    let x2: u8 = aes_xtime(x)
+    let x4: u8 = aes_xtime(x2)
+    let x8: u8 = aes_xtime(x4)
+    x8 ^ x
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn aes_mul11(x: u8) -> u8 {
+    let x2: u8 = aes_xtime(x)
+    let x4: u8 = aes_xtime(x2)
+    let x8: u8 = aes_xtime(x4)
+    x8 ^ x2 ^ x
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn aes_mul13(x: u8) -> u8 {
+    let x2: u8 = aes_xtime(x)
+    let x4: u8 = aes_xtime(x2)
+    let x8: u8 = aes_xtime(x4)
+    x8 ^ x4 ^ x
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn aes_mul14(x: u8) -> u8 {
+    let x2: u8 = aes_xtime(x)
+    let x4: u8 = aes_xtime(x2)
+    let x8: u8 = aes_xtime(x4)
+    x8 ^ x4 ^ x2
+}
+
+/// FIPS 197 section 5.2 key expansion for AES-128, AES-192, and AES-256.
+/// Returns the number of rounds (`nr`: 10, 12, or 14) on valid key lengths.
+priv fn aes_expand_key(key: [u8], mut rk: [u8; 240]) -> Option<u64> {
+    if key.len() != 16u64 && key.len() != 24u64 && key.len() != 32u64 {
+        return .None
+    }
+    let nk: u64 = key.len() / 4u64
+    let nr: u64 = nk + 6u64
+    let total_words: u64 = 4u64 * (nr + 1u64)
+    let i: u64 = 0u64
+    while i < key.len() {
+        rk[i] = key[i]
+        i += 1u64
+    }
+    let rcon: u8 = 1u8
+    i = nk
+    while i < total_words {
+        let prev: u64 = 4u64 * (i - 1u64)
+        let t0: u8 = rk[prev]
+        let t1: u8 = rk[prev + 1u64]
+        let t2: u8 = rk[prev + 2u64]
+        let t3: u8 = rk[prev + 3u64]
+        let at: u64 = 4u64 * i
+        if (i % nk) == 0u64 {
+            rk[at] = aes_sbox(t1) ^ rcon
+            rk[at + 1u64] = aes_sbox(t2)
+            rk[at + 2u64] = aes_sbox(t3)
+            rk[at + 3u64] = aes_sbox(t0)
+            rcon = aes_xtime(rcon)
+        } else if nk > 6u64 && (i % nk) == 4u64 {
+            rk[at] = aes_sbox(t0)
+            rk[at + 1u64] = aes_sbox(t1)
+            rk[at + 2u64] = aes_sbox(t2)
+            rk[at + 3u64] = aes_sbox(t3)
+        } else {
+            rk[at] = t0
+            rk[at + 1u64] = t1
+            rk[at + 2u64] = t2
+            rk[at + 3u64] = t3
+        }
+        let base: u64 = 4u64 * (i - nk)
+        rk[at] = rk[at] ^ rk[base]
+        rk[at + 1u64] = rk[at + 1u64] ^ rk[base + 1u64]
+        rk[at + 2u64] = rk[at + 2u64] ^ rk[base + 2u64]
+        rk[at + 3u64] = rk[at + 3u64] ^ rk[base + 3u64]
+        i += 1u64
+    }
+    .Some(nr)
+}
+
+@inline(always)
+priv fn aes_add_round_key(mut state: [u8; 16], rk: [u8; 240], round: u64) {
+    let base: u64 = 16u64 * round
+    let i: u64 = 0u64
+    while i < 16u64 {
+        state[i] = state[i] ^ rk[base + i]
+        i += 1u64
+    }
+}
+
+@inline(always)
+priv fn aes_sub_bytes(mut state: [u8; 16]) {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        state[i] = aes_sbox(state[i])
+        i += 1u64
+    }
+}
+
+@inline(always)
+priv fn aes_inv_sub_bytes(mut state: [u8; 16]) {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        state[i] = aes_inv_sbox(state[i])
+        i += 1u64
+    }
+}
+
+@inline(always)
+priv fn aes_shift_rows(mut state: [u8; 16]) {
+    let old: [u8; 16] = state
+    state[0u64] = old[0u64]
+    state[4u64] = old[4u64]
+    state[8u64] = old[8u64]
+    state[12u64] = old[12u64]
+    state[1u64] = old[5u64]
+    state[5u64] = old[9u64]
+    state[9u64] = old[13u64]
+    state[13u64] = old[1u64]
+    state[2u64] = old[10u64]
+    state[6u64] = old[14u64]
+    state[10u64] = old[2u64]
+    state[14u64] = old[6u64]
+    state[3u64] = old[15u64]
+    state[7u64] = old[3u64]
+    state[11u64] = old[7u64]
+    state[15u64] = old[11u64]
+}
+
+@inline(always)
+priv fn aes_inv_shift_rows(mut state: [u8; 16]) {
+    let old: [u8; 16] = state
+    state[0u64] = old[0u64]
+    state[4u64] = old[4u64]
+    state[8u64] = old[8u64]
+    state[12u64] = old[12u64]
+    state[1u64] = old[13u64]
+    state[5u64] = old[1u64]
+    state[9u64] = old[5u64]
+    state[13u64] = old[9u64]
+    state[2u64] = old[10u64]
+    state[6u64] = old[14u64]
+    state[10u64] = old[2u64]
+    state[14u64] = old[6u64]
+    state[3u64] = old[7u64]
+    state[7u64] = old[11u64]
+    state[11u64] = old[15u64]
+    state[15u64] = old[3u64]
+}
+
+@inline(always)
+priv fn aes_mix_columns(mut state: [u8; 16]) {
+    let c: u64 = 0u64
+    while c < 4u64 {
+        let at: u64 = 4u64 * c
+        let a0: u8 = state[at]
+        let a1: u8 = state[at + 1u64]
+        let a2: u8 = state[at + 2u64]
+        let a3: u8 = state[at + 3u64]
+        state[at] = aes_mul2(a0) ^ aes_mul3(a1) ^ a2 ^ a3
+        state[at + 1u64] = a0 ^ aes_mul2(a1) ^ aes_mul3(a2) ^ a3
+        state[at + 2u64] = a0 ^ a1 ^ aes_mul2(a2) ^ aes_mul3(a3)
+        state[at + 3u64] = aes_mul3(a0) ^ a1 ^ a2 ^ aes_mul2(a3)
+        c += 1u64
+    }
+}
+
+@inline(always)
+priv fn aes_inv_mix_columns(mut state: [u8; 16]) {
+    let c: u64 = 0u64
+    while c < 4u64 {
+        let at: u64 = 4u64 * c
+        let a0: u8 = state[at]
+        let a1: u8 = state[at + 1u64]
+        let a2: u8 = state[at + 2u64]
+        let a3: u8 = state[at + 3u64]
+        state[at] = aes_mul14(a0) ^ aes_mul11(a1) ^ aes_mul13(a2) ^ aes_mul9(a3)
+        state[at + 1u64] = aes_mul9(a0) ^ aes_mul14(a1) ^ aes_mul11(a2) ^ aes_mul13(a3)
+        state[at + 2u64] = aes_mul13(a0) ^ aes_mul9(a1) ^ aes_mul14(a2) ^ aes_mul11(a3)
+        state[at + 3u64] = aes_mul11(a0) ^ aes_mul13(a1) ^ aes_mul9(a2) ^ aes_mul14(a3)
+        c += 1u64
+    }
+}
+
+priv fn aes_encrypt_block_sched(rk: [u8; 240], nr: u64, block: [u8; 16]) -> [u8; 16] {
+    let state: [u8; 16] = block
+    defer std.mem.volatile_zero_slice(mut state)
+    aes_add_round_key(mut state, rk, 0u64)
+    let round: u64 = 1u64
+    while round < nr {
+        aes_sub_bytes(mut state)
+        aes_shift_rows(mut state)
+        aes_mix_columns(mut state)
+        aes_add_round_key(mut state, rk, round)
+        round += 1u64
+    }
+    aes_sub_bytes(mut state)
+    aes_shift_rows(mut state)
+    aes_add_round_key(mut state, rk, nr)
+    state
+}
+
+priv fn aes_decrypt_block_sched(rk: [u8; 240], nr: u64, block: [u8; 16]) -> [u8; 16] {
+    let state: [u8; 16] = block
+    defer std.mem.volatile_zero_slice(mut state)
+    aes_add_round_key(mut state, rk, nr)
+    let round: u64 = nr - 1u64
+    while round > 0u64 {
+        aes_inv_shift_rows(mut state)
+        aes_inv_sub_bytes(mut state)
+        aes_add_round_key(mut state, rk, round)
+        aes_inv_mix_columns(mut state)
+        round -= 1u64
+    }
+    aes_inv_shift_rows(mut state)
+    aes_inv_sub_bytes(mut state)
+    aes_add_round_key(mut state, rk, 0u64)
+    state
+}
+
+/// Branchless PKCS#7 padding validation over the final 16-byte block.
+@overflow(wrap)
+priv fn pkcs7_unpad_len_ct(padded: [u8]) -> Option<u64> {
+    if padded.len() == 0u64 || (padded.len() % AES_BLOCK_LEN) != 0u64 {
+        return .None
+    }
+    let pad: u8 = padded[padded.len() - 1u64]
+    let bad: u8 = pure_ct_is_zero_u8(pad) | pure_ct_gt_u8(pad, 16u8)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let b: u8 = padded[padded.len() - 1u64 - i]
+        let in_pad: u8 = pure_ct_lt_u8(i.to_u8(), pad)
+        let mismatch: u8 = 1u8 ^ pure_ct_is_zero_u8(b ^ pad)
+        bad = bad | (in_pad & mismatch)
+        i += 1u64
+    }
+    if bad != 0u8 {
+        return .None
+    }
+    .Some(padded.len() - pad.to_u64())
+}
+
+/// Encrypts `plain` with AES-128/192/256-CBC and PKCS#7 padding.
+pub fn pure_aes_cbc_pkcs7_encrypt(
+    key: [u8],
+    iv: [u8; 16],
+    plain: [u8],
+) -> Vec<u8> fails { JoseError } {
+    if plain.len() > MAX_PLAINTEXT_BYTES {
+        fail JoseError.new(.JweInvalid, "plaintext exceeds maximum allowed size")
+    }
+    let rk: [u8; 240] = [0u8; 240]
+    defer std.mem.volatile_zero_slice(mut rk)
+    let nr: u64 = match aes_expand_key(key, mut rk) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JweInvalid, "invalid AES key length"),
+    }
+    let pad: u64 = AES_BLOCK_LEN - (plain.len() % AES_BLOCK_LEN)
+    let padded: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plain.len() + pad)
+    padded.push_bytes(plain)
+    let pad_byte: u8 = pad.to_u8()
+    let pi: u64 = 0u64
+    while pi < pad {
+        padded.push_byte(pad_byte)
+        pi += 1u64
+    }
+    let padded_vec: Vec<u8> = padded.into_vec()
+    defer std.crypto.Wipe.wipe_in_place(mut padded_vec)
+
+    let prev: [u8; 16] = iv
+    defer std.mem.volatile_zero_slice(mut prev)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(padded_vec.len())
+    let offset: u64 = 0u64
+    while offset < padded_vec.len() {
+        let block: [u8; 16] = [0u8; 16]
+        defer std.mem.volatile_zero_slice(mut block)
+        let j: u64 = 0u64
+        while j < 16u64 {
+            block[j] = padded_vec[offset + j] ^ prev[j]
+            j += 1u64
+        }
+        let encrypted: [u8; 16] = aes_encrypt_block_sched(rk, nr, block)
+        out.push_bytes(encrypted)
+        prev = encrypted
+        offset += 16u64
+    }
+    out.into_vec()
+}
+
+/// Decrypts AES-128/192/256-CBC ciphertext with optional constant-time PKCS#7 unpadding.
+pub fn pure_aes_cbc_decrypt_raw(
+    key: [u8],
+    iv: [u8; 16],
+    cipher: [u8],
+    pkcs7_unpad: bool,
+) -> Vec<u8> fails { JoseError } {
+    if cipher.len() < AES_BLOCK_LEN
+        || (cipher.len() % AES_BLOCK_LEN) != 0u64
+        || cipher.len() > AES_MAX_CIPHERTEXT_LEN
+    {
+        fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed")
+    }
+    let rk: [u8; 240] = [0u8; 240]
+    defer std.mem.volatile_zero_slice(mut rk)
+    let nr: u64 = match aes_expand_key(key, mut rk) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed"),
+    }
+    let prev: [u8; 16] = iv
+    defer std.mem.volatile_zero_slice(mut prev)
+    let padded: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cipher.len())
+    let offset: u64 = 0u64
+    while offset < cipher.len() {
+        let block: [u8; 16] = [0u8; 16]
+        let j: u64 = 0u64
+        while j < 16u64 {
+            block[j] = cipher[offset + j]
+            j += 1u64
+        }
+        let dec: [u8; 16] = aes_decrypt_block_sched(rk, nr, block)
+        let plain_block: [u8; 16] = [0u8; 16]
+        defer std.mem.volatile_zero_slice(mut plain_block)
+        j = 0u64
+        while j < 16u64 {
+            plain_block[j] = dec[j] ^ prev[j]
+            j += 1u64
+        }
+        padded.push_bytes(plain_block)
+        prev = block
+        offset += 16u64
+    }
+    if !pkcs7_unpad {
+        return padded.into_vec()
+    }
+    let padded_vec: Vec<u8> = padded.into_vec()
+    defer std.crypto.Wipe.wipe_in_place(mut padded_vec)
+    let plain_len: u64 = match pkcs7_unpad_len_ct(padded_vec.view_of()) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed"),
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(plain_len)
+    if plain_len > 0u64 {
+        out.push_bytes(padded_vec[0u64..plain_len])
+    }
+    out
+}
+
+priv fn u64_from_be8(bytes: [u8], offset: u64) -> u64 {
+    (bytes[offset].to_u64() << 56u64)
+        | (bytes[offset + 1u64].to_u64() << 48u64)
+        | (bytes[offset + 2u64].to_u64() << 40u64)
+        | (bytes[offset + 3u64].to_u64() << 32u64)
+        | (bytes[offset + 4u64].to_u64() << 24u64)
+        | (bytes[offset + 5u64].to_u64() << 16u64)
+        | (bytes[offset + 6u64].to_u64() << 8u64)
+        | bytes[offset + 7u64].to_u64()
+}
+
+priv fn write_be8(mut dst: [u8], offset: u64, value: u64) {
+    dst[offset] = ((value >> 56u64) & 0xffu64).to_u8()
+    dst[offset + 1u64] = ((value >> 48u64) & 0xffu64).to_u8()
+    dst[offset + 2u64] = ((value >> 40u64) & 0xffu64).to_u8()
+    dst[offset + 3u64] = ((value >> 32u64) & 0xffu64).to_u8()
+    dst[offset + 4u64] = ((value >> 24u64) & 0xffu64).to_u8()
+    dst[offset + 5u64] = ((value >> 16u64) & 0xffu64).to_u8()
+    dst[offset + 6u64] = ((value >> 8u64) & 0xffu64).to_u8()
+    dst[offset + 7u64] = (value & 0xffu64).to_u8()
+}
+
+/// RFC 3394 AES-128/192/256 Key Wrap.
+pub fn pure_aes_kw_wrap(kek: [u8], cek: [u8]) -> Vec<u8> fails { JoseError } {
+    if cek.len() < 16u64 || (cek.len() % 8u64) != 0u64 || cek.len() > AES_KW_MAX_CEK_LEN {
+        fail JoseError.new(.JweInvalid, "invalid AES-KW CEK length")
+    }
+    let rk: [u8; 240] = [0u8; 240]
+    defer std.mem.volatile_zero_slice(mut rk)
+    let nr: u64 = match aes_expand_key(kek, mut rk) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JweInvalid, "invalid AES-KW KEK length"),
+    }
+    let n: u64 = cek.len() / 8u64
+    let a: [u8; 8] = AES_KW_DEFAULT_IV
+    defer std.mem.volatile_zero_slice(mut a)
+    let r: Vec<u8> = Vec.with_capacity<u8>(cek.len())
+    defer std.crypto.Wipe.wipe_in_place(mut r)
+    r.push_bytes(cek)
+
+    let j: u64 = 0u64
+    while j < 6u64 {
+        let i: u64 = 1u64
+        while i <= n {
+            let block: [u8; 16] = [0u8; 16]
+            defer std.mem.volatile_zero_slice(mut block)
+            let k: u64 = 0u64
+            while k < 8u64 {
+                block[k] = a[k]
+                block[8u64 + k] = r[(i - 1u64) * 8u64 + k]
+                k += 1u64
+            }
+            let b: [u8; 16] = aes_encrypt_block_sched(rk, nr, block)
+            defer std.mem.volatile_zero_slice(mut b)
+            let t: u64 = n * j + i
+            let msb: u64 = u64_from_be8(b, 0u64) ^ t
+            write_be8(mut a, 0u64, msb)
+            let r_off: u64 = (i - 1u64) * 8u64
+            k = 0u64
+            while k < 8u64 {
+                r[r_off + k] = b[8u64 + k]
+                k += 1u64
+            }
+            i += 1u64
+        }
+        j += 1u64
+    }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(8u64 + cek.len())
+    out.push_bytes(a)
+    out.push_bytes(r.view_of())
+    out
+}
+
+/// RFC 3394 AES-128/192/256 Key Unwrap with constant-time AIV verification.
+pub fn pure_aes_kw_unwrap(kek: [u8], wrapped: [u8]) -> Vec<u8> fails { JoseError } {
+    if wrapped.len() < 24u64
+        || (wrapped.len() % 8u64) != 0u64
+        || wrapped.len() > AES_KW_MAX_CEK_LEN + 8u64
+    {
+        fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed")
+    }
+    let rk: [u8; 240] = [0u8; 240]
+    defer std.mem.volatile_zero_slice(mut rk)
+    let nr: u64 = match aes_expand_key(kek, mut rk) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed"),
+    }
+    let n: u64 = (wrapped.len() / 8u64) - 1u64
+    let a: [u8; 8] = [0u8; 8]
+    defer std.mem.volatile_zero_slice(mut a)
+    let ai: u64 = 0u64
+    while ai < 8u64 {
+        a[ai] = wrapped[ai]
+        ai += 1u64
+    }
+    let r: Vec<u8> = Vec.with_capacity<u8>(n * 8u64)
+    errdefer std.crypto.Wipe.wipe_in_place(mut r)
+    r.push_bytes(wrapped[8u64..wrapped.len()])
+
+    let j: u64 = 6u64
+    while j > 0u64 {
+        j -= 1u64
+        let i: u64 = n
+        while i >= 1u64 {
+            let t: u64 = n * j + i
+            let masked_a: u64 = u64_from_be8(a, 0u64) ^ t
+            let block: [u8; 16] = [0u8; 16]
+            defer std.mem.volatile_zero_slice(mut block)
+            write_be8(mut block, 0u64, masked_a)
+            let r_off: u64 = (i - 1u64) * 8u64
+            let k: u64 = 0u64
+            while k < 8u64 {
+                block[8u64 + k] = r[r_off + k]
+                k += 1u64
+            }
+            let b: [u8; 16] = aes_decrypt_block_sched(rk, nr, block)
+            defer std.mem.volatile_zero_slice(mut b)
+            k = 0u64
+            while k < 8u64 {
+                a[k] = b[k]
+                r[r_off + k] = b[8u64 + k]
+                k += 1u64
+            }
+            i -= 1u64
+        }
+    }
+
+    if !ct_eq_bytes(a, AES_KW_DEFAULT_IV) {
+        fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed")
+    }
+    r
+}
+
+/// Branchless multiplication in GF(2^128) for NIST SP 800-38D GHASH.
+@overflow(wrap)
+priv fn gcm_gf128_mul(x: [u8; 16], y: [u8; 16]) -> [u8; 16] {
+    let x_hi: u64 = u64_from_be8(x, 0u64)
+    let x_lo: u64 = u64_from_be8(x, 8u64)
+    let v_hi: u64 = u64_from_be8(y, 0u64)
+    let v_lo: u64 = u64_from_be8(y, 8u64)
+    let z_hi: u64 = 0u64
+    let z_lo: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let bit: u64 = (x_hi >> (63u64 - i)) & 1u64
+        let mask: u64 = std.u64.wrapping_sub(0u64, bit)
+        z_hi = z_hi ^ (v_hi & mask)
+        z_lo = z_lo ^ (v_lo & mask)
+        let lsb: u64 = v_lo & 1u64
+        let r_mask: u64 = std.u64.wrapping_sub(0u64, lsb)
+        v_lo = (v_lo >> 1u64) | (v_hi << 63u64)
+        v_hi = (v_hi >> 1u64) ^ (r_mask & 0xe100000000000000u64)
+        i += 1u64
+    }
+    i = 0u64
+    while i < 64u64 {
+        let bit: u64 = (x_lo >> (63u64 - i)) & 1u64
+        let mask: u64 = std.u64.wrapping_sub(0u64, bit)
+        z_hi = z_hi ^ (v_hi & mask)
+        z_lo = z_lo ^ (v_lo & mask)
+        let lsb: u64 = v_lo & 1u64
+        let r_mask: u64 = std.u64.wrapping_sub(0u64, lsb)
+        v_lo = (v_lo >> 1u64) | (v_hi << 63u64)
+        v_hi = (v_hi >> 1u64) ^ (r_mask & 0xe100000000000000u64)
+        i += 1u64
+    }
+
+    let out: [u8; 16] = [0u8; 16]
+    write_be8(mut out, 0u64, z_hi)
+    write_be8(mut out, 8u64, z_lo)
+    out
+}
+
+priv fn gcm_ghash_blocks(mut acc: [u8; 16], h: [u8; 16], data: [u8]) {
+    let offset: u64 = 0u64
+    while offset < data.len() {
+        let j: u64 = 0u64
+        while j < 16u64 && offset + j < data.len() {
+            acc[j] = acc[j] ^ data[offset + j]
+            j += 1u64
+        }
+        acc = gcm_gf128_mul(acc, h)
+        offset += 16u64
+    }
+}
+
+priv fn gcm_ghash(h: [u8; 16], aad: [u8], cipher: [u8]) -> [u8; 16] {
+    let acc: [u8; 16] = [0u8; 16]
+    gcm_ghash_blocks(mut acc, h, aad)
+    gcm_ghash_blocks(mut acc, h, cipher)
+    let lens: [u8; 16] = [0u8; 16]
+    write_be8(mut lens, 0u64, aad.len() * 8u64)
+    write_be8(mut lens, 8u64, cipher.len() * 8u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        acc[i] = acc[i] ^ lens[i]
+        i += 1u64
+    }
+    gcm_gf128_mul(acc, h)
+}
+
+@overflow(wrap)
+priv fn gcm_inc32(mut ctr: [u8; 16]) {
+    let val: u32 = (ctr[12u64].to_u32() << 24u32)
+        | (ctr[13u64].to_u32() << 16u32)
+        | (ctr[14u64].to_u32() << 8u32)
+        | ctr[15u64].to_u32()
+    val = std.u32.wrapping_add(val, 1u32)
+    ctr[12u64] = ((val >> 24u32) & 0xffu32).to_u8()
+    ctr[13u64] = ((val >> 16u32) & 0xffu32).to_u8()
+    ctr[14u64] = ((val >> 8u32) & 0xffu32).to_u8()
+    ctr[15u64] = (val & 0xffu32).to_u8()
+}
+
+priv fn gcm_init_j0(nonce: [u8; 12]) -> [u8; 16] {
+    let j0: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        j0[i] = nonce[i]
+        i += 1u64
+    }
+    j0[15u64] = 1u8
+    j0
+}
+
+priv fn gcm_crypt_ctr(rk: [u8; 240], nr: u64, j0: [u8; 16], input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(input.len())
+    let ctr: [u8; 16] = j0
+    defer std.mem.volatile_zero_slice(mut ctr)
+    let offset: u64 = 0u64
+    while offset < input.len() {
+        gcm_inc32(mut ctr)
+        let ks: [u8; 16] = aes_encrypt_block_sched(rk, nr, ctr)
+        defer std.mem.volatile_zero_slice(mut ks)
+        let j: u64 = 0u64
+        while j < 16u64 && offset + j < input.len() {
+            out.push(input[offset + j] ^ ks[j])
+            j += 1u64
+        }
+        offset += 16u64
+    }
+    out
+}
+
+/// Pure-Blood NIST SP 800-38D AES-192-GCM encryption (used because `crypto.Crypto` supports 16/32B keys only).
+pub fn pure_aes192_gcm_seal(
+    key: [u8],
+    nonce: [u8; 12],
+    aad: [u8],
+    plain: [u8],
+) -> (Vec<u8>, [u8; 16]) fails { JoseError } {
+    if key.len() != 24u64 || aad.len() > MAX_TOKEN_BYTES || plain.len() > MAX_PLAINTEXT_BYTES {
+        fail JoseError.new(.JweInvalid, "invalid AES-192-GCM input")
+    }
+    let rk: [u8; 240] = [0u8; 240]
+    defer std.mem.volatile_zero_slice(mut rk)
+    let nr: u64 = match aes_expand_key(key, mut rk) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JweInvalid, "invalid AES-192-GCM key length"),
+    }
+    let zero_block: [u8; 16] = [0u8; 16]
+    let h: [u8; 16] = aes_encrypt_block_sched(rk, nr, zero_block)
+    defer std.mem.volatile_zero_slice(mut h)
+    let j0: [u8; 16] = gcm_init_j0(nonce)
+    let cipher: Vec<u8> = gcm_crypt_ctr(rk, nr, j0, plain)
+    let s: [u8; 16] = gcm_ghash(h, aad, cipher.view_of())
+    let mask: [u8; 16] = aes_encrypt_block_sched(rk, nr, j0)
+    defer std.mem.volatile_zero_slice(mut mask)
+    let tag: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        tag[i] = mask[i] ^ s[i]
+        i += 1u64
+    }
+    (cipher, tag)
+}
+
+/// Pure-Blood NIST SP 800-38D AES-192-GCM decryption verifying the tag in constant time before decrypting.
+pub fn pure_aes192_gcm_open(
+    key: [u8],
+    nonce: [u8; 12],
+    aad: [u8],
+    cipher: [u8],
+    tag: [u8; 16],
+) -> Vec<u8> fails { JoseError } {
+    if key.len() != 24u64 || aad.len() > MAX_TOKEN_BYTES || cipher.len() > MAX_PLAINTEXT_BYTES {
+        fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed")
+    }
+    let rk: [u8; 240] = [0u8; 240]
+    defer std.mem.volatile_zero_slice(mut rk)
+    let nr: u64 = match aes_expand_key(key, mut rk) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed"),
+    }
+    let zero_block: [u8; 16] = [0u8; 16]
+    let h: [u8; 16] = aes_encrypt_block_sched(rk, nr, zero_block)
+    defer std.mem.volatile_zero_slice(mut h)
+    let j0: [u8; 16] = gcm_init_j0(nonce)
+    let s: [u8; 16] = gcm_ghash(h, aad, cipher)
+    let mask: [u8; 16] = aes_encrypt_block_sched(rk, nr, j0)
+    defer std.mem.volatile_zero_slice(mut mask)
+    let expected_tag: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        expected_tag[i] = mask[i] ^ s[i]
+        i += 1u64
+    }
+    if !ct_eq_bytes(tag, expected_tag) {
+        fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed")
+    }
+    gcm_crypt_ctr(rk, nr, j0, cipher)
+}

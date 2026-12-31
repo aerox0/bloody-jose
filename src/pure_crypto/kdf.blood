@@ -1,0 +1,171 @@
+namespace bloody_jose
+
+priv const MAX_PBKDF2_OUT_BYTES: u64 = 1_048_576u64
+priv const MAX_CONCAT_KDF_OUT_BYTES: u64 = 65_536u64
+
+priv fn write_u32_be(mut out: [u8], offset: u64, value: u32) {
+    out[offset] = ((value >> 24u32) & 0xffu32).to_u8()
+    out[offset + 1u64] = ((value >> 16u32) & 0xffu32).to_u8()
+    out[offset + 2u64] = ((value >> 8u32) & 0xffu32).to_u8()
+    out[offset + 3u64] = (value & 0xffu32).to_u8()
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, value: u32) {
+    out.push(((value >> 24u32) & 0xffu32).to_u8())
+    out.push(((value >> 16u32) & 0xffu32).to_u8())
+    out.push(((value >> 8u32) & 0xffu32).to_u8())
+    out.push((value & 0xffu32).to_u8())
+}
+
+/// Computes HMAC using `crypto.Crypto` for `Sha256`, `Sha384`, or `Sha512`.
+pub fn crypto_hmac_vec(
+    hash: HashAlg,
+    key: [u8],
+    data: [u8],
+) -> Vec<u8> needs { crypto.Crypto } fails { JoseError } {
+    match hash {
+        .Sha256 => {
+            let tag: [u8; 32] = try {
+                crypto.hmac.sha256(key, data)?
+            } catch {
+                _ => fail JoseError.new(.Generic, "HMAC failed"),
+            }
+            defer std.mem.volatile_zero_slice(mut tag)
+            let out: Vec<u8> = Vec.with_capacity<u8>(32u64)
+            out.push_bytes(tag)
+            out
+        },
+        .Sha384 => {
+            let tag: [u8; 48] = try {
+                crypto.hmac.sha384(key, data)?
+            } catch {
+                _ => fail JoseError.new(.Generic, "HMAC failed"),
+            }
+            defer std.mem.volatile_zero_slice(mut tag)
+            let out: Vec<u8> = Vec.with_capacity<u8>(48u64)
+            out.push_bytes(tag)
+            out
+        },
+        .Sha512 => {
+            let tag: [u8; 64] = try {
+                crypto.hmac.sha512(key, data)?
+            } catch {
+                _ => fail JoseError.new(.Generic, "HMAC failed"),
+            }
+            defer std.mem.volatile_zero_slice(mut tag)
+            let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
+            out.push_bytes(tag)
+            out
+        },
+        .Sha1 => fail JoseError.new(.NotSupported, "unsupported HMAC hash algorithm"),
+    }
+}
+
+/// RFC 8018 section 5.2 PBKDF2-HMAC for `Sha384` and `Sha512`, delegating HMAC to `crypto.Crypto`.
+pub fn pbkdf2_via_crypto_hmac(
+    hash: HashAlg,
+    password: [u8],
+    salt: [u8],
+    iterations: u32,
+    out_len: u64,
+) -> Vec<u8> needs { crypto.Crypto } fails { JoseError } {
+    if iterations == 0u32 {
+        fail JoseError.new(.JweInvalid, "invalid PBKDF2 iteration count")
+    }
+    if out_len == 0u64 || out_len > MAX_PBKDF2_OUT_BYTES {
+        fail JoseError.new(.JweInvalid, "invalid PBKDF2 output length")
+    }
+    let h_len: u64 = match hash {
+        .Sha384 | .Sha512 => hash.digest_len(),
+        _ => fail JoseError.new(.NotSupported, "unsupported PBKDF2 hash algorithm"),
+    }
+    let blocks: u64 = (out_len + h_len - 1u64) / h_len
+    let out: Vec<u8> = Vec.with_capacity<u8>(out_len)
+    errdefer std.crypto.Wipe.wipe_in_place(mut out)
+
+    let salt_block: Vec<u8> = Vec.with_capacity<u8>(salt.len() + 4u64)
+    defer std.crypto.Wipe.wipe_in_place(mut salt_block)
+    salt_block.push_bytes(salt)
+    salt_block.push(0u8)
+    salt_block.push(0u8)
+    salt_block.push(0u8)
+    salt_block.push(0u8)
+
+    let block_idx: u64 = 1u64
+    while block_idx <= blocks {
+        let sb_mut: [u8] = Vec.slice_mut<u8>(mut salt_block, 0u64, salt.len() + 4u64)
+        write_u32_be(mut sb_mut, salt.len(), block_idx.to_u32())
+
+        let u: Vec<u8> = crypto_hmac_vec(hash, password, salt_block.view_of())?
+        let t: Vec<u8> = u.clone()
+        defer std.crypto.Wipe.wipe_in_place(mut t)
+        defer std.crypto.Wipe.wipe_in_place(mut u)
+
+        let iter: u32 = 1u32
+        while iter < iterations {
+            let next_u: Vec<u8> = crypto_hmac_vec(hash, password, u.view_of())?
+            let k: u64 = 0u64
+            while k < h_len {
+                t[k] = t[k] ^ next_u[k]
+                k += 1u64
+            }
+            std.crypto.Wipe.wipe_in_place(mut u)
+            u = next_u
+            iter += 1u32
+        }
+
+        let remaining: u64 = out_len - out.len()
+        let take: u64 = if remaining < h_len { remaining } else { h_len }
+        out.push_bytes(t[0u64..take])
+        block_idx += 1u64
+    }
+    out
+}
+
+/// NIST SP 800-56A section 5.8.1 / RFC 7518 section 4.6.2 Concat KDF using SHA-256.
+pub fn concat_kdf_sha256(
+    z: [u8],
+    key_data_len_bits: u32,
+    alg_id: [u8],
+    apu: [u8],
+    apv: [u8],
+) -> Vec<u8> fails { JoseError } {
+    if key_data_len_bits == 0u32 || (key_data_len_bits % 8u32) != 0u32 {
+        fail JoseError.new(.JweInvalid, "invalid Concat KDF key length")
+    }
+    let key_data_len: u64 = (key_data_len_bits / 8u32).to_u64()
+    if key_data_len > MAX_CONCAT_KDF_OUT_BYTES {
+        fail JoseError.new(.JweInvalid, "Concat KDF key length exceeds limit")
+    }
+    let other_len: u64 = 4u64 + alg_id.len() + 4u64 + apu.len() + 4u64 + apv.len() + 4u64
+    let hash_input: Vec<u8> = Vec.with_capacity<u8>(4u64 + z.len() + other_len)
+    defer std.crypto.Wipe.wipe_in_place(mut hash_input)
+    hash_input.push(0u8)
+    hash_input.push(0u8)
+    hash_input.push(0u8)
+    hash_input.push(0u8)
+    hash_input.push_bytes(z)
+    push_u32_be(mut hash_input, alg_id.len().to_u32())
+    hash_input.push_bytes(alg_id)
+    push_u32_be(mut hash_input, apu.len().to_u32())
+    hash_input.push_bytes(apu)
+    push_u32_be(mut hash_input, apv.len().to_u32())
+    hash_input.push_bytes(apv)
+    push_u32_be(mut hash_input, key_data_len_bits)
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(key_data_len)
+    errdefer std.crypto.Wipe.wipe_in_place(mut out)
+    let reps: u64 = (key_data_len + 31u64) / 32u64
+    let counter: u64 = 1u64
+    while counter <= reps {
+        let hi_mut: [u8] = Vec.slice_mut<u8>(mut hash_input, 0u64, 4u64)
+        write_u32_be(mut hi_mut, 0u64, counter.to_u32())
+        let digest: [u8; 32] = std.crypto.sha256(hash_input.view_of())
+        defer std.mem.volatile_zero_slice(mut digest)
+        let remaining: u64 = key_data_len - out.len()
+        let take: u64 = if remaining < 32u64 { remaining } else { 32u64 }
+        out.push_bytes(digest[0u64..take])
+        counter += 1u64
+    }
+    out
+}
