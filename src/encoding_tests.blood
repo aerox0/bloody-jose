@@ -1,0 +1,206 @@
+namespace bloody_jose
+
+priv fn assert_b64url_fails(input: str) {
+    let failed: bool = try {
+        let _ = b64url_decode(input)?
+        false
+    } catch {
+        e => {
+            assert e.code == .Generic
+            true
+        },
+    }
+    assert failed
+}
+
+priv fn assert_json_strict_fails(text: str, max_bytes: u64) {
+    let failed: bool = try {
+        let _ = json_parse_object_strict(text, max_bytes)?
+        false
+    } catch {
+        e => {
+            assert e.code == .Generic
+            true
+        },
+    }
+    assert failed
+}
+
+test "error_codes_match_panva_jose_v6_3_1" {
+    assert JoseErrorCode.Generic.as_str() == "ERR_JOSE_GENERIC"
+    assert JoseErrorCode.AlgNotAllowed.as_str() == "ERR_JOSE_ALG_NOT_ALLOWED"
+    assert JoseErrorCode.NotSupported.as_str() == "ERR_JOSE_NOT_SUPPORTED"
+    assert JoseErrorCode.JweDecryptionFailed.as_str() == "ERR_JWE_DECRYPTION_FAILED"
+    assert JoseErrorCode.JweInvalid.as_str() == "ERR_JWE_INVALID"
+    assert JoseErrorCode.JwsInvalid.as_str() == "ERR_JWS_INVALID"
+    assert JoseErrorCode.JwsSignatureVerificationFailed.as_str() == "ERR_JWS_SIGNATURE_VERIFICATION_FAILED"
+    assert JoseErrorCode.JwtExpired.as_str() == "ERR_JWT_EXPIRED"
+    assert JoseErrorCode.JwtClaimValidationFailed.as_str() == "ERR_JWT_CLAIM_VALIDATION_FAILED"
+    assert JoseErrorCode.JwtInvalid.as_str() == "ERR_JWT_INVALID"
+    assert JoseErrorCode.JwkInvalid.as_str() == "ERR_JWK_INVALID"
+    assert JoseErrorCode.JwksInvalid.as_str() == "ERR_JWKS_INVALID"
+    assert JoseErrorCode.JwksNoMatchingKey.as_str() == "ERR_JWKS_NO_MATCHING_KEY"
+    assert JoseErrorCode.JwksMultipleMatchingKeys.as_str() == "ERR_JWKS_MULTIPLE_MATCHING_KEYS"
+    assert JoseErrorCode.JwksTimeout.as_str() == "ERR_JWKS_TIMEOUT"
+
+    let err: JoseError = JoseError.new(.JwsInvalid, "invalid JWS")
+    assert err.code == .JwsInvalid
+    assert err.message == "invalid JWS"
+    assert err.claim.is_none()
+    assert err.reason.is_none()
+
+    let claim_err: JoseError = JoseError.claim_failed(
+        .JwtExpired,
+        "\"exp\" claim timestamp check failed",
+        "exp",
+        "check_failed",
+    )
+    assert claim_err.code == .JwtExpired
+    assert claim_err.claim == .Some("exp")
+    assert claim_err.reason == .Some("check_failed")
+}
+
+test "safety_limits_match_specification" {
+    assert MAX_TOKEN_BYTES == 2_097_152u64
+    assert MAX_HEADER_BYTES == 65_536u64
+    assert MAX_JWKS_BYTES == 1_048_576u64
+    assert MAX_PLAINTEXT_BYTES == 1_048_576u64
+    assert MAX_INFLATED_BYTES == 1_048_576u64
+    assert MAX_RECIPIENTS == 64u64
+    assert MAX_SIGNATURES == 64u64
+    assert MAX_JWKS_CANDIDATES_TRIED == 32u64
+    assert DEFAULT_MIN_PBES2_COUNT == 1000u32
+    assert DEFAULT_MAX_PBES2_COUNT == 10_000u32
+    assert MIN_RSA_MODULUS_BITS == 2048u64
+}
+
+test "b64url_round_trips_and_url_safe_alphabet" {
+    let empty: Vec<u8> = Vec.new<u8>()
+    assert b64url_encode(empty.view_of()) == ""
+    let dec_empty: Vec<u8> = b64url_decode("")?
+    assert dec_empty.len() == 0u64
+
+    let one: [u8; 1] = [0xffu8]
+    assert b64url_encode(one) == "_w"
+    let dec_one: Vec<u8> = b64url_decode("_w")?
+    assert dec_one.len() == 1u64
+    assert dec_one[0u64] == 0xffu8
+
+    let two: [u8; 2] = [0xfbu8, 0xffu8]
+    assert b64url_encode(two) == "-_8"
+    let dec_two: Vec<u8> = b64url_decode("-_8")?
+    assert dec_two.len() == 2u64
+    assert dec_two[0u64] == 0xfbu8
+    assert dec_two[1u64] == 0xffu8
+
+    let three: [u8; 3] = [0x4du8, 0x61u8, 0x6eu8]
+    assert b64url_encode(three) == "TWFu"
+    let dec_three: Vec<u8> = b64url_decode("TWFu")?
+    assert dec_three.len() == 3u64
+    assert dec_three[0u64] == 0x4du8
+    assert dec_three[1u64] == 0x61u8
+    assert dec_three[2u64] == 0x6eu8
+
+    let all_bytes: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        all_bytes.push(i.to_u8())
+        i += 1u64
+    }
+    let encoded_256: str = b64url_encode(all_bytes.view_of())
+    assert !encoded_256.contains("=")
+    assert !encoded_256.contains("+")
+    assert !encoded_256.contains("/")
+    let decoded_256: Vec<u8> = b64url_decode(encoded_256)?
+    assert ct_eq_bytes(decoded_256.view_of(), all_bytes.view_of())
+}
+
+test "b64url_decode_strict_rejections" {
+    // Padding is rejected.
+    assert_b64url_fails("abc=")
+    assert_b64url_fails("ab==")
+    assert_b64url_fails("====")
+
+    // Whitespace is rejected.
+    assert_b64url_fails("ab\ncd")
+    assert_b64url_fails("ab cd")
+    assert_b64url_fails("ab\rcd")
+    assert_b64url_fails("ab\tcd")
+
+    // Standard base64 and non-alphabet chars are rejected.
+    assert_b64url_fails("ab+c")
+    assert_b64url_fails("ab/c")
+    assert_b64url_fails("ab!c")
+
+    // len % 4 == 1 is invalid.
+    assert_b64url_fails("a")
+    assert_b64url_fails("abcde")
+
+    // Non-zero trailing pad bits are rejected (RFC 4648 section 3.5).
+    assert_b64url_fails("AB")
+    assert_b64url_fails("ACB")
+
+    // Valid zero trailing pad bits succeed.
+    let ok2: Vec<u8> = b64url_decode("AQ")?
+    assert ok2.len() == 1u64
+    assert ok2[0u64] == 0x01u8
+
+    let ok3: Vec<u8> = b64url_decode("ACA")?
+    assert ok3.len() == 2u64
+    assert ok3[0u64] == 0x00u8
+    assert ok3[1u64] == 0x20u8
+}
+
+test "json_parse_object_strict_rejects_duplicates_oversized_and_non_objects" {
+    let valid: std.json.Value = json_parse_object_strict(
+        "{\"alg\":\"HS256\",\"typ\":\"JWT\"}",
+        MAX_HEADER_BYTES,
+    )?
+    assert valid.is_object()
+    assert valid.get_view("alg").is_some()
+
+    // Exact max_bytes boundary is accepted.
+    let exact: str = "{\"a\":1}"
+    let parsed_exact: std.json.Value = json_parse_object_strict(exact, exact.len)?
+    assert parsed_exact.is_object()
+
+    // Oversized input is rejected.
+    assert_json_strict_fails("{\"alg\":\"HS256\"}", 10u64)
+
+    // Duplicate top-level keys (literal and unicode-escaped) are rejected.
+    assert_json_strict_fails("{\"alg\":\"HS256\",\"alg\":\"none\"}", MAX_HEADER_BYTES)
+    assert_json_strict_fails("{\"alg\":\"HS256\",\"\\u0061lg\":\"none\"}", MAX_HEADER_BYTES)
+
+    // Large object (> 16 keys) with duplicate vs unique keys.
+    let large_unique: str = "{\"k0\":0,\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5,\"k6\":6,\"k7\":7,\"k8\":8,\"k9\":9,\"k10\":10,\"k11\":11,\"k12\":12,\"k13\":13,\"k14\":14,\"k15\":15,\"k16\":16,\"k17\":17}"
+    let parsed_large: std.json.Value = json_parse_object_strict(large_unique, MAX_HEADER_BYTES)?
+    assert parsed_large.len() == 18u64
+
+    let large_dup: str = "{\"k0\":0,\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5,\"k6\":6,\"k7\":7,\"k8\":8,\"k9\":9,\"k10\":10,\"k11\":11,\"k12\":12,\"k13\":13,\"k14\":14,\"k15\":15,\"k16\":16,\"k0\":99}"
+    assert_json_strict_fails(large_dup, MAX_HEADER_BYTES)
+
+    // Non-object JSON and malformed JSON are rejected.
+    assert_json_strict_fails("[1,2,3]", MAX_HEADER_BYTES)
+    assert_json_strict_fails("\"hello\"", MAX_HEADER_BYTES)
+    assert_json_strict_fails("123", MAX_HEADER_BYTES)
+    assert_json_strict_fails("null", MAX_HEADER_BYTES)
+    assert_json_strict_fails("{bad", MAX_HEADER_BYTES)
+    assert_json_strict_fails("{} trailing", MAX_HEADER_BYTES)
+}
+
+test "ct_eq_bytes_semantics" {
+    let empty_a: Vec<u8> = Vec.new<u8>()
+    let empty_b: Vec<u8> = Vec.new<u8>()
+    assert ct_eq_bytes(empty_a.view_of(), empty_b.view_of())
+
+    let a: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let b: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let c: [u8; 4] = [1u8, 2u8, 3u8, 5u8]
+    let d: [u8; 3] = [1u8, 2u8, 3u8]
+
+    assert ct_eq_bytes(a, b)
+    assert !ct_eq_bytes(a, c)
+    assert !ct_eq_bytes(a, d)
+    assert !ct_eq_bytes(d, a)
+    assert !ct_eq_bytes(a, empty_a.view_of())
+}

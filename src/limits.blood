@@ -1,0 +1,34 @@
+namespace bloody_jose
+
+/// Maximum accepted compact or JSON JOSE token length in bytes (2 MiB).
+pub const MAX_TOKEN_BYTES: u64 = 2_097_152u64
+
+/// Maximum accepted JOSE protected/unprotected header size in bytes (64 KiB).
+pub const MAX_HEADER_BYTES: u64 = 65_536u64
+
+/// Maximum accepted JWKS document size in bytes (1 MiB).
+pub const MAX_JWKS_BYTES: u64 = 1_048_576u64
+
+/// Maximum accepted plaintext size in bytes (1 MiB).
+pub const MAX_PLAINTEXT_BYTES: u64 = 1_048_576u64
+
+/// Maximum inflated payload size for `zip: "DEF"` decompression (1 MiB).
+pub const MAX_INFLATED_BYTES: u64 = 1_048_576u64
+
+/// Maximum number of recipients in a General JSON JWE.
+pub const MAX_RECIPIENTS: u64 = 64u64
+
+/// Maximum number of signatures in a General JSON JWS.
+pub const MAX_SIGNATURES: u64 = 64u64
+
+/// Maximum candidate keys tried per JWKS verification/decryption attempt.
+pub const MAX_JWKS_CANDIDATES_TRIED: u64 = 32u64
+
+/// Default minimum PBES2 iteration count (`p2c`) enforced on decryption.
+pub const DEFAULT_MIN_PBES2_COUNT: u32 = 1000u32
+
+/// Default maximum PBES2 iteration count (`p2c`) enforced on decryption.
+pub const DEFAULT_MAX_PBES2_COUNT: u32 = 10_000u32
+
+/// Minimum allowed RSA modulus size in bits.
+pub const MIN_RSA_MODULUS_BITS: u64 = 2048u64

@@ -1,0 +1,75 @@
+namespace bloody_jose
+
+/// Error codes matching `panva/jose` v6.3.1.
+@derive(Copy, Eq, Show)
+pub enum JoseErrorCode {
+    Generic,
+    AlgNotAllowed,
+    NotSupported,
+    JweDecryptionFailed,
+    JweInvalid,
+    JwsInvalid,
+    JwsSignatureVerificationFailed,
+    JwtExpired,
+    JwtClaimValidationFailed,
+    JwtInvalid,
+    JwkInvalid,
+    JwksInvalid,
+    JwksNoMatchingKey,
+    JwksMultipleMatchingKeys,
+    JwksTimeout,
+}
+
+/// Returns the canonical `ERR_*` string defined by `panva/jose` v6.3.1.
+pub fn JoseErrorCode.as_str(code: JoseErrorCode) -> str {
+    match code {
+        .Generic => "ERR_JOSE_GENERIC",
+        .AlgNotAllowed => "ERR_JOSE_ALG_NOT_ALLOWED",
+        .NotSupported => "ERR_JOSE_NOT_SUPPORTED",
+        .JweDecryptionFailed => "ERR_JWE_DECRYPTION_FAILED",
+        .JweInvalid => "ERR_JWE_INVALID",
+        .JwsInvalid => "ERR_JWS_INVALID",
+        .JwsSignatureVerificationFailed => "ERR_JWS_SIGNATURE_VERIFICATION_FAILED",
+        .JwtExpired => "ERR_JWT_EXPIRED",
+        .JwtClaimValidationFailed => "ERR_JWT_CLAIM_VALIDATION_FAILED",
+        .JwtInvalid => "ERR_JWT_INVALID",
+        .JwkInvalid => "ERR_JWK_INVALID",
+        .JwksInvalid => "ERR_JWKS_INVALID",
+        .JwksNoMatchingKey => "ERR_JWKS_NO_MATCHING_KEY",
+        .JwksMultipleMatchingKeys => "ERR_JWKS_MULTIPLE_MATCHING_KEYS",
+        .JwksTimeout => "ERR_JWKS_TIMEOUT",
+    }
+}
+
+/// Error raised by `bloody_jose` operations without exposing raw secrets or payloads.
+pub struct JoseError {
+    pub code: JoseErrorCode,
+    pub message: str,
+    pub claim: Option<str>,
+    pub reason: Option<str>,
+}
+
+/// Constructs a `JoseError` with no claim metadata.
+pub fn JoseError.new(code: JoseErrorCode, message: str) -> JoseError {
+    JoseError {
+        code: code,
+        message: message.clone(),
+        claim: .None,
+        reason: .None,
+    }
+}
+
+/// Constructs a claim-validation `JoseError` carrying `claim` and `reason`.
+pub fn JoseError.claim_failed(
+    code: JoseErrorCode,
+    message: str,
+    claim: str,
+    reason: str,
+) -> JoseError {
+    JoseError {
+        code: code,
+        message: message.clone(),
+        claim: .Some(claim.clone()),
+        reason: .Some(reason.clone()),
+    }
+}
