@@ -1,0 +1,2263 @@
+namespace bloody_jose
+
+priv const JWE_MAX_ENCODED_HEADER_BYTES: u64 = (MAX_HEADER_BYTES * 4u64) / 3u64 + 4u64
+priv const JWE_MAX_ENCODED_CIPHERTEXT_BYTES: u64 = ((MAX_PLAINTEXT_BYTES + 16u64) * 4u64) / 3u64 + 4u64
+priv const JWE_MAX_ENCODED_KEY_BYTES: u64 = 16_384u64
+priv const JWE_MAX_ENCODED_IV_BYTES: u64 = 32u64
+priv const JWE_MAX_ENCODED_TAG_BYTES: u64 = 64u64
+priv const JWE_DEFAULT_PBES2_COUNT: u32 = 2048u32
+priv const JWE_DEFAULT_PBES2_SALT_LEN: u64 = 16u64
+priv const JWE_MIN_PBES2_SALT_LEN: u64 = 8u64
+
+@derive(Copy, Eq)
+priv enum JweAlgKind {
+    Dir,
+    AesKw { key_len: u64 },
+    AesGcmKw { key_len: u64 },
+    EcdhEs { kw_key_len: Option<u64> },
+    RsaOaep { hash: HashAlg },
+    Pbes2 { hash: HashAlg, dk_len: u64 },
+}
+
+priv fn JweAlgKind.is_cek_transport(kind: JweAlgKind) -> bool {
+    match kind {
+        .Dir => false,
+        .EcdhEs { kw_key_len: .None } => false,
+        .AesKw { .. }
+        | .AesGcmKw { .. }
+        | .EcdhEs { kw_key_len: .Some(_) }
+        | .RsaOaep { .. }
+        | .Pbes2 { .. } => true,
+    }
+}
+
+priv fn lookup_jwe_alg(alg: str) -> Option<JweAlgKind> {
+    match alg {
+        "dir" => .Some(.Dir),
+        "A128KW" => .Some(.AesKw { key_len: 16u64 }),
+        "A192KW" => .Some(.AesKw { key_len: 24u64 }),
+        "A256KW" => .Some(.AesKw { key_len: 32u64 }),
+        "A128GCMKW" => .Some(.AesGcmKw { key_len: 16u64 }),
+        "A192GCMKW" => .Some(.AesGcmKw { key_len: 24u64 }),
+        "A256GCMKW" => .Some(.AesGcmKw { key_len: 32u64 }),
+        "ECDH-ES" => .Some(.EcdhEs { kw_key_len: .None }),
+        "ECDH-ES+A128KW" => .Some(.EcdhEs { kw_key_len: .Some(16u64) }),
+        "ECDH-ES+A192KW" => .Some(.EcdhEs { kw_key_len: .Some(24u64) }),
+        "ECDH-ES+A256KW" => .Some(.EcdhEs { kw_key_len: .Some(32u64) }),
+        "RSA-OAEP" => .Some(.RsaOaep { hash: .Sha1 }),
+        "RSA-OAEP-256" => .Some(.RsaOaep { hash: .Sha256 }),
+        "RSA-OAEP-384" => .Some(.RsaOaep { hash: .Sha384 }),
+        "RSA-OAEP-512" => .Some(.RsaOaep { hash: .Sha512 }),
+        "PBES2-HS256+A128KW" => .Some(.Pbes2 { hash: .Sha256, dk_len: 16u64 }),
+        "PBES2-HS384+A192KW" => .Some(.Pbes2 { hash: .Sha384, dk_len: 24u64 }),
+        "PBES2-HS512+A256KW" => .Some(.Pbes2 { hash: .Sha512, dk_len: 32u64 }),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+priv struct JweEncSpec {
+    alg: ContentEncAlg,
+    cek_len: u64,
+    iv_len: u64,
+    tag_len: u64,
+    is_gcm: bool,
+}
+
+priv fn lookup_jwe_enc(enc: str) -> Option<JweEncSpec> {
+    match enc {
+        "A128CBC-HS256" => .Some(JweEncSpec { alg: .A128CbcHs256, cek_len: 32u64, iv_len: 16u64, tag_len: 16u64, is_gcm: false }),
+        "A192CBC-HS384" => .Some(JweEncSpec { alg: .A192CbcHs384, cek_len: 48u64, iv_len: 16u64, tag_len: 24u64, is_gcm: false }),
+        "A256CBC-HS512" => .Some(JweEncSpec { alg: .A256CbcHs512, cek_len: 64u64, iv_len: 16u64, tag_len: 32u64, is_gcm: false }),
+        "A128GCM" => .Some(JweEncSpec { alg: .A128Gcm, cek_len: 16u64, iv_len: 12u64, tag_len: 16u64, is_gcm: true }),
+        "A192GCM" => .Some(JweEncSpec { alg: .A192Gcm, cek_len: 24u64, iv_len: 12u64, tag_len: 16u64, is_gcm: true }),
+        "A256GCM" => .Some(JweEncSpec { alg: .A256Gcm, cek_len: 32u64, iv_len: 12u64, tag_len: 16u64, is_gcm: true }),
+        _ => .None,
+    }
+}
+
+/// JOSE header for JWE protected, shared unprotected, and per-recipient headers (RFC 7516 / RFC 7518).
+pub struct JweHeader {
+    pub alg: Option<str>,
+    pub enc: Option<str>,
+    pub zip: Option<str>,
+    pub kid: Option<str>,
+    pub epk: Option<str>,
+    pub apu: Option<str>,
+    pub apv: Option<str>,
+    pub iv: Option<str>,
+    pub tag: Option<str>,
+    pub p2s: Option<str>,
+    pub p2c: Option<u32>,
+    pub crit: Option<Vec<str>>,
+    pub cty: Option<str>,
+    pub typ: Option<str>,
+    pub jwk: Option<str>,
+    pub x5c: Option<Vec<str>>,
+    pub x5t: Option<str>,
+    pub x5t_s256: Option<str>,
+    pub extra: Map<str, std.json.Value>,
+}
+
+/// Returns an empty `JweHeader`.
+pub fn JweHeader.new() -> JweHeader {
+    JweHeader {
+        alg: .None,
+        enc: .None,
+        zip: .None,
+        kid: .None,
+        epk: .None,
+        apu: .None,
+        apv: .None,
+        iv: .None,
+        tag: .None,
+        p2s: .None,
+        p2c: .None,
+        crit: .None,
+        cty: .None,
+        typ: .None,
+        jwk: .None,
+        x5c: .None,
+        x5t: .None,
+        x5t_s256: .None,
+        extra: Map.new<str, std.json.Value>(),
+    }
+}
+
+/// Options for JWE encryption operations.
+pub struct EncryptOptions {
+    pub crit: Vec<str>,
+    pub cek_override: Option<Vec<u8>>,
+    pub iv_override: Option<Vec<u8>>,
+}
+
+/// Returns default `EncryptOptions`.
+pub fn EncryptOptions.default() -> EncryptOptions {
+    EncryptOptions {
+        crit: Vec.new<str>(),
+        cek_override: .None,
+        iv_override: .None,
+    }
+}
+
+/// Options for JWE decryption operations.
+pub struct DecryptOptions {
+    pub key_management_algorithms: Option<Vec<str>>,
+    pub content_encryption_algorithms: Option<Vec<str>>,
+    pub crit: Vec<str>,
+    pub min_pbes2_count: u32,
+    pub max_pbes2_count: u32,
+    pub max_inflated_bytes: u64,
+}
+
+/// Returns fail-closed default `DecryptOptions` with PBES2 bounds `[1000, 10000]`
+/// and `max_inflated_bytes = MAX_INFLATED_BYTES`.
+pub fn DecryptOptions.default() -> DecryptOptions {
+    DecryptOptions {
+        key_management_algorithms: .None,
+        content_encryption_algorithms: .None,
+        crit: Vec.new<str>(),
+        min_pbes2_count: DEFAULT_MIN_PBES2_COUNT,
+        max_pbes2_count: DEFAULT_MAX_PBES2_COUNT,
+        max_inflated_bytes: MAX_INFLATED_BYTES,
+    }
+}
+
+/// Decrypted JWE plaintext, parsed headers, optional decoded AAD, and decryption key.
+pub struct DecryptResult {
+    pub plaintext: Vec<u8>,
+    pub protected_header: Option<JweHeader>,
+    pub shared_unprotected_header: Option<JweHeader>,
+    pub unprotected_header: Option<JweHeader>,
+    pub additional_authenticated_data: Option<Vec<u8>>,
+    pub key: Key,
+}
+
+/// Flattened JWE JSON Serialization (RFC 7516 §7.2.2).
+pub struct FlattenedJwe {
+    pub protected: Option<str>,
+    pub unprotected: Option<JweHeader>,
+    pub header: Option<JweHeader>,
+    pub encrypted_key: Option<str>,
+    pub iv: Option<str>,
+    pub ciphertext: str,
+    pub tag: Option<str>,
+    pub aad: Option<str>,
+}
+
+/// Single recipient entry in a General JWE JSON Serialization (RFC 7516 §7.2.1).
+pub struct GeneralJweRecipient {
+    pub header: Option<JweHeader>,
+    pub encrypted_key: Option<str>,
+}
+
+/// General JWE JSON Serialization (RFC 7516 §7.2.1).
+pub struct GeneralJwe {
+    pub protected: Option<str>,
+    pub unprotected: Option<JweHeader>,
+    pub iv: Option<str>,
+    pub aad: Option<str>,
+    pub ciphertext: str,
+    pub tag: Option<str>,
+    pub recipients: Vec<GeneralJweRecipient>,
+}
+
+/// Per-recipient input descriptor for `general_encrypt`.
+pub struct GeneralEncryptRecipient {
+    pub header: Option<JweHeader>,
+    pub key: Key,
+    pub crit: Vec<str>,
+}
+
+priv struct GeneratedKmParams {
+    epk: Option<str>,
+    iv: Option<str>,
+    tag: Option<str>,
+    p2s: Option<str>,
+    p2c: Option<u32>,
+}
+
+priv fn GeneratedKmParams.none() -> GeneratedKmParams {
+    GeneratedKmParams {
+        epk: .None,
+        iv: .None,
+        tag: .None,
+        p2s: .None,
+        p2c: .None,
+    }
+}
+
+priv fn is_reserved_jwe_header_key(key: str) -> bool {
+    match key {
+        "alg" | "enc" | "zip" | "kid" | "epk" | "apu" | "apv"
+        | "iv" | "tag" | "p2s" | "p2c" | "crit" | "cty" | "typ"
+        | "jwk" | "x5c" | "x5t" | "x5t#S256" => true,
+        _ => false,
+    }
+}
+
+priv fn jwe_contains_str(items: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn jwe_has_duplicate_strs(items: [str]) -> bool {
+    let n: u64 = items.len()
+    if n <= 16u64 {
+        let i: u64 = 0u64
+        while i < n {
+            let j: u64 = i + 1u64
+            while j < n {
+                if items[i] == items[j] {
+                    return true
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        return false
+    }
+    let seen: Set<str> = Set.new<str>()
+    let i: u64 = 0u64
+    while i < n {
+        if !seen.insert(items[i].clone()) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn jwe_has_duplicate_buf_strs(keys: buf<str>) -> bool {
+    let n: u64 = keys.len()
+    if n <= 16u64 {
+        let i: u64 = 0u64
+        while i < n {
+            let k: str = keys.get(i)
+            let j: u64 = i + 1u64
+            while j < n {
+                if k == keys.get(j) {
+                    return true
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        return false
+    }
+    let seen: Set<str> = Set.new<str>()
+    let i: u64 = 0u64
+    while i < n {
+        if !seen.insert(keys.get(i).clone()) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn jwe_header_has_param(hdr: JweHeader, param: str) -> bool {
+    match param {
+        "alg" => hdr.alg.is_some(),
+        "enc" => hdr.enc.is_some(),
+        "zip" => hdr.zip.is_some(),
+        "kid" => hdr.kid.is_some(),
+        "epk" => hdr.epk.is_some(),
+        "apu" => hdr.apu.is_some(),
+        "apv" => hdr.apv.is_some(),
+        "iv" => hdr.iv.is_some(),
+        "tag" => hdr.tag.is_some(),
+        "p2s" => hdr.p2s.is_some(),
+        "p2c" => hdr.p2c.is_some(),
+        "crit" => hdr.crit.is_some(),
+        "cty" => hdr.cty.is_some(),
+        "typ" => hdr.typ.is_some(),
+        "jwk" => hdr.jwk.is_some(),
+        "x5c" => hdr.x5c.is_some(),
+        "x5t" => hdr.x5t.is_some(),
+        "x5t#S256" => hdr.x5t_s256.is_some(),
+        _ => hdr.extra.contains_str(param),
+    }
+}
+
+priv fn jwe_check_extra_no_reserved(hdr: JweHeader) fails { JoseError } {
+    let keys: [str] = hdr.extra.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if is_reserved_jwe_header_key(keys[i]) {
+            fail JoseError.new(.JweInvalid, "duplicate JOSE header parameter name")
+        }
+        i += 1u64
+    }
+}
+
+priv fn jwe_headers_pair_disjoint(a: JweHeader, b: JweHeader) -> bool {
+    if (a.alg.is_some() && b.alg.is_some())
+        || (a.enc.is_some() && b.enc.is_some())
+        || (a.zip.is_some() && b.zip.is_some())
+        || (a.kid.is_some() && b.kid.is_some())
+        || (a.epk.is_some() && b.epk.is_some())
+        || (a.apu.is_some() && b.apu.is_some())
+        || (a.apv.is_some() && b.apv.is_some())
+        || (a.iv.is_some() && b.iv.is_some())
+        || (a.tag.is_some() && b.tag.is_some())
+        || (a.p2s.is_some() && b.p2s.is_some())
+        || (a.p2c.is_some() && b.p2c.is_some())
+        || (a.crit.is_some() && b.crit.is_some())
+        || (a.cty.is_some() && b.cty.is_some())
+        || (a.typ.is_some() && b.typ.is_some())
+        || (a.jwk.is_some() && b.jwk.is_some())
+        || (a.x5c.is_some() && b.x5c.is_some())
+        || (a.x5t.is_some() && b.x5t.is_some())
+        || (a.x5t_s256.is_some() && b.x5t_s256.is_some())
+    {
+        return false
+    }
+    let bkeys: [str] = b.extra.keys_view()
+    let i: u64 = 0u64
+    while i < bkeys.len() {
+        if a.extra.contains_str(bkeys[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn validate_jwe_headers_disjoint(
+    protected: Option<JweHeader>,
+    unprotected: Option<JweHeader>,
+    header: Option<JweHeader>,
+) fails { JoseError } {
+    match protected.clone() {
+        .Some(p) => jwe_check_extra_no_reserved(p)?,
+        .None => (),
+    }
+    match unprotected.clone() {
+        .Some(u) => jwe_check_extra_no_reserved(u)?,
+        .None => (),
+    }
+    match header.clone() {
+        .Some(h) => jwe_check_extra_no_reserved(h)?,
+        .None => (),
+    }
+    match (protected.clone(), unprotected.clone()) {
+        (.Some(p), .Some(u)) => if !jwe_headers_pair_disjoint(p, u) {
+            fail JoseError.new(
+                .JweInvalid,
+                "JWE Protected, JWE Shared Unprotected, and JWE Per-Recipient Header Parameter names must be disjoint",
+            )
+        },
+        _ => (),
+    }
+    match (protected, header.clone()) {
+        (.Some(p), .Some(h)) => if !jwe_headers_pair_disjoint(p, h) {
+            fail JoseError.new(
+                .JweInvalid,
+                "JWE Protected, JWE Shared Unprotected, and JWE Per-Recipient Header Parameter names must be disjoint",
+            )
+        },
+        _ => (),
+    }
+    match (unprotected, header) {
+        (.Some(u), .Some(h)) => if !jwe_headers_pair_disjoint(u, h) {
+            fail JoseError.new(
+                .JweInvalid,
+                "JWE Protected, JWE Shared Unprotected, and JWE Per-Recipient Header Parameter names must be disjoint",
+            )
+        },
+        _ => (),
+    }
+}
+
+priv fn apply_jwe_header(mut out: JweHeader, src: JweHeader) {
+    if src.alg.is_some() { out.alg = src.alg.clone() }
+    if src.enc.is_some() { out.enc = src.enc.clone() }
+    if src.zip.is_some() { out.zip = src.zip.clone() }
+    if src.kid.is_some() { out.kid = src.kid.clone() }
+    if src.epk.is_some() { out.epk = src.epk.clone() }
+    if src.apu.is_some() { out.apu = src.apu.clone() }
+    if src.apv.is_some() { out.apv = src.apv.clone() }
+    if src.iv.is_some() { out.iv = src.iv.clone() }
+    if src.tag.is_some() { out.tag = src.tag.clone() }
+    if src.p2s.is_some() { out.p2s = src.p2s.clone() }
+    if src.p2c.is_some() { out.p2c = src.p2c }
+    if src.crit.is_some() { out.crit = src.crit.clone() }
+    if src.cty.is_some() { out.cty = src.cty.clone() }
+    if src.typ.is_some() { out.typ = src.typ.clone() }
+    if src.jwk.is_some() { out.jwk = src.jwk.clone() }
+    if src.x5c.is_some() { out.x5c = src.x5c.clone() }
+    if src.x5t.is_some() { out.x5t = src.x5t.clone() }
+    if src.x5t_s256.is_some() { out.x5t_s256 = src.x5t_s256.clone() }
+    let ekeys: [str] = src.extra.keys_view()
+    let evals: [std.json.Value] = src.extra.values_view()
+    let i: u64 = 0u64
+    while i < ekeys.len() {
+        out.extra.insert_str_view(ekeys[i], evals[i].clone())
+        i += 1u64
+    }
+}
+
+priv fn merge_jwe_headers(
+    protected: Option<JweHeader>,
+    unprotected: Option<JweHeader>,
+    header: Option<JweHeader>,
+) -> JweHeader {
+    let out: JweHeader = JweHeader.new()
+    match protected { .Some(p) => apply_jwe_header(mut out, p), .None => () }
+    match unprotected { .Some(u) => apply_jwe_header(mut out, u), .None => () }
+    match header { .Some(h) => apply_jwe_header(mut out, h), .None => () }
+    out
+}
+
+priv fn parse_jwe_str_array(v: view std.json.Value, field: str) -> Vec<str> fails { JoseError } {
+    match v.to_owned() {
+        .List { items } => {
+            let out: Vec<str> = Vec.with_capacity<str>(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i] {
+                    .Str { value } => out.push(value.clone()),
+                    _ => fail JoseError.new(.JweInvalid, "invalid JWE header array element: ${field}"),
+                }
+                i += 1u64
+            }
+            out
+        },
+        _ => fail JoseError.new(.JweInvalid, "invalid JWE header array type: ${field}"),
+    }
+}
+
+priv fn parse_strict_positive_u32(text: str) -> u32 fails { JoseError } {
+    if text.len == 0u64 || text.len > 10u64 {
+        fail JoseError.new(.JweInvalid, "JWE \"p2c\" header must be a positive integer")
+    }
+    let b0: u8 = text.byte(0u64)
+    if b0 < 0x31u8 || b0 > 0x39u8 {
+        fail JoseError.new(.JweInvalid, "JWE \"p2c\" header must be a positive integer")
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 0x30u8 || b > 0x39u8 {
+            fail JoseError.new(.JweInvalid, "JWE \"p2c\" header must be a positive integer")
+        }
+        acc = acc * 10u64 + (b - 0x30u8).to_u64()
+        if acc > 0xffff_ffffu64 {
+            fail JoseError.new(.JweInvalid, "JWE \"p2c\" header exceeds u32 range")
+        }
+        i += 1u64
+    }
+    acc.to_u32()
+}
+
+/// Parses a strict JSON object string into a `JweHeader`.
+pub fn jwe_header_from_json(json_text: str) -> JweHeader fails { JoseError } {
+    let parsed: std.json.Value = try {
+        json_parse_object_strict(json_text, MAX_HEADER_BYTES)?
+    } catch {
+        _ => fail JoseError.new(.JweInvalid, "JWE header is invalid JSON"),
+    }
+    let hdr: JweHeader = JweHeader.new()
+    match parsed {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let k: str = keys.get(i)
+                let v: view std.json.Value = values.get(i)
+                match k {
+                    "alg" => match v.as_str_view() {
+                        .Some(s) => hdr.alg = .Some(s.to_owned()),
+                        .None => fail JoseError.new(.JweInvalid, "JWE \"alg\" header must be a string"),
+                    },
+                    "enc" => match v.as_str_view() {
+                        .Some(s) => hdr.enc = .Some(s.to_owned()),
+                        .None => fail JoseError.new(.JweInvalid, "JWE \"enc\" header must be a string"),
+                    },
+                    "zip" => match v.as_str_view() {
+                        .Some(s) => hdr.zip = .Some(s.to_owned()),
+                        .None => fail JoseError.new(.JweInvalid, "JWE \"zip\" header must be a string"),
+                    },
+                    "kid" => match v.as_str_view() {
+                        .Some(s) => hdr.kid = .Some(s.to_owned()),
+                        .None => fail JoseError.new(.JweInvalid, "JWE \"kid\" header must be a string"),
+                    },
+                    "epk" => match v.to_owned() {
+                        .Object { keys: ek, values: ev } => {
+                            if jwe_has_duplicate_buf_strs(ek) {
+                                fail JoseError.new(.JweInvalid, "duplicate key in JWE \"epk\" header")
+                            }
+                            hdr.epk = .Some(std.json.Value.encode(.Object { keys: ek, values: ev }))
+                        },
+                        _ => fail JoseError.new(.JweInvalid, "JWE \"epk\" header must be an object"),
+                    },
+                    "apu" => match v.as_str_view() {
+                        .Some(s) => hdr.apu = .Some(s.to_owned()),
+                        .None => fail JoseError.new(.JweInvalid, "JWE \"apu\" header must be a string"),
+                    },
+                    "apv" => match v.as_str_view() {
+                        .Some(s) => hdr.apv = .Some(s.to_owned()),
+                        .None => fail JoseError.new(.JweInvalid, "JWE \"apv\" header must be a string"),
+                    },
+                    "iv" => match v.as_str_view() {
+                        .Some(s) => hdr.iv = .Some(s.to_owned()),
+                        .None => fail JoseError.new(.JweInvalid, "JWE \"iv\" header must be a string"),
+                    },
+                    "tag" => match v.as_str_view() {
+                        .Some(s) => hdr.tag = .Some(s.to_owned()),
+                        .None => fail JoseError.new(.JweInvalid, "JWE \"tag\" header must be a string"),
+                    },
+                    "p2s" => match v.as_str_view() {
+                        .Some(s) => hdr.p2s = .Some(s.to_owned()),
+                        .None => fail JoseError.new(.JweInvalid, "JWE \"p2s\" header must be a string"),
+                    },
+                    "p2c" => match v.to_owned() {
+                        .Number { value } => hdr.p2c = .Some(parse_strict_positive_u32(value.text)?),
+                        _ => fail JoseError.new(.JweInvalid, "JWE \"p2c\" header must be a positive integer"),
+                    },
+                    "crit" => hdr.crit = .Some(parse_jwe_str_array(v, "crit")?),
+                    "cty" => match v.as_str_view() {
+                        .Some(s) => hdr.cty = .Some(s.to_owned()),
+                        .None => fail JoseError.new(.JweInvalid, "JWE \"cty\" header must be a string"),
+                    },
+                    "typ" => match v.as_str_view() {
+                        .Some(s) => hdr.typ = .Some(s.to_owned()),
+                        .None => fail JoseError.new(.JweInvalid, "JWE \"typ\" header must be a string"),
+                    },
+                    "jwk" => match v.to_owned() {
+                        .Object { keys: jk, values: jv } => {
+                            if jwe_has_duplicate_buf_strs(jk) {
+                                fail JoseError.new(.JweInvalid, "duplicate key in JWE \"jwk\" header")
+                            }
+                            hdr.jwk = .Some(std.json.Value.encode(.Object { keys: jk, values: jv }))
+                        },
+                        _ => fail JoseError.new(.JweInvalid, "JWE \"jwk\" header must be an object"),
+                    },
+                    "x5c" => hdr.x5c = .Some(parse_jwe_str_array(v, "x5c")?),
+                    "x5t" => match v.as_str_view() {
+                        .Some(s) => hdr.x5t = .Some(s.to_owned()),
+                        .None => fail JoseError.new(.JweInvalid, "JWE \"x5t\" header must be a string"),
+                    },
+                    "x5t#S256" => match v.as_str_view() {
+                        .Some(s) => hdr.x5t_s256 = .Some(s.to_owned()),
+                        .None => fail JoseError.new(.JweInvalid, "JWE \"x5t#S256\" header must be a string"),
+                    },
+                    _ => hdr.extra.insert_str_view(k, v.to_owned()),
+                }
+                i += 1u64
+            }
+        },
+        _ => fail JoseError.new(.JweInvalid, "JWE header must be a JSON object"),
+    }
+    hdr
+}
+
+priv fn jwe_json_sep(mut out: std.bytes.Bytes, first: bool) -> bool {
+    if !first {
+        out.push_byte(0x2cu8)
+    }
+    false
+}
+
+priv fn jwe_json_kv_str(mut out: std.bytes.Bytes, first: bool, key: str, value: str) -> bool {
+    let nf: bool = jwe_json_sep(mut out, first)
+    std.json.push_str(mut out, key)
+    out.push_byte(0x3au8)
+    std.json.push_str(mut out, value)
+    nf
+}
+
+priv fn jwe_json_kv_str_array(
+    mut out: std.bytes.Bytes,
+    first: bool,
+    key: str,
+    values: [str],
+) -> bool {
+    let nf: bool = jwe_json_sep(mut out, first)
+    std.json.push_str(mut out, key)
+    out.push_str(":[")
+    let i: u64 = 0u64
+    while i < values.len() {
+        if i > 0u64 {
+            out.push_byte(0x2cu8)
+        }
+        std.json.push_str(mut out, values[i])
+        i += 1u64
+    }
+    out.push_byte(0x5du8)
+    nf
+}
+
+priv fn jwe_json_kv_obj(
+    mut out: std.bytes.Bytes,
+    first: bool,
+    key: str,
+    raw_obj: str,
+) -> bool fails { JoseError } {
+    let val: std.json.Value = try {
+        json_parse_object_strict(raw_obj, MAX_HEADER_BYTES)?
+    } catch {
+        _ => fail JoseError.new(.JweInvalid, "JWE \"${key}\" header must be a valid JSON object"),
+    }
+    let nf: bool = jwe_json_sep(mut out, first)
+    std.json.push_str(mut out, key)
+    out.push_byte(0x3au8)
+    out.push_str(std.json.Value.encode(val))
+    nf
+}
+
+/// Serializes a `JweHeader` to compact JSON, enforcing reserved-key separation and `MAX_HEADER_BYTES`.
+pub fn jwe_header_to_json(header: JweHeader) -> str fails { JoseError } {
+    jwe_check_extra_no_reserved(header)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    out.push_byte(0x7bu8)
+    let first: bool = true
+    match header.alg { .Some(v) => { first = jwe_json_kv_str(mut out, first, "alg", v) }, .None => () }
+    match header.enc { .Some(v) => { first = jwe_json_kv_str(mut out, first, "enc", v) }, .None => () }
+    match header.zip { .Some(v) => { first = jwe_json_kv_str(mut out, first, "zip", v) }, .None => () }
+    match header.kid { .Some(v) => { first = jwe_json_kv_str(mut out, first, "kid", v) }, .None => () }
+    match header.epk { .Some(v) => { first = jwe_json_kv_obj(mut out, first, "epk", v)? }, .None => () }
+    match header.apu { .Some(v) => { first = jwe_json_kv_str(mut out, first, "apu", v) }, .None => () }
+    match header.apv { .Some(v) => { first = jwe_json_kv_str(mut out, first, "apv", v) }, .None => () }
+    match header.iv { .Some(v) => { first = jwe_json_kv_str(mut out, first, "iv", v) }, .None => () }
+    match header.tag { .Some(v) => { first = jwe_json_kv_str(mut out, first, "tag", v) }, .None => () }
+    match header.p2s { .Some(v) => { first = jwe_json_kv_str(mut out, first, "p2s", v) }, .None => () }
+    match header.p2c {
+        .Some(n) => {
+            first = jwe_json_sep(mut out, first)
+            std.json.push_str(mut out, "p2c")
+            out.push_byte(0x3au8)
+            out.push_str("${n}")
+        },
+        .None => (),
+    }
+    match header.crit { .Some(v) => { first = jwe_json_kv_str_array(mut out, first, "crit", v.view_of()) }, .None => () }
+    match header.cty { .Some(v) => { first = jwe_json_kv_str(mut out, first, "cty", v) }, .None => () }
+    match header.typ { .Some(v) => { first = jwe_json_kv_str(mut out, first, "typ", v) }, .None => () }
+    match header.jwk { .Some(v) => { first = jwe_json_kv_obj(mut out, first, "jwk", v)? }, .None => () }
+    match header.x5c { .Some(v) => { first = jwe_json_kv_str_array(mut out, first, "x5c", v.view_of()) }, .None => () }
+    match header.x5t { .Some(v) => { first = jwe_json_kv_str(mut out, first, "x5t", v) }, .None => () }
+    match header.x5t_s256 { .Some(v) => { first = jwe_json_kv_str(mut out, first, "x5t#S256", v) }, .None => () }
+    let ekeys: [str] = header.extra.keys_view()
+    let evals: [std.json.Value] = header.extra.values_view()
+    let i: u64 = 0u64
+    while i < ekeys.len() {
+        first = jwe_json_sep(mut out, first)
+        std.json.push_str(mut out, ekeys[i])
+        out.push_byte(0x3au8)
+        out.push_str(std.json.Value.encode(evals[i]))
+        i += 1u64
+    }
+    out.push_byte(0x7du8)
+    if out.len() > MAX_HEADER_BYTES {
+        fail JoseError.new(.JweInvalid, "JWE header exceeds maximum allowed size")
+    }
+    match try std.bytes.Bytes.into_str(out) {
+        .Ok(s) => s,
+        .Err(_) => fail JoseError.new(.JweInvalid, "JWE header is not valid UTF-8"),
+    }
+}
+
+priv fn validate_jwe_crit(
+    protected: Option<JweHeader>,
+    jose_header: JweHeader,
+    unprotected: Option<JweHeader>,
+    header: Option<JweHeader>,
+    recognized_crit: [str],
+    extra_crit: [str],
+) fails { JoseError } {
+    match unprotected {
+        .Some(u) => if u.crit.is_some() {
+            fail JoseError.new(.JweInvalid, "\"crit\" (Critical) Header Parameter MUST be integrity protected")
+        },
+        .None => (),
+    }
+    match header {
+        .Some(h) => if h.crit.is_some() {
+            fail JoseError.new(.JweInvalid, "\"crit\" (Critical) Header Parameter MUST be integrity protected")
+        },
+        .None => (),
+    }
+    let ph: JweHeader = match protected {
+        .Some(p) => p,
+        .None => return,
+    }
+    let crit_list: Vec<str> = match ph.crit {
+        .Some(c) => c,
+        .None => return,
+    }
+    if crit_list.len() == 0u64 {
+        fail JoseError.new(.JweInvalid, "\"crit\" (Critical) Header Parameter MUST be a non-empty array")
+    }
+    let i: u64 = 0u64
+    while i < crit_list.len() {
+        if crit_list[i].len == 0u64 {
+            fail JoseError.new(.JweInvalid, "\"crit\" (Critical) Header Parameter entries MUST be non-empty strings")
+        }
+        i += 1u64
+    }
+    if jwe_has_duplicate_strs(crit_list.view_of()) {
+        fail JoseError.new(.JweInvalid, "\"crit\" (Critical) Header Parameter MUST NOT contain duplicate values")
+    }
+    i = 0u64
+    while i < crit_list.len() {
+        let param: str = crit_list[i]
+        if !jwe_contains_str(recognized_crit, param) && !jwe_contains_str(extra_crit, param) {
+            fail JoseError.new(.NotSupported, "Extension Header Parameter \"${param}\" is not recognized")
+        }
+        if !jwe_header_has_param(jose_header, param) {
+            fail JoseError.new(.JweInvalid, "Extension Header Parameter \"${param}\" is missing")
+        }
+        i += 1u64
+    }
+}
+
+priv fn validate_jwe_zip(
+    jose_header: JweHeader,
+    protected: Option<JweHeader>,
+) -> bool fails { JoseError } {
+    match jose_header.zip {
+        .None => false,
+        .Some(z) => {
+            if z != "DEF" {
+                fail JoseError.new(.NotSupported, "Unsupported JWE \"zip\" (Compression Algorithm) Header Parameter value")
+            }
+            let in_prot: bool = match protected {
+                .Some(p) => p.zip.is_some(),
+                .None => false,
+            }
+            if !in_prot {
+                fail JoseError.new(.JweInvalid, "JWE \"zip\" (Compression Algorithm) Header Parameter MUST be in a protected header")
+            }
+            true
+        },
+    }
+}
+
+priv fn jwe_rsa_modulus_bits(n: [u8]) -> u64 {
+    let start: u64 = 0u64
+    while start < n.len() && n[start] == 0u8 {
+        start += 1u64
+    }
+    if start >= n.len() {
+        return 0u64
+    }
+    let msb: u8 = n[start]
+    let top_bits: u64 = 0u64
+    while msb > 0u8 {
+        top_bits += 1u64
+        msb = msb >> 1u8
+    }
+    (n.len() - start - 1u64) * 8u64 + top_bits
+}
+
+priv fn validate_jwe_key(
+    key: Key,
+    alg: str,
+    enc: str,
+    kind: JweAlgKind,
+    enc_spec: JweEncSpec,
+    is_encrypt: bool,
+) fails { JoseError } {
+    match key.use_ {
+        .Some(u) => if u != "enc" {
+            fail JoseError.new(.JweInvalid, "key \"use\" must be \"enc\" for JWE")
+        },
+        .None => (),
+    }
+    match key.alg {
+        .Some(ka) => {
+            let ok: bool = match kind {
+                .Dir => ka == enc,
+                _ => ka == alg,
+            }
+            if !ok {
+                fail JoseError.new(.JweInvalid, "key \"alg\" does not match JWE algorithm")
+            }
+        },
+        .None => (),
+    }
+    match key.key_ops {
+        .Some(ops) => {
+            let ok: bool = match kind {
+                .Dir => if is_encrypt {
+                    jwe_contains_str(ops.view_of(), "encrypt")
+                } else {
+                    jwe_contains_str(ops.view_of(), "decrypt")
+                },
+                .EcdhEs { .. } => if is_encrypt {
+                    ops.len() == 0u64
+                        || jwe_contains_str(ops.view_of(), "deriveBits")
+                        || jwe_contains_str(ops.view_of(), "deriveKey")
+                } else {
+                    jwe_contains_str(ops.view_of(), "deriveBits")
+                        || jwe_contains_str(ops.view_of(), "deriveKey")
+                },
+                .AesKw { .. } | .AesGcmKw { .. } | .Pbes2 { .. } | .RsaOaep { .. } => if is_encrypt {
+                    jwe_contains_str(ops.view_of(), "encrypt")
+                        || jwe_contains_str(ops.view_of(), "wrapKey")
+                } else {
+                    jwe_contains_str(ops.view_of(), "decrypt")
+                        || jwe_contains_str(ops.view_of(), "unwrapKey")
+                },
+            }
+            if !ok {
+                fail JoseError.new(.JweInvalid, "key \"key_ops\" does not permit this JWE operation")
+            }
+        },
+        .None => (),
+    }
+
+    match kind {
+        .Dir => match key.material {
+            .Symmetric { bytes } => if bytes.len() != enc_spec.cek_len {
+                fail JoseError.new(.JweInvalid, "invalid symmetric key length for \"dir\" and ${enc}")
+            },
+            _ => fail JoseError.new(.JweInvalid, "algorithm \"dir\" requires a symmetric key"),
+        },
+        .AesKw { key_len } | .AesGcmKw { key_len } => match key.material {
+            .Symmetric { bytes } => if bytes.len() != key_len {
+                fail JoseError.new(.JweInvalid, "invalid symmetric key length for ${alg}")
+            },
+            _ => fail JoseError.new(.JweInvalid, "algorithm ${alg} requires a symmetric key"),
+        },
+        .Pbes2 { .. } => match key.material {
+            .Symmetric { bytes } => if bytes.len() == 0u64 {
+                fail JoseError.new(.JweInvalid, "PBES2 password key must not be empty")
+            },
+            _ => fail JoseError.new(.JweInvalid, "algorithm ${alg} requires a symmetric password key"),
+        },
+        .RsaOaep { .. } => if is_encrypt {
+            match key.material {
+                .RsaPublic { key: rsa } => if jwe_rsa_modulus_bits(rsa.n.view_of()) < MIN_RSA_MODULUS_BITS {
+                    fail JoseError.new(.JweInvalid, "RSA modulus must be at least 2048 bits")
+                },
+                _ => fail JoseError.new(.JweInvalid, "algorithm ${alg} encryption requires an RSA public key"),
+            }
+        } else {
+            match key.material {
+                .RsaPrivate { key: rsa } => if jwe_rsa_modulus_bits(rsa.n.view_of()) < MIN_RSA_MODULUS_BITS {
+                    fail JoseError.new(.JweInvalid, "RSA modulus must be at least 2048 bits")
+                },
+                _ => fail JoseError.new(.JweInvalid, "algorithm ${alg} decryption requires an RSA private key"),
+            }
+        },
+        .EcdhEs { .. } => if is_encrypt {
+            match key.material {
+                .EcPublic { .. } => (),
+                .OkpPublic { crv: .X25519, .. } => (),
+                _ => fail JoseError.new(.JweInvalid, "algorithm ${alg} encryption requires an EC or X25519 public key"),
+            }
+        } else {
+            match key.material {
+                .EcPrivate { .. } => (),
+                .OkpPrivate { crv: .X25519, .. } => (),
+                _ => fail JoseError.new(.JweInvalid, "algorithm ${alg} decryption requires an EC or X25519 private key"),
+            }
+        },
+    }
+}
+
+priv fn jwe_decode_b64_checked(encoded: str, max_len: u64, label: str) -> Vec<u8> fails { JoseError } {
+    if encoded.len > max_len {
+        fail JoseError.new(.JweInvalid, "${label} exceeds maximum allowed size")
+    }
+    try {
+        b64url_decode(encoded)?
+    } catch {
+        _ => fail JoseError.new(.JweInvalid, "${label} is not valid base64url"),
+    }
+}
+
+priv fn jwe_decode_protected(encoded: view str) -> JweHeader fails { JoseError } {
+    if encoded.len > JWE_MAX_ENCODED_HEADER_BYTES {
+        fail JoseError.new(.JweInvalid, "JWE protected header exceeds maximum allowed size")
+    }
+    let bytes: Vec<u8> = try {
+        b64url_decode(encoded)?
+    } catch {
+        _ => fail JoseError.new(.JweInvalid, "JWE protected header is not valid base64url"),
+    }
+    if bytes.len() > MAX_HEADER_BYTES {
+        fail JoseError.new(.JweInvalid, "JWE protected header exceeds maximum allowed size")
+    }
+    let text: str = match try std.bytes.to_str(bytes.view_of()) {
+        .Ok(s) => s,
+        .Err(_) => fail JoseError.new(.JweInvalid, "JWE protected header is not valid UTF-8"),
+    }
+    jwe_header_from_json(text)?
+}
+
+priv fn jwe_validate_ascii_str(s: view str, label: str) fails { JoseError } {
+    let i: u64 = 0u64
+    while i < s.len {
+        if s.byte(i) > 0x7fu8 {
+            fail JoseError.new(.JweInvalid, "${label} must contain only ASCII characters")
+        }
+        i += 1u64
+    }
+}
+
+priv fn jwe_slice_to_12(bytes: [u8], label: str) -> [u8; 12] fails { JoseError } {
+    if bytes.len() != 12u64 {
+        fail JoseError.new(.JweInvalid, "invalid ${label} length")
+    }
+    let out: [u8; 12] = [0u8; 12]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        out[i] = bytes[i]
+        i += 1u64
+    }
+    out
+}
+
+priv fn jwe_slice_to_16(bytes: [u8], label: str) -> [u8; 16] fails { JoseError } {
+    if bytes.len() != 16u64 {
+        fail JoseError.new(.JweInvalid, "invalid ${label} length")
+    }
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = bytes[i]
+        i += 1u64
+    }
+    out
+}
+
+priv fn jwe_slice_to_32(bytes: [u8]) -> [u8; 32] fails { JoseError } {
+    if bytes.len() != 32u64 {
+        fail JoseError.new(.JweInvalid, "expected 32-byte key material")
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = bytes[i]
+        i += 1u64
+    }
+    out
+}
+
+priv fn jwe_ec_curve_name(crv: EcCurve) -> str {
+    match crv {
+        .P256 => "P-256",
+        .P384 => "P-384",
+        .P521 => "P-521",
+    }
+}
+
+priv fn jwe_party_info(hdr: JweHeader) -> (Vec<u8>, Vec<u8>) fails { JoseError } {
+    let apu: Vec<u8> = match hdr.apu {
+        .Some(s) => jwe_decode_b64_checked(s, JWE_MAX_ENCODED_HEADER_BYTES, "JWE \"apu\"")?,
+        .None => Vec.new<u8>(),
+    }
+    let apv: Vec<u8> = match hdr.apv {
+        .Some(s) => jwe_decode_b64_checked(s, JWE_MAX_ENCODED_HEADER_BYTES, "JWE \"apv\"")?,
+        .None => Vec.new<u8>(),
+    }
+    if hdr.apu.is_some() && hdr.apv.is_some() && ct_eq_bytes(apu.view_of(), apv.view_of()) {
+        fail JoseError.new(.JweInvalid, "JOSE Header \"apu\" and \"apv\" values must be distinct")
+    }
+    (apu, apv)
+}
+
+priv fn jwe_check_epk_no_private_fields(obj: std.json.Value) fails { JoseError } {
+    let forbidden: [str; 9] = ["d", "k", "p", "q", "dp", "dq", "qi", "oth", "priv"]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        if obj.get_view(forbidden[i]).is_some() {
+            fail JoseError.new(.JweInvalid, "JOSE Header \"epk\" (Ephemeral Public Key) must not contain private parameters")
+        }
+        i += 1u64
+    }
+}
+
+priv fn jwe_build_pbes2_salt(alg: str, p2s: [u8]) -> Vec<u8> {
+    let alg_bytes: Vec<u8> = std.bytes.of_str(alg)
+    let salt: Vec<u8> = Vec.with_capacity<u8>(alg_bytes.len() + 1u64 + p2s.len())
+    salt.push_bytes(alg_bytes.view_of())
+    salt.push(0x00u8)
+    salt.push_bytes(p2s)
+    salt
+}
+
+priv fn jwe_validate_pbes2_bounds(min_count: u32, max_count: u32) fails { JoseError } {
+    if min_count == 0u32 || max_count == 0u32 || min_count > max_count {
+        fail JoseError.new(.JweInvalid, "invalid PBES2 iteration count bounds")
+    }
+}
+
+priv fn jwe_build_aad_bytes(protected_b64: view str, aad_b64: Option<view str>) -> std.bytes.Bytes fails { JoseError } {
+    match aad_b64 {
+        .Some(a) => {
+            if a.len == 0u64 {
+                fail JoseError.new(.JweInvalid, "JWE AAD must not be empty")
+            }
+            jwe_validate_ascii_str(a, "JWE aad")?
+            if protected_b64.len >= MAX_TOKEN_BYTES || a.len > MAX_TOKEN_BYTES - protected_b64.len - 1u64 {
+                fail JoseError.new(.JweInvalid, "JWE AAD exceeds maximum allowed size")
+            }
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(protected_b64.len + 1u64 + a.len)
+            if protected_b64.len > 0u64 {
+                buf.push_str(protected_b64)
+            }
+            buf.push_byte(0x2eu8)
+            buf.push_str(a)
+            buf
+        },
+        .None => {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(protected_b64.len)
+            if protected_b64.len > 0u64 {
+                buf.push_str(protected_b64)
+            }
+            buf
+        },
+    }
+}
+
+priv fn jwe_content_encrypt(
+    enc_spec: JweEncSpec,
+    cek: [u8],
+    iv: [u8],
+    aad: [u8],
+    plain: [u8],
+) -> (Vec<u8>, Vec<u8>) needs { JoseCrypto } fails { JoseError } {
+    if enc_spec.is_gcm {
+        let nonce: [u8; 12] = jwe_slice_to_12(iv, "IV")?
+        let (ct, tag16): (Vec<u8>, [u8; 16]) = JoseCrypto.aes_gcm_seal(cek, nonce, aad, plain)?
+        let tag: Vec<u8> = Vec.with_capacity<u8>(16u64)
+        tag.push_bytes(tag16)
+        (ct, tag)
+    } else {
+        let iv16: [u8; 16] = jwe_slice_to_16(iv, "IV")?
+        JoseCrypto.aes_cbc_hmac_encrypt(enc_spec.alg, cek, iv16, aad, plain)?
+    }
+}
+
+priv fn jwe_content_decrypt(
+    enc_spec: JweEncSpec,
+    cek: [u8],
+    iv: [u8],
+    aad: [u8],
+    cipher: [u8],
+    tag: [u8],
+) -> Vec<u8> needs { JoseCrypto } fails { JoseError } {
+    if iv.len() != enc_spec.iv_len {
+        fail JoseError.new(.JweInvalid, "Invalid Initialization Vector length")
+    }
+    if tag.len() != enc_spec.tag_len {
+        fail JoseError.new(.JweInvalid, "Invalid Authentication Tag length")
+    }
+    if enc_spec.is_gcm {
+        let nonce: [u8; 12] = jwe_slice_to_12(iv, "IV")?
+        let tag16: [u8; 16] = jwe_slice_to_16(tag, "Authentication Tag")?
+        JoseCrypto.aes_gcm_open(cek, nonce, aad, cipher, tag16)?
+    } else {
+        let iv16: [u8; 16] = jwe_slice_to_16(iv, "IV")?
+        JoseCrypto.aes_cbc_hmac_decrypt(enc_spec.alg, cek, iv16, aad, cipher, tag)?
+    }
+}
+
+priv fn jwe_encrypt_km(
+    alg: str,
+    enc: str,
+    kind: JweAlgKind,
+    enc_spec: JweEncSpec,
+    key: Key,
+    jose_header: JweHeader,
+    cek_in: [u8],
+) -> (Vec<u8>, Option<Vec<u8>>, GeneratedKmParams) needs { JoseCrypto, std.sys.Random } fails { JoseError } {
+    match kind {
+        .Dir => match key.material {
+            .Symmetric { bytes } => {
+                let cek: Vec<u8> = bytes.clone()
+                (cek, .None, GeneratedKmParams.none())
+            },
+            _ => fail JoseError.new(.JweInvalid, "algorithm \"dir\" requires a symmetric key"),
+        },
+        .AesKw { .. } => match key.material {
+            .Symmetric { bytes } => {
+                let wrapped: Vec<u8> = JoseCrypto.aes_kw_wrap(bytes.view_of(), cek_in)?
+                let cek: Vec<u8> = Vec.with_capacity<u8>(cek_in.len())
+                cek.push_bytes(cek_in)
+                (cek, .Some(wrapped), GeneratedKmParams.none())
+            },
+            _ => fail JoseError.new(.JweInvalid, "algorithm ${alg} requires a symmetric key"),
+        },
+        .AesGcmKw { .. } => {
+            if jose_header.iv.is_some() || jose_header.tag.is_some() {
+                fail JoseError.new(.JweInvalid, "JWE \"iv\" and \"tag\" headers are generated by ${alg}")
+            }
+            match key.material {
+                .Symmetric { bytes } => {
+                    let kw_iv_vec: Vec<u8> = pure_random_bytes(12u64)?
+                    let kw_nonce: [u8; 12] = jwe_slice_to_12(kw_iv_vec.view_of(), "IV")?
+                    let empty_aad: [u8; 0] = []
+                    let (wrapped, kw_tag): (Vec<u8>, [u8; 16]) = JoseCrypto.aes_gcm_seal(
+                        bytes.view_of(),
+                        kw_nonce,
+                        empty_aad,
+                        cek_in,
+                    )?
+                    let params: GeneratedKmParams = GeneratedKmParams.none()
+                    params.iv = .Some(b64url_encode(kw_nonce))
+                    params.tag = .Some(b64url_encode(kw_tag))
+                    let cek: Vec<u8> = Vec.with_capacity<u8>(cek_in.len())
+                    cek.push_bytes(cek_in)
+                    (cek, .Some(wrapped), params)
+                },
+                _ => fail JoseError.new(.JweInvalid, "algorithm ${alg} requires a symmetric key"),
+            }
+        },
+        .RsaOaep { hash } => match key.material {
+            .RsaPublic { key: rsa } => {
+                let wrapped: Vec<u8> = JoseCrypto.rsa_oaep_encrypt(rsa, hash, cek_in)?
+                let cek: Vec<u8> = Vec.with_capacity<u8>(cek_in.len())
+                cek.push_bytes(cek_in)
+                (cek, .Some(wrapped), GeneratedKmParams.none())
+            },
+            _ => fail JoseError.new(.JweInvalid, "algorithm ${alg} requires an RSA public key"),
+        },
+        .Pbes2 { hash, dk_len } => match key.material {
+            .Symmetric { bytes } => {
+                let p2c: u32 = match jose_header.p2c {
+                    .Some(n) => {
+                        if n == 0u32 {
+                            fail JoseError.new(.JweInvalid, "PBES2 Count Input must be a positive integer")
+                        }
+                        n
+                    },
+                    .None => JWE_DEFAULT_PBES2_COUNT,
+                }
+                let p2s_owned: Vec<u8> = match jose_header.p2s {
+                    .Some(s) => jwe_decode_b64_checked(s, JWE_MAX_ENCODED_HEADER_BYTES, "JWE \"p2s\"")?,
+                    .None => pure_random_bytes(JWE_DEFAULT_PBES2_SALT_LEN)?,
+                }
+                defer std.crypto.Wipe.wipe_in_place(mut p2s_owned)
+                if p2s_owned.len() < JWE_MIN_PBES2_SALT_LEN {
+                    fail JoseError.new(.JweInvalid, "PBES2 Salt Input must be 8 or more octets")
+                }
+                let salt: Vec<u8> = jwe_build_pbes2_salt(alg, p2s_owned.view_of())
+                defer std.crypto.Wipe.wipe_in_place(mut salt)
+                let derived_kek: Vec<u8> = JoseCrypto.pbkdf2(hash, bytes.view_of(), salt.view_of(), p2c, dk_len)?
+                defer std.crypto.Wipe.wipe_in_place(mut derived_kek)
+                let wrapped: Vec<u8> = JoseCrypto.aes_kw_wrap(derived_kek.view_of(), cek_in)?
+                let params: GeneratedKmParams = GeneratedKmParams.none()
+                if jose_header.p2s.is_none() {
+                    params.p2s = .Some(b64url_encode(p2s_owned.view_of()))
+                }
+                if jose_header.p2c.is_none() {
+                    params.p2c = .Some(p2c)
+                }
+                let cek: Vec<u8> = Vec.with_capacity<u8>(cek_in.len())
+                cek.push_bytes(cek_in)
+                (cek, .Some(wrapped), params)
+            },
+            _ => fail JoseError.new(.JweInvalid, "algorithm ${alg} requires a symmetric password key"),
+        },
+        .EcdhEs { kw_key_len } => {
+            if jose_header.epk.is_some() {
+                fail JoseError.new(.JweInvalid, "JWE \"epk\" header is generated by ${alg}")
+            }
+            let (apu, apv): (Vec<u8>, Vec<u8>) = jwe_party_info(jose_header)?
+            let (z, epk_json): (Vec<u8>, str) = match key.material {
+                .EcPublic { crv, x, y } => {
+                    let eph: EcRawKeyPair = JoseCrypto.ec_generate(crv)?
+                    defer std.crypto.Wipe.wipe_in_place(mut eph.priv_d)
+                    let shared: Vec<u8> = JoseCrypto.ec_ecdh(crv, eph.priv_d.view_of(), x.view_of(), y.view_of())?
+                    let epk_key: Key = Key {
+                        material: .EcPublic { crv: crv, x: eph.pub_x, y: eph.pub_y },
+                        kid: .None,
+                        alg: .None,
+                        use_: .None,
+                        key_ops: .None,
+                        ext: .None,
+                    }
+                    (shared, export_jwk(epk_key)?)
+                },
+                .OkpPublic { crv: .X25519, x } => {
+                    let seed_vec: Vec<u8> = pure_random_bytes(32u64)?
+                    defer std.crypto.Wipe.wipe_in_place(mut seed_vec)
+                    let seed: [u8; 32] = jwe_slice_to_32(seed_vec.view_of())?
+                    defer std.mem.volatile_zero_slice(mut seed)
+                    let eph_pub: [u8; 32] = JoseCrypto.x25519_public(seed)?
+                    let shared_arr: [u8; 32] = JoseCrypto.x25519_ecdh(seed, x)?
+                    defer std.mem.volatile_zero_slice(mut shared_arr)
+                    let shared: Vec<u8> = Vec.with_capacity<u8>(32u64)
+                    shared.push_bytes(shared_arr)
+                    let epk_key: Key = Key {
+                        material: .OkpPublic { crv: .X25519, x: eph_pub },
+                        kid: .None,
+                        alg: .None,
+                        use_: .None,
+                        key_ops: .None,
+                        ext: .None,
+                    }
+                    (shared, export_jwk(epk_key)?)
+                },
+                _ => fail JoseError.new(.JweInvalid, "algorithm ${alg} requires an EC or X25519 public key"),
+            }
+            defer std.crypto.Wipe.wipe_in_place(mut z)
+            let params: GeneratedKmParams = GeneratedKmParams.none()
+            params.epk = .Some(epk_json)
+            match kw_key_len {
+                .None => {
+                    let alg_id: Vec<u8> = std.bytes.of_str(enc)
+                    let derived_cek: Vec<u8> = concat_kdf_sha256(
+                        z.view_of(),
+                        (enc_spec.cek_len * 8u64).to_u32(),
+                        alg_id.view_of(),
+                        apu.view_of(),
+                        apv.view_of(),
+                    )?
+                    (derived_cek, .None, params)
+                },
+                .Some(kw_len) => {
+                    let alg_id: Vec<u8> = std.bytes.of_str(alg)
+                    let derived_kek: Vec<u8> = concat_kdf_sha256(
+                        z.view_of(),
+                        (kw_len * 8u64).to_u32(),
+                        alg_id.view_of(),
+                        apu.view_of(),
+                        apv.view_of(),
+                    )?
+                    defer std.crypto.Wipe.wipe_in_place(mut derived_kek)
+                    let wrapped: Vec<u8> = JoseCrypto.aes_kw_wrap(derived_kek.view_of(), cek_in)?
+                    let cek: Vec<u8> = Vec.with_capacity<u8>(cek_in.len())
+                    cek.push_bytes(cek_in)
+                    (cek, .Some(wrapped), params)
+                },
+            }
+        },
+    }
+}
+
+priv fn jwe_decrypt_km(
+    alg: str,
+    enc: str,
+    kind: JweAlgKind,
+    enc_spec: JweEncSpec,
+    key: Key,
+    jose_header: JweHeader,
+    encrypted_key: Option<view str>,
+    opts: DecryptOptions,
+) -> Vec<u8> needs { JoseCrypto } fails { JoseError } {
+    let is_transport: bool = kind.is_cek_transport()
+    let enc_key_bytes: Vec<u8> = match encrypted_key {
+        .None => {
+            if is_transport {
+                fail JoseError.new(.JweInvalid, "JWE Encrypted Key missing")
+            }
+            Vec.new<u8>()
+        },
+        .Some(ek) => {
+            if ek.len == 0u64 {
+                if is_transport {
+                    fail JoseError.new(.JweInvalid, "JWE Encrypted Key incorrect type")
+                }
+                Vec.new<u8>()
+            } else {
+                if !is_transport {
+                    fail JoseError.new(.JweInvalid, "Encountered unexpected JWE Encrypted Key")
+                }
+                jwe_decode_b64_checked(ek, JWE_MAX_ENCODED_KEY_BYTES, "JWE Encrypted Key")?
+            }
+        },
+    }
+
+    match kind {
+        .Dir => match key.material {
+            .Symmetric { bytes } => bytes.clone(),
+            _ => fail JoseError.new(.JweInvalid, "algorithm \"dir\" requires a symmetric key"),
+        },
+        .AesKw { .. } => match key.material {
+            .Symmetric { bytes } => {
+                let unwrapped: Vec<u8> = try {
+                    JoseCrypto.aes_kw_unwrap(bytes.view_of(), enc_key_bytes.view_of())?
+                } catch {
+                    _ => fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed"),
+                }
+                if unwrapped.len() != enc_spec.cek_len {
+                    std.crypto.Wipe.wipe_in_place(mut unwrapped)
+                    fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed")
+                }
+                unwrapped
+            },
+            _ => fail JoseError.new(.JweInvalid, "algorithm ${alg} requires a symmetric key"),
+        },
+        .AesGcmKw { .. } => {
+            let iv_b64: str = match jose_header.iv {
+                .Some(s) => s,
+                .None => fail JoseError.new(.JweInvalid, "JOSE Header \"iv\" (Initialization Vector) missing or invalid"),
+            }
+            let tag_b64: str = match jose_header.tag {
+                .Some(s) => s,
+                .None => fail JoseError.new(.JweInvalid, "JOSE Header \"tag\" (Authentication Tag) missing or invalid"),
+            }
+            let kw_iv: Vec<u8> = jwe_decode_b64_checked(iv_b64, JWE_MAX_ENCODED_IV_BYTES, "JWE \"iv\"")?
+            let kw_tag: Vec<u8> = jwe_decode_b64_checked(tag_b64, JWE_MAX_ENCODED_TAG_BYTES, "JWE \"tag\"")?
+            let kw_nonce: [u8; 12] = jwe_slice_to_12(kw_iv.view_of(), "Initialization Vector")?
+            let kw_tag16: [u8; 16] = jwe_slice_to_16(kw_tag.view_of(), "Authentication Tag")?
+            match key.material {
+                .Symmetric { bytes } => {
+                    let empty_aad: [u8; 0] = []
+                    let unwrapped: Vec<u8> = try {
+                        JoseCrypto.aes_gcm_open(
+                            bytes.view_of(),
+                            kw_nonce,
+                            empty_aad,
+                            enc_key_bytes.view_of(),
+                            kw_tag16,
+                        )?
+                    } catch {
+                        _ => fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed"),
+                    }
+                    if unwrapped.len() != enc_spec.cek_len {
+                        std.crypto.Wipe.wipe_in_place(mut unwrapped)
+                        fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed")
+                    }
+                    unwrapped
+                },
+                _ => fail JoseError.new(.JweInvalid, "algorithm ${alg} requires a symmetric key"),
+            }
+        },
+        .RsaOaep { hash } => match key.material {
+            .RsaPrivate { key: rsa } => {
+                let unwrapped: Vec<u8> = try {
+                    JoseCrypto.rsa_oaep_decrypt(rsa, hash, enc_key_bytes.view_of())?
+                } catch {
+                    _ => fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed"),
+                }
+                if unwrapped.len() != enc_spec.cek_len {
+                    std.crypto.Wipe.wipe_in_place(mut unwrapped)
+                    fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed")
+                }
+                unwrapped
+            },
+            _ => fail JoseError.new(.JweInvalid, "algorithm ${alg} requires an RSA private key"),
+        },
+        .Pbes2 { hash, dk_len } => {
+            jwe_validate_pbes2_bounds(opts.min_pbes2_count, opts.max_pbes2_count)?
+            let p2c: u32 = match jose_header.p2c {
+                .Some(n) => n,
+                .None => fail JoseError.new(.JweInvalid, "JOSE Header \"p2c\" (PBES2 Count) missing or invalid"),
+            }
+            if p2c < opts.min_pbes2_count || p2c > opts.max_pbes2_count {
+                fail JoseError.new(.JweInvalid, "JOSE Header \"p2c\" (PBES2 Count) is out of acceptable bounds")
+            }
+            let p2s_b64: str = match jose_header.p2s {
+                .Some(s) => s,
+                .None => fail JoseError.new(.JweInvalid, "JOSE Header \"p2s\" (PBES2 Salt) missing or invalid"),
+            }
+            let p2s: Vec<u8> = jwe_decode_b64_checked(p2s_b64, JWE_MAX_ENCODED_HEADER_BYTES, "JWE \"p2s\"")?
+            defer std.crypto.Wipe.wipe_in_place(mut p2s)
+            if p2s.len() < JWE_MIN_PBES2_SALT_LEN {
+                fail JoseError.new(.JweInvalid, "PBES2 Salt Input must be 8 or more octets")
+            }
+            match key.material {
+                .Symmetric { bytes } => {
+                    let salt: Vec<u8> = jwe_build_pbes2_salt(alg, p2s.view_of())
+                    defer std.crypto.Wipe.wipe_in_place(mut salt)
+                    let derived_kek: Vec<u8> = JoseCrypto.pbkdf2(hash, bytes.view_of(), salt.view_of(), p2c, dk_len)?
+                    defer std.crypto.Wipe.wipe_in_place(mut derived_kek)
+                    let unwrapped: Vec<u8> = try {
+                        JoseCrypto.aes_kw_unwrap(derived_kek.view_of(), enc_key_bytes.view_of())?
+                    } catch {
+                        _ => fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed"),
+                    }
+                    if unwrapped.len() != enc_spec.cek_len {
+                        std.crypto.Wipe.wipe_in_place(mut unwrapped)
+                        fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed")
+                    }
+                    unwrapped
+                },
+                _ => fail JoseError.new(.JweInvalid, "algorithm ${alg} requires a symmetric password key"),
+            }
+        },
+        .EcdhEs { kw_key_len } => {
+            let epk_json: str = match jose_header.epk {
+                .Some(s) => s,
+                .None => fail JoseError.new(.JweInvalid, "JOSE Header \"epk\" (Ephemeral Public Key) missing or invalid"),
+            }
+            let epk_obj: std.json.Value = try {
+                json_parse_object_strict(epk_json, MAX_HEADER_BYTES)?
+            } catch {
+                _ => fail JoseError.new(.JweInvalid, "JOSE Header \"epk\" (Ephemeral Public Key) missing or invalid"),
+            }
+            jwe_check_epk_no_private_fields(epk_obj)?
+            let epk_key: Key = try {
+                import_jwk(epk_json, .None)?
+            } catch {
+                e => {
+                    if e.code == .NotSupported {
+                        fail e
+                    }
+                    fail JoseError.new(.JweInvalid, "JOSE Header \"epk\" (Ephemeral Public Key) missing or invalid")
+                },
+            }
+            match epk_key.use_ {
+                .Some(u) => if u != "enc" {
+                    fail JoseError.new(.JweInvalid, "JOSE Header \"epk\" has invalid \"use\"")
+                },
+                .None => (),
+            }
+            let (apu, apv): (Vec<u8>, Vec<u8>) = jwe_party_info(jose_header)?
+            let z: Vec<u8> = match (key.material, epk_key.material) {
+                (.EcPrivate { crv: priv_crv, d, .. }, .EcPublic { crv: pub_crv, x, y }) => {
+                    if priv_crv != pub_crv {
+                        fail JoseError.new(.JweInvalid, "JOSE Header \"epk\" curve (${jwe_ec_curve_name(pub_crv)}) does not match recipient key")
+                    }
+                    try {
+                        JoseCrypto.ec_ecdh(priv_crv, d.view_of(), x.view_of(), y.view_of())?
+                    } catch {
+                        _ => fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed"),
+                    }
+                },
+                (.OkpPrivate { crv: .X25519, d, .. }, .OkpPublic { crv: .X25519, x }) => {
+                    let shared_arr: [u8; 32] = try {
+                        JoseCrypto.x25519_ecdh(d, x)?
+                    } catch {
+                        _ => fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed"),
+                    }
+                    defer std.mem.volatile_zero_slice(mut shared_arr)
+                    let out: Vec<u8> = Vec.with_capacity<u8>(32u64)
+                    out.push_bytes(shared_arr)
+                    out
+                },
+                _ => fail JoseError.new(.JweInvalid, "JOSE Header \"epk\" does not match recipient key type"),
+            }
+            defer std.crypto.Wipe.wipe_in_place(mut z)
+            match kw_key_len {
+                .None => {
+                    let alg_id: Vec<u8> = std.bytes.of_str(enc)
+                    concat_kdf_sha256(
+                        z.view_of(),
+                        (enc_spec.cek_len * 8u64).to_u32(),
+                        alg_id.view_of(),
+                        apu.view_of(),
+                        apv.view_of(),
+                    )?
+                },
+                .Some(kw_len) => {
+                    let alg_id: Vec<u8> = std.bytes.of_str(alg)
+                    let derived_kek: Vec<u8> = concat_kdf_sha256(
+                        z.view_of(),
+                        (kw_len * 8u64).to_u32(),
+                        alg_id.view_of(),
+                        apu.view_of(),
+                        apv.view_of(),
+                    )?
+                    defer std.crypto.Wipe.wipe_in_place(mut derived_kek)
+                    let unwrapped: Vec<u8> = try {
+                        JoseCrypto.aes_kw_unwrap(derived_kek.view_of(), enc_key_bytes.view_of())?
+                    } catch {
+                        _ => fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed"),
+                    }
+                    if unwrapped.len() != enc_spec.cek_len {
+                        std.crypto.Wipe.wipe_in_place(mut unwrapped)
+                        fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed")
+                    }
+                    unwrapped
+                },
+            }
+        },
+    }
+}
+
+priv fn apply_generated_km_params(
+    mut target: JweHeader,
+    params: GeneratedKmParams,
+) {
+    match params.epk { .Some(v) => target.epk = .Some(v.clone()), .None => () }
+    match params.iv { .Some(v) => target.iv = .Some(v.clone()), .None => () }
+    match params.tag { .Some(v) => target.tag = .Some(v.clone()), .None => () }
+    match params.p2s { .Some(v) => target.p2s = .Some(v.clone()), .None => () }
+    match params.p2c { .Some(v) => target.p2c = .Some(v), .None => () }
+}
+
+priv fn has_any_generated_km_params(params: GeneratedKmParams) -> bool {
+    params.epk.is_some()
+        || params.iv.is_some()
+        || params.tag.is_some()
+        || params.p2s.is_some()
+        || params.p2c.is_some()
+}
+
+priv fn resolve_encrypt_alg_and_enc(
+    jose_header: JweHeader,
+) -> (str, str, JweAlgKind, JweEncSpec) fails { JoseError } {
+    let alg: str = match jose_header.alg {
+        .Some(a) => {
+            if a.len == 0u64 {
+                fail JoseError.new(.JweInvalid, "JWE \"alg\" (Algorithm) Header Parameter missing or invalid")
+            }
+            a.clone()
+        },
+        .None => fail JoseError.new(.JweInvalid, "JWE \"alg\" (Algorithm) Header Parameter missing or invalid"),
+    }
+    let enc: str = match jose_header.enc {
+        .Some(e) => {
+            if e.len == 0u64 {
+                fail JoseError.new(.JweInvalid, "JWE \"enc\" (Encryption Algorithm) Header Parameter missing or invalid")
+            }
+            e.clone()
+        },
+        .None => fail JoseError.new(.JweInvalid, "JWE \"enc\" (Encryption Algorithm) Header Parameter missing or invalid"),
+    }
+    let kind: JweAlgKind = match lookup_jwe_alg(alg) {
+        .Some(k) => k,
+        .None => fail JoseError.new(.NotSupported, "unsupported JWE algorithm: ${alg}"),
+    }
+    let enc_spec: JweEncSpec = match lookup_jwe_enc(enc) {
+        .Some(s) => s,
+        .None => fail JoseError.new(.NotSupported, "unsupported JWE encryption algorithm: ${enc}"),
+    }
+    (alg, enc, kind, enc_spec)
+}
+
+priv fn resolve_decrypt_alg_and_enc(
+    jose_header: JweHeader,
+    opts: DecryptOptions,
+) -> (str, str, JweAlgKind, JweEncSpec) fails { JoseError } {
+    let alg: str = match jose_header.alg {
+        .Some(a) => {
+            if a.len == 0u64 {
+                fail JoseError.new(.JweInvalid, "missing JWE Algorithm (alg) in JWE Header")
+            }
+            a.clone()
+        },
+        .None => fail JoseError.new(.JweInvalid, "missing JWE Algorithm (alg) in JWE Header"),
+    }
+    let enc: str = match jose_header.enc {
+        .Some(e) => {
+            if e.len == 0u64 {
+                fail JoseError.new(.JweInvalid, "missing JWE Encryption Algorithm (enc) in JWE Header")
+            }
+            e.clone()
+        },
+        .None => fail JoseError.new(.JweInvalid, "missing JWE Encryption Algorithm (enc) in JWE Header"),
+    }
+    match opts.key_management_algorithms {
+        .Some(allowed) => if !jwe_contains_str(allowed.view_of(), alg) {
+            fail JoseError.new(.AlgNotAllowed, "\"alg\" (Algorithm) Header Parameter value not allowed")
+        },
+        .None => (),
+    }
+    match opts.content_encryption_algorithms {
+        .Some(allowed) => if !jwe_contains_str(allowed.view_of(), enc) {
+            fail JoseError.new(.AlgNotAllowed, "\"enc\" (Algorithm) Header Parameter value not allowed")
+        },
+        .None => (),
+    }
+    let kind: JweAlgKind = match lookup_jwe_alg(alg) {
+        .Some(k) => k,
+        .None => fail JoseError.new(.NotSupported, "unsupported JWE algorithm: ${alg}"),
+    }
+    let enc_spec: JweEncSpec = match lookup_jwe_enc(enc) {
+        .Some(s) => s,
+        .None => fail JoseError.new(.NotSupported, "unsupported JWE encryption algorithm: ${enc}"),
+    }
+    (alg, enc, kind, enc_spec)
+}
+
+priv fn choose_iv(
+    enc_spec: JweEncSpec,
+    iv_override: Option<Vec<u8>>,
+) -> Vec<u8> needs { std.sys.Random } fails { JoseError } {
+    match iv_override {
+        .Some(v) => {
+            if v.len() != enc_spec.iv_len {
+                fail JoseError.new(.JweInvalid, "Invalid Initialization Vector length")
+            }
+            v.clone()
+        },
+        .None => pure_random_bytes(enc_spec.iv_len)?,
+    }
+}
+
+priv fn choose_transport_cek(
+    kind: JweAlgKind,
+    enc_spec: JweEncSpec,
+    cek_override: Option<Vec<u8>>,
+) -> Vec<u8> needs { std.sys.Random } fails { JoseError } {
+    if !kind.is_cek_transport() {
+        if cek_override.is_some() {
+            fail JoseError.new(.JweInvalid, "cek_override cannot be used with non-transport JWE alg")
+        }
+        return Vec.new<u8>()
+    }
+    match cek_override {
+        .Some(v) => {
+            if v.len() != enc_spec.cek_len {
+                fail JoseError.new(.JweInvalid, "Invalid Content Encryption Key length")
+            }
+            v.clone()
+        },
+        .None => pure_random_bytes(enc_spec.cek_len)?,
+    }
+}
+
+priv fn jwe_split_compact(jwe: str) -> (u64, u64, u64, u64) fails { JoseError } {
+    if jwe.len > MAX_TOKEN_BYTES {
+        fail JoseError.new(.JweInvalid, "JWE token exceeds maximum allowed size")
+    }
+    let d0: u64 = 0u64
+    let d1: u64 = 0u64
+    let d2: u64 = 0u64
+    let d3: u64 = 0u64
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < jwe.len {
+        if jwe.byte(i) == 0x2eu8 {
+            if count == 0u64 {
+                d0 = i
+            } else if count == 1u64 {
+                d1 = i
+            } else if count == 2u64 {
+                d2 = i
+            } else if count == 3u64 {
+                d3 = i
+            } else {
+                fail JoseError.new(.JweInvalid, "Invalid Compact JWE")
+            }
+            count += 1u64
+        }
+        i += 1u64
+    }
+    if count != 4u64 {
+        fail JoseError.new(.JweInvalid, "Invalid Compact JWE")
+    }
+    (d0, d1, d2, d3)
+}
+
+priv struct SharedDecodedJwe {
+    protected_b64: str,
+    protected_header: Option<JweHeader>,
+    ciphertext: Vec<u8>,
+    iv: Vec<u8>,
+    tag: Vec<u8>,
+    aad_input: std.bytes.Bytes,
+    raw_aad: Option<Vec<u8>>,
+}
+
+priv fn decode_shared_jwe_parts(
+    protected_b64: Option<view str>,
+    ciphertext_b64: view str,
+    iv_b64: Option<view str>,
+    tag_b64: Option<view str>,
+    aad_b64: Option<view str>,
+) -> SharedDecodedJwe fails { JoseError } {
+    let prot_str: view str = match protected_b64 {
+        .Some(s) => s,
+        .None => "",
+    }
+    if prot_str.len > JWE_MAX_ENCODED_HEADER_BYTES {
+        fail JoseError.new(.JweInvalid, "JWE protected header exceeds maximum allowed size")
+    }
+    if ciphertext_b64.len > JWE_MAX_ENCODED_CIPHERTEXT_BYTES {
+        fail JoseError.new(.JweInvalid, "JWE ciphertext exceeds maximum allowed size")
+    }
+    let iv_str: view str = match iv_b64 {
+        .Some(s) => {
+            if s.len == 0u64 {
+                fail JoseError.new(.JweInvalid, "JWE Initialization Vector incorrect type")
+            }
+            s
+        },
+        .None => fail JoseError.new(.JweInvalid, "JWE Initialization Vector missing"),
+    }
+    let tag_str: view str = match tag_b64 {
+        .Some(s) => {
+            if s.len == 0u64 {
+                fail JoseError.new(.JweInvalid, "JWE Authentication Tag incorrect type")
+            }
+            s
+        },
+        .None => fail JoseError.new(.JweInvalid, "JWE Authentication Tag missing"),
+    }
+    let aad_input: std.bytes.Bytes = jwe_build_aad_bytes(prot_str, aad_b64)?
+    let raw_aad: Option<Vec<u8>> = match aad_b64 {
+        .Some(a) => .Some(jwe_decode_b64_checked(a, MAX_TOKEN_BYTES, "JWE AAD")?),
+        .None => .None,
+    }
+    let protected_header: Option<JweHeader> = match protected_b64 {
+        .Some(p) => .Some(jwe_decode_protected(p)?),
+        .None => .None,
+    }
+    let iv: Vec<u8> = jwe_decode_b64_checked(iv_str, JWE_MAX_ENCODED_IV_BYTES, "JWE Initialization Vector")?
+    let tag: Vec<u8> = jwe_decode_b64_checked(tag_str, JWE_MAX_ENCODED_TAG_BYTES, "JWE Authentication Tag")?
+    let ciphertext: Vec<u8> = jwe_decode_b64_checked(
+        ciphertext_b64,
+        JWE_MAX_ENCODED_CIPHERTEXT_BYTES,
+        "JWE Ciphertext",
+    )?
+    if ciphertext.len() > MAX_PLAINTEXT_BYTES + 16u64 {
+        fail JoseError.new(.JweInvalid, "JWE ciphertext exceeds maximum allowed size")
+    }
+    SharedDecodedJwe {
+        protected_b64: prot_str.to_owned(),
+        protected_header: protected_header,
+        ciphertext: ciphertext,
+        iv: iv,
+        tag: tag,
+        aad_input: aad_input,
+        raw_aad: raw_aad,
+    }
+}
+
+priv fn decrypt_with_shared(
+    shared: SharedDecodedJwe,
+    unprotected: Option<JweHeader>,
+    header: Option<JweHeader>,
+    encrypted_key: Option<view str>,
+    key: Key,
+    opts: DecryptOptions,
+) -> DecryptResult needs { JoseCrypto } fails { JoseError } {
+    if shared.protected_header.is_none() && unprotected.is_none() && header.is_none() {
+        fail JoseError.new(.JweInvalid, "JOSE Header missing")
+    }
+    validate_jwe_headers_disjoint(shared.protected_header, unprotected, header)?
+    let jose_header: JweHeader = merge_jwe_headers(shared.protected_header, unprotected, header)
+    let no_extra_crit: [str; 0] = []
+    validate_jwe_crit(
+        shared.protected_header,
+        jose_header,
+        unprotected,
+        header,
+        opts.crit.view_of(),
+        no_extra_crit,
+    )?
+    let use_def: bool = validate_jwe_zip(jose_header, shared.protected_header)?
+    let (alg, enc, kind, enc_spec): (str, str, JweAlgKind, JweEncSpec) =
+        resolve_decrypt_alg_and_enc(jose_header, opts)?
+    validate_jwe_key(key, alg, enc, kind, enc_spec, false)?
+
+    let cek: Vec<u8> = jwe_decrypt_km(
+        alg,
+        enc,
+        kind,
+        enc_spec,
+        key,
+        jose_header,
+        encrypted_key,
+        opts,
+    )?
+    defer std.crypto.Wipe.wipe_in_place(mut cek)
+
+    let plain: Vec<u8> = jwe_content_decrypt(
+        enc_spec,
+        cek.view_of(),
+        shared.iv.view_of(),
+        shared.aad_input.view_of(),
+        shared.ciphertext.view_of(),
+        shared.tag.view_of(),
+    )?
+    if use_def {
+        if opts.max_inflated_bytes == 0u64 {
+            std.crypto.Wipe.wipe_in_place(mut plain)
+            fail JoseError.new(.NotSupported, "JWE \"zip\" (Compression Algorithm) Header Parameter is not supported")
+        }
+        let inflated: Vec<u8> = inflate_raw(plain.view_of(), opts.max_inflated_bytes)?
+        std.crypto.Wipe.wipe_in_place(mut plain)
+        plain = inflated
+    }
+
+    DecryptResult {
+        plaintext: plain,
+        protected_header: shared.protected_header.clone(),
+        shared_unprotected_header: unprotected.clone(),
+        unprotected_header: header.clone(),
+        additional_authenticated_data: shared.raw_aad.clone(),
+        key: key.clone(),
+    }
+}
+
+priv fn encrypt_single_jwe(
+    plaintext: [u8],
+    protected: Option<JweHeader>,
+    unprotected: Option<JweHeader>,
+    header: Option<JweHeader>,
+    aad: Option<[u8]>,
+    key: Key,
+    opts: EncryptOptions,
+) -> FlattenedJwe needs { JoseCrypto, std.sys.Random } fails { JoseError } {
+    if protected.is_none() && unprotected.is_none() && header.is_none() {
+        fail JoseError.new(.JweInvalid, "either protected, unprotected, or header must be provided")
+    }
+    if plaintext.len() > MAX_PLAINTEXT_BYTES {
+        fail JoseError.new(.JweInvalid, "JWE plaintext exceeds maximum allowed size")
+    }
+    validate_jwe_headers_disjoint(protected, unprotected, header)?
+    let jose_header: JweHeader = merge_jwe_headers(protected, unprotected, header)
+    let no_extra_crit: [str; 0] = []
+    validate_jwe_crit(protected, jose_header, unprotected, header, opts.crit.view_of(), no_extra_crit)?
+    let use_def: bool = validate_jwe_zip(jose_header, protected)?
+    let (alg, enc, kind, enc_spec): (str, str, JweAlgKind, JweEncSpec) =
+        resolve_encrypt_alg_and_enc(jose_header)?
+    validate_jwe_key(key, alg, enc, kind, enc_spec, true)?
+
+    let init_cek: Vec<u8> = choose_transport_cek(kind, enc_spec, opts.cek_override)?
+    defer std.crypto.Wipe.wipe_in_place(mut init_cek)
+    let (cek, enc_key_opt, params): (Vec<u8>, Option<Vec<u8>>, GeneratedKmParams) =
+        jwe_encrypt_km(alg, enc, kind, enc_spec, key, jose_header, init_cek.view_of())?
+    defer std.crypto.Wipe.wipe_in_place(mut cek)
+
+    let final_prot: Option<JweHeader> = if has_any_generated_km_params(params) {
+        let p: JweHeader = match protected {
+            .Some(existing) => existing.clone(),
+            .None => JweHeader.new(),
+        }
+        apply_generated_km_params(mut p, params)
+        .Some(p)
+    } else {
+        protected.clone()
+    }
+    validate_jwe_headers_disjoint(final_prot, unprotected, header)?
+
+    let prot_b64: Option<str> = match final_prot {
+        .Some(p) => {
+            let json_text: str = jwe_header_to_json(p)?
+            let json_bytes: Vec<u8> = std.bytes.of_str(json_text)
+            .Some(b64url_encode(json_bytes.view_of()))
+        },
+        .None => .None,
+    }
+    let prot_str: view str = match prot_b64 {
+        .Some(s) => s,
+        .None => "",
+    }
+    let encoded_aad: Option<str> = match aad {
+        .Some(a) => if a.len() > 0u64 { .Some(b64url_encode(a)) } else { .None },
+        .None => .None,
+    }
+    let aad_view: Option<view str> = match encoded_aad {
+        .Some(s) => .Some(s),
+        .None => .None,
+    }
+    let aad_input: std.bytes.Bytes = jwe_build_aad_bytes(prot_str, aad_view)?
+
+    let iv: Vec<u8> = choose_iv(enc_spec, opts.iv_override)?
+    let (ciphertext, tag): (Vec<u8>, Vec<u8>) = if use_def {
+        let compressed: Vec<u8> = deflate_raw(plaintext)?
+        defer std.crypto.Wipe.wipe_in_place(mut compressed)
+        jwe_content_encrypt(enc_spec, cek.view_of(), iv.view_of(), aad_input.view_of(), compressed.view_of())?
+    } else {
+        jwe_content_encrypt(enc_spec, cek.view_of(), iv.view_of(), aad_input.view_of(), plaintext)?
+    }
+
+    let ek_b64: Option<str> = match enc_key_opt {
+        .Some(ek) => if ek.len() > 0u64 { .Some(b64url_encode(ek.view_of())) } else { .None },
+        .None => .None,
+    }
+
+    FlattenedJwe {
+        protected: prot_b64,
+        unprotected: unprotected.clone(),
+        header: header.clone(),
+        encrypted_key: ek_b64,
+        iv: .Some(b64url_encode(iv.view_of())),
+        ciphertext: b64url_encode(ciphertext.view_of()),
+        tag: .Some(b64url_encode(tag.view_of())),
+        aad: encoded_aad,
+    }
+}
+
+/// Encrypts `plaintext` into a Compact JWE string (`<protected>.<ek>.<iv>.<ct>.<tag>`).
+pub fn compact_encrypt(
+    plaintext: [u8],
+    protected: JweHeader,
+    key: Key,
+    opts: EncryptOptions,
+) -> str needs { JoseCrypto, std.sys.Random } fails { JoseError } {
+    let flat: FlattenedJwe = encrypt_single_jwe(
+        plaintext,
+        .Some(protected.clone()),
+        .None,
+        .None,
+        .None,
+        key,
+        opts,
+    )?
+    let prot_b64: str = match flat.protected {
+        .Some(s) => s,
+        .None => fail JoseError.new(.JweInvalid, "Compact JWE requires a protected header"),
+    }
+    let ek_b64: str = match flat.encrypted_key { .Some(s) => s, .None => "" }
+    let iv_b64: str = match flat.iv { .Some(s) => s, .None => "" }
+    let tag_b64: str = match flat.tag { .Some(s) => s, .None => "" }
+    let token: str = "${prot_b64}.${ek_b64}.${iv_b64}.${flat.ciphertext}.${tag_b64}"
+    if token.len > MAX_TOKEN_BYTES {
+        fail JoseError.new(.JweInvalid, "JWE token exceeds maximum allowed size")
+    }
+    token
+}
+
+/// Decrypts a Compact JWE string offline (requires only `JoseCrypto`; no `Random`, `Clock`, or `JwksFetcher`).
+pub fn compact_decrypt(
+    jwe: str,
+    key: Key,
+    opts: DecryptOptions,
+) -> DecryptResult needs { JoseCrypto } fails { JoseError } {
+    let (d0, d1, d2, d3): (u64, u64, u64, u64) = jwe_split_compact(jwe)?
+    let prot_view: view str = jwe[0u64..d0]
+    let ek_view: view str = jwe[d0 + 1u64..d1]
+    let iv_view: view str = jwe[d1 + 1u64..d2]
+    let ct_view: view str = jwe[d2 + 1u64..d3]
+    let tag_view: view str = jwe[d3 + 1u64..jwe.len]
+
+    let ek_opt: Option<view str> = if ek_view.len == 0u64 { .None } else { .Some(ek_view) }
+    let iv_opt: Option<view str> = if iv_view.len == 0u64 { .None } else { .Some(iv_view) }
+    let tag_opt: Option<view str> = if tag_view.len == 0u64 { .None } else { .Some(tag_view) }
+
+    let shared: SharedDecodedJwe = decode_shared_jwe_parts(
+        .Some(prot_view),
+        ct_view,
+        iv_opt,
+        tag_opt,
+        .None,
+    )?
+    decrypt_with_shared(shared, .None, .None, ek_opt, key, opts)?
+}
+
+/// Encrypts `plaintext` into a Flattened JSON JWE (`FlattenedJwe`).
+pub fn flattened_encrypt(
+    plaintext: [u8],
+    protected: Option<JweHeader>,
+    unprotected: Option<JweHeader>,
+    header: Option<JweHeader>,
+    aad: Option<[u8]>,
+    key: Key,
+    opts: EncryptOptions,
+) -> FlattenedJwe needs { JoseCrypto, std.sys.Random } fails { JoseError } {
+    encrypt_single_jwe(plaintext, protected, unprotected, header, aad, key, opts)?
+}
+
+/// Decrypts a Flattened JSON JWE (`FlattenedJwe`) offline.
+pub fn flattened_decrypt(
+    jwe: FlattenedJwe,
+    key: Key,
+    opts: DecryptOptions,
+) -> DecryptResult needs { JoseCrypto } fails { JoseError } {
+    let prot_view: Option<view str> = match jwe.protected { .Some(s) => .Some(s), .None => .None }
+    let iv_view: Option<view str> = match jwe.iv { .Some(s) => .Some(s), .None => .None }
+    let tag_view: Option<view str> = match jwe.tag { .Some(s) => .Some(s), .None => .None }
+    let aad_view: Option<view str> = match jwe.aad { .Some(s) => .Some(s), .None => .None }
+    let ek_view: Option<view str> = match jwe.encrypted_key { .Some(s) => .Some(s), .None => .None }
+
+    let shared: SharedDecodedJwe = decode_shared_jwe_parts(
+        prot_view,
+        jwe.ciphertext,
+        iv_view,
+        tag_view,
+        aad_view,
+    )?
+    decrypt_with_shared(shared, jwe.unprotected, jwe.header, ek_view, key, opts)?
+}
+
+/// Encrypts `plaintext` for one or more recipients into a General JSON JWE (`GeneralJwe`).
+pub fn general_encrypt(
+    plaintext: [u8],
+    protected: Option<JweHeader>,
+    unprotected: Option<JweHeader>,
+    aad: Option<[u8]>,
+    recipients: [GeneralEncryptRecipient],
+    opts: EncryptOptions,
+) -> GeneralJwe needs { JoseCrypto, std.sys.Random } fails { JoseError } {
+    if recipients.len() == 0u64 {
+        fail JoseError.new(.JweInvalid, "at least one recipient must be added")
+    }
+    if recipients.len() > MAX_RECIPIENTS {
+        fail JoseError.new(.JweInvalid, "JWE exceeds maximum allowed recipient count")
+    }
+    if plaintext.len() > MAX_PLAINTEXT_BYTES {
+        fail JoseError.new(.JweInvalid, "JWE plaintext exceeds maximum allowed size")
+    }
+    let multiple: bool = recipients.len() > 1u64
+    let shared_enc: Option<str> = .None
+    let shared_enc_spec: Option<JweEncSpec> = .None
+    let shared_use_def: bool = false
+
+    let algs: Vec<str> = Vec.with_capacity<str>(recipients.len())
+    let kinds: Vec<JweAlgKind> = Vec.with_capacity<JweAlgKind>(recipients.len())
+    let jose_headers: Vec<JweHeader> = Vec.with_capacity<JweHeader>(recipients.len())
+
+    let i: u64 = 0u64
+    while i < recipients.len() {
+        let r: GeneralEncryptRecipient = recipients[i]
+        if protected.is_none() && unprotected.is_none() && r.header.is_none() {
+            fail JoseError.new(.JweInvalid, "either protected, unprotected, or header must be provided")
+        }
+        validate_jwe_headers_disjoint(protected, unprotected, r.header)?
+        let jh: JweHeader = merge_jwe_headers(protected, unprotected, r.header)
+        validate_jwe_crit(protected, jh, unprotected, r.header, opts.crit.view_of(), r.crit.view_of())?
+        let use_def: bool = validate_jwe_zip(jh, protected)?
+        let (alg, enc, kind, enc_spec): (str, str, JweAlgKind, JweEncSpec) =
+            resolve_encrypt_alg_and_enc(jh)?
+        if multiple && !kind.is_cek_transport() {
+            fail JoseError.new(.JweInvalid, "\"${alg}\" alg may only have a single recipient")
+        }
+        match shared_enc {
+            .None => {
+                shared_enc = .Some(enc.clone())
+                shared_enc_spec = .Some(enc_spec)
+                shared_use_def = use_def
+            },
+            .Some(prev) => if prev != enc {
+                fail JoseError.new(.JweInvalid, "JWE \"enc\" (Encryption Algorithm) Header Parameter must be the same for all recipients")
+            },
+        }
+        validate_jwe_key(r.key, alg, enc, kind, enc_spec, true)?
+        algs.push(alg)
+        kinds.push(kind)
+        jose_headers.push(jh)
+        i += 1u64
+    }
+
+    let enc_name: str = match shared_enc {
+        .Some(e) => e,
+        .None => fail JoseError.new(.JweInvalid, "missing JWE enc"),
+    }
+    let enc_spec: JweEncSpec = match shared_enc_spec {
+        .Some(s) => s,
+        .None => fail JoseError.new(.JweInvalid, "missing JWE enc"),
+    }
+
+    let base_cek: Vec<u8> = if multiple {
+        match opts.cek_override {
+            .Some(v) => {
+                if v.len() != enc_spec.cek_len {
+                    fail JoseError.new(.JweInvalid, "Invalid Content Encryption Key length")
+                }
+                v.clone()
+            },
+            .None => pure_random_bytes(enc_spec.cek_len)?,
+        }
+    } else {
+        choose_transport_cek(kinds[0u64], enc_spec, opts.cek_override)?
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut base_cek)
+
+    let effective_cek: Vec<u8> = Vec.new<u8>()
+    defer std.crypto.Wipe.wipe_in_place(mut effective_cek)
+    let out_recipients: Vec<GeneralJweRecipient> = Vec.with_capacity<GeneralJweRecipient>(recipients.len())
+    let final_prot: Option<JweHeader> = protected.clone()
+
+    i = 0u64
+    while i < recipients.len() {
+        let r: GeneralEncryptRecipient = recipients[i]
+        let (r_cek, ek_opt, params): (Vec<u8>, Option<Vec<u8>>, GeneratedKmParams) =
+            jwe_encrypt_km(algs[i], enc_name, kinds[i], enc_spec, r.key, jose_headers[i], base_cek.view_of())?
+        if i == 0u64 {
+            effective_cek = r_cek
+        } else {
+            std.crypto.Wipe.wipe_in_place(mut r_cek)
+        }
+        let r_hdr: Option<JweHeader> = r.header.clone()
+        if has_any_generated_km_params(params) {
+            if multiple {
+                let h: JweHeader = match r_hdr {
+                    .Some(existing) => existing,
+                    .None => JweHeader.new(),
+                }
+                apply_generated_km_params(mut h, params)
+                r_hdr = .Some(h)
+            } else {
+                let p: JweHeader = match final_prot {
+                    .Some(existing) => existing,
+                    .None => JweHeader.new(),
+                }
+                apply_generated_km_params(mut p, params)
+                final_prot = .Some(p)
+            }
+            validate_jwe_headers_disjoint(final_prot, unprotected, r_hdr)?
+        }
+        let ek_b64: Option<str> = match ek_opt {
+            .Some(ek) => if ek.len() > 0u64 { .Some(b64url_encode(ek.view_of())) } else { .None },
+            .None => .None,
+        }
+        out_recipients.push(GeneralJweRecipient {
+            header: r_hdr,
+            encrypted_key: ek_b64,
+        })
+        i += 1u64
+    }
+
+    let prot_b64: Option<str> = match final_prot {
+        .Some(p) => {
+            let json_text: str = jwe_header_to_json(p)?
+            let json_bytes: Vec<u8> = std.bytes.of_str(json_text)
+            .Some(b64url_encode(json_bytes.view_of()))
+        },
+        .None => .None,
+    }
+    let prot_str: view str = match prot_b64 { .Some(s) => s, .None => "" }
+    let encoded_aad: Option<str> = match aad {
+        .Some(a) => if a.len() > 0u64 { .Some(b64url_encode(a)) } else { .None },
+        .None => .None,
+    }
+    let aad_view: Option<view str> = match encoded_aad { .Some(s) => .Some(s), .None => .None }
+    let aad_input: std.bytes.Bytes = jwe_build_aad_bytes(prot_str, aad_view)?
+
+    let iv: Vec<u8> = choose_iv(enc_spec, opts.iv_override)?
+    let (ciphertext, tag): (Vec<u8>, Vec<u8>) = if shared_use_def {
+        let compressed: Vec<u8> = deflate_raw(plaintext)?
+        defer std.crypto.Wipe.wipe_in_place(mut compressed)
+        jwe_content_encrypt(enc_spec, effective_cek.view_of(), iv.view_of(), aad_input.view_of(), compressed.view_of())?
+    } else {
+        jwe_content_encrypt(enc_spec, effective_cek.view_of(), iv.view_of(), aad_input.view_of(), plaintext)?
+    }
+
+    GeneralJwe {
+        protected: prot_b64,
+        unprotected: unprotected.clone(),
+        iv: .Some(b64url_encode(iv.view_of())),
+        aad: encoded_aad,
+        ciphertext: b64url_encode(ciphertext.view_of()),
+        tag: .Some(b64url_encode(tag.view_of())),
+        recipients: out_recipients,
+    }
+}
+
+/// Decrypts a General JSON JWE (`GeneralJwe`) offline using the first matching recipient.
+pub fn general_decrypt(
+    jwe: GeneralJwe,
+    key: Key,
+    opts: DecryptOptions,
+) -> DecryptResult needs { JoseCrypto } fails { JoseError } {
+    if jwe.recipients.len() == 0u64 {
+        fail JoseError.new(.JweInvalid, "JWE Recipients has no members")
+    }
+    if jwe.recipients.len() > MAX_RECIPIENTS {
+        fail JoseError.new(.JweInvalid, "JWE exceeds maximum allowed recipient count")
+    }
+    let prot_view: Option<view str> = match jwe.protected { .Some(s) => .Some(s), .None => .None }
+    let iv_view: Option<view str> = match jwe.iv { .Some(s) => .Some(s), .None => .None }
+    let tag_view: Option<view str> = match jwe.tag { .Some(s) => .Some(s), .None => .None }
+    let aad_view: Option<view str> = match jwe.aad { .Some(s) => .Some(s), .None => .None }
+
+    let shared: SharedDecodedJwe = decode_shared_jwe_parts(
+        prot_view,
+        jwe.ciphertext,
+        iv_view,
+        tag_view,
+        aad_view,
+    )?
+
+    if jwe.recipients.len() > 1u64 {
+        let prot_alg: Option<str> = match shared.protected_header {
+            .Some(p) => p.alg.clone(),
+            .None => .None,
+        }
+        match prot_alg {
+            .Some(a) => match lookup_jwe_alg(a) {
+                .Some(k) => if !k.is_cek_transport() {
+                    fail JoseError.new(.JweInvalid, "\"${a}\" alg may only have a single recipient")
+                },
+                .None => (),
+            },
+            .None => {
+                let shared_alg: Option<str> = match jwe.unprotected {
+                    .Some(u) => u.alg.clone(),
+                    .None => .None,
+                }
+                let shared_forbidden: Option<str> = match shared_alg {
+                    .Some(a) => match lookup_jwe_alg(a) {
+                        .Some(k) => if !k.is_cek_transport() { .Some(a) } else { .None },
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+                let i: u64 = 0u64
+                while i < jwe.recipients.len() {
+                    let r: GeneralJweRecipient = jwe.recipients[i]
+                    match r.header {
+                        .Some(h) => match h.alg {
+                            .Some(a) => match lookup_jwe_alg(a) {
+                                .Some(k) => if !k.is_cek_transport() {
+                                    fail JoseError.new(.JweInvalid, "\"${a}\" alg may only have a single recipient")
+                                },
+                                .None => (),
+                            },
+                            .None => match shared_forbidden {
+                                .Some(a) => fail JoseError.new(.JweInvalid, "\"${a}\" alg may only have a single recipient"),
+                                .None => (),
+                            },
+                        },
+                        .None => match shared_forbidden {
+                            .Some(a) => fail JoseError.new(.JweInvalid, "\"${a}\" alg may only have a single recipient"),
+                            .None => (),
+                        },
+                    }
+                    i += 1u64
+                }
+            },
+        }
+    }
+
+    let i: u64 = 0u64
+    while i < jwe.recipients.len() {
+        let r: GeneralJweRecipient = jwe.recipients[i]
+        let ek_view: Option<view str> = match r.encrypted_key { .Some(s) => .Some(s), .None => .None }
+        let attempt: Result<DecryptResult, JoseError> = try decrypt_with_shared(
+            shared,
+            jwe.unprotected,
+            r.header,
+            ek_view,
+            key,
+            opts,
+        )
+        match attempt {
+            .Ok(res) => return res,
+            .Err(_) => (),
+        }
+        i += 1u64
+    }
+
+    fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed")
+}

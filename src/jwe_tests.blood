@@ -1,0 +1,689 @@
+namespace bloody_jose
+
+priv fn jt_decrypt_offline(
+    jwe: str,
+    key: Key,
+    opts: DecryptOptions,
+) -> DecryptResult needs { JoseCrypto } fails { JoseError } {
+    compact_decrypt(jwe, key, opts)?
+}
+
+priv fn jt_flattened_decrypt_offline(
+    jwe: FlattenedJwe,
+    key: Key,
+    opts: DecryptOptions,
+) -> DecryptResult needs { JoseCrypto } fails { JoseError } {
+    flattened_decrypt(jwe, key, opts)?
+}
+
+priv fn jt_general_decrypt_offline(
+    jwe: GeneralJwe,
+    key: Key,
+    opts: DecryptOptions,
+) -> DecryptResult needs { JoseCrypto } fails { JoseError } {
+    general_decrypt(jwe, key, opts)?
+}
+
+priv fn jt_jwe_hdr(alg: str, enc: str) -> JweHeader {
+    let h: JweHeader = JweHeader.new()
+    h.alg = .Some(alg.clone())
+    h.enc = .Some(enc.clone())
+    h
+}
+
+priv fn jt_assert_compact_decrypt_fails(
+    jwe: str,
+    key: Key,
+    opts: DecryptOptions,
+    expected_a: JoseErrorCode,
+    expected_b: JoseErrorCode,
+) needs { JoseCrypto } {
+    let failed: bool = try {
+        let _ = jt_decrypt_offline(jwe, key, opts)?
+        false
+    } catch {
+        e => {
+            assert e.code == expected_a || e.code == expected_b
+            true
+        },
+    }
+    assert failed
+}
+
+priv fn jt_assert_compact_encrypt_fails(
+    plain: [u8],
+    hdr: JweHeader,
+    key: Key,
+    opts: EncryptOptions,
+    expected_a: JoseErrorCode,
+    expected_b: JoseErrorCode,
+) needs { JoseCrypto, std.sys.Random } {
+    let failed: bool = try {
+        let _ = compact_encrypt(plain, hdr, key, opts)?
+        false
+    } catch {
+        e => {
+            assert e.code == expected_a || e.code == expected_b
+            true
+        },
+    }
+    assert failed
+}
+
+priv fn jt_assert_flattened_decrypt_fails(
+    jwe: FlattenedJwe,
+    key: Key,
+    opts: DecryptOptions,
+    expected_a: JoseErrorCode,
+    expected_b: JoseErrorCode,
+) needs { JoseCrypto } {
+    let failed: bool = try {
+        let _ = jt_flattened_decrypt_offline(jwe, key, opts)?
+        false
+    } catch {
+        e => {
+            assert e.code == expected_a || e.code == expected_b
+            true
+        },
+    }
+    assert failed
+}
+
+priv fn jt_assert_general_decrypt_fails(
+    jwe: GeneralJwe,
+    key: Key,
+    opts: DecryptOptions,
+    expected_a: JoseErrorCode,
+    expected_b: JoseErrorCode,
+) needs { JoseCrypto } {
+    let failed: bool = try {
+        let _ = jt_general_decrypt_offline(jwe, key, opts)?
+        false
+    } catch {
+        e => {
+            assert e.code == expected_a || e.code == expected_b
+            true
+        },
+    }
+    assert failed
+}
+
+priv fn jt_assert_general_encrypt_fails(
+    plain: [u8],
+    protected: Option<JweHeader>,
+    unprotected: Option<JweHeader>,
+    aad: Option<[u8]>,
+    recipients: [GeneralEncryptRecipient],
+    opts: EncryptOptions,
+    expected: JoseErrorCode,
+) needs { JoseCrypto, std.sys.Random } {
+    let failed: bool = try {
+        let _ = general_encrypt(plain, protected, unprotected, aad, recipients, opts)?
+        false
+    } catch {
+        e => {
+            assert e.code == expected
+            true
+        },
+    }
+    assert failed
+}
+
+priv fn jt_jwe_all_encs() -> Vec<str> {
+    let encs: Vec<str> = Vec.with_capacity<str>(6u64)
+    encs.push("A128CBC-HS256")
+    encs.push("A192CBC-HS384")
+    encs.push("A256CBC-HS512")
+    encs.push("A128GCM")
+    encs.push("A192GCM")
+    encs.push("A256GCM")
+    encs
+}
+
+priv fn jt_replace_compact_part(token: str, part_idx: u64, replacement: str) -> str {
+    let parts: Vec<str> = Vec.with_capacity<str>(5u64)
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < token.len {
+        if token.byte(i) == 0x2eu8 {
+            parts.push(token[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    parts.push(token[start..token.len].clone())
+    assert parts.len() == 5u64
+    parts[part_idx] = replacement.clone()
+    "${parts[0]}.${parts[1]}.${parts[2]}.${parts[3]}.${parts[4]}"
+}
+
+priv fn jt_get_compact_part(token: str, part_idx: u64) -> str {
+    let start: u64 = 0u64
+    let cur: u64 = 0u64
+    let i: u64 = 0u64
+    while i < token.len {
+        if token.byte(i) == 0x2eu8 {
+            if cur == part_idx {
+                return token[start..i].clone()
+            }
+            cur += 1u64
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    token[start..token.len].clone()
+}
+
+priv fn jt_flip_b64_byte(encoded: str) -> str fails { JoseError } {
+    let raw: Vec<u8> = b64url_decode(encoded)?
+    assert raw.len() > 0u64
+    raw[0u64] = raw[0u64] ^ 0x01u8
+    b64url_encode(raw.view_of())
+}
+
+priv fn jt_round_trip(
+    alg: str,
+    enc: str,
+    enc_key: Key,
+    dec_key: Key,
+    plain: [u8],
+    apu: Option<str>,
+    apv: Option<str>,
+    p2c: Option<u32>,
+) needs { JoseCrypto, std.sys.Random } fails { JoseError } {
+    let hdr: JweHeader = jt_jwe_hdr(alg, enc)
+    hdr.apu = apu.clone()
+    hdr.apv = apv.clone()
+    hdr.p2c = p2c
+    let token: str = compact_encrypt(plain, hdr, enc_key, EncryptOptions.default())?
+    let res: DecryptResult = jt_decrypt_offline(token, dec_key, DecryptOptions.default())?
+    assert res.plaintext.view_of() == plain
+    match res.protected_header {
+        .Some(ph) => {
+            assert ph.alg == .Some(alg.clone())
+            assert ph.enc == .Some(enc.clone())
+        },
+        .None => assert false,
+    }
+}
+
+test "jwe_compact_dir_kw_gcmkw_all_6_encs" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let plain: Vec<u8> = std.bytes.of_str("bloody-jose jwe symmetric matrix")
+        let encs: Vec<str> = jt_jwe_all_encs()
+        let kw128: Key = generate_secret("A128KW")?
+        let kw192: Key = generate_secret("A192KW")?
+        let kw256: Key = generate_secret("A256KW")?
+        let gcm128: Key = generate_secret("A128GCMKW")?
+        let gcm192: Key = generate_secret("A192GCMKW")?
+        let gcm256: Key = generate_secret("A256GCMKW")?
+
+        let i: u64 = 0u64
+        while i < encs.len() {
+            let enc: str = encs[i]
+            let dir_key: Key = generate_secret(enc)?
+            jt_round_trip("dir", enc, dir_key.clone(), dir_key, plain.view_of(), .None, .None, .None)?
+            jt_round_trip("A128KW", enc, kw128.clone(), kw128.clone(), plain.view_of(), .None, .None, .None)?
+            jt_round_trip("A192KW", enc, kw192.clone(), kw192.clone(), plain.view_of(), .None, .None, .None)?
+            jt_round_trip("A256KW", enc, kw256.clone(), kw256.clone(), plain.view_of(), .None, .None, .None)?
+            jt_round_trip("A128GCMKW", enc, gcm128.clone(), gcm128.clone(), plain.view_of(), .None, .None, .None)?
+            jt_round_trip("A192GCMKW", enc, gcm192.clone(), gcm192.clone(), plain.view_of(), .None, .None, .None)?
+            jt_round_trip("A256GCMKW", enc, gcm256.clone(), gcm256.clone(), plain.view_of(), .None, .None, .None)?
+            i += 1u64
+        }
+    }
+}
+
+test "jwe_compact_ecdh_all_curves_and_encs" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let plain: Vec<u8> = std.bytes.of_str("ecdh-es payload")
+        let encs: Vec<str> = jt_jwe_all_encs()
+        let apu: Option<str> = .Some(b64url_encode(std.bytes.of_str("Alice").view_of()))
+        let apv: Option<str> = .Some(b64url_encode(std.bytes.of_str("Bob").view_of()))
+
+        let curves: Vec<str> = Vec.with_capacity<str>(4u64)
+        curves.push("P-256")
+        curves.push("P-384")
+        curves.push("P-521")
+        curves.push("X25519")
+
+        let ecdh_algs: Vec<str> = Vec.with_capacity<str>(4u64)
+        ecdh_algs.push("ECDH-ES")
+        ecdh_algs.push("ECDH-ES+A128KW")
+        ecdh_algs.push("ECDH-ES+A192KW")
+        ecdh_algs.push("ECDH-ES+A256KW")
+
+        let tested: u64 = 0u64
+        let ci: u64 = 0u64
+        while ci < curves.len() {
+            let crv: str = curves[ci]
+            let kp: KeyPair = generate_key_pair(
+                "ECDH-ES",
+                GenerateKeyPairOptions { modulus_length: 2048u64, crv: .Some(crv.clone()) },
+            )?
+            let pub_k: Key = Key {
+                material: kp.public_key.material.clone(),
+                kid: .None,
+                alg: .None,
+                use_: .None,
+                key_ops: .None,
+                ext: .None,
+            }
+            let priv_k: Key = Key {
+                material: kp.private_key.material.clone(),
+                kid: .None,
+                alg: .None,
+                use_: .None,
+                key_ops: .None,
+                ext: .None,
+            }
+            let ai: u64 = 0u64
+            while ai < ecdh_algs.len() {
+                let alg: str = ecdh_algs[ai]
+                if ci == 0u64 || ci == 3u64 {
+                    let ei: u64 = 0u64
+                    while ei < encs.len() {
+                        jt_round_trip(alg, encs[ei], pub_k, priv_k, plain.view_of(), apu, apv, .None)?
+                        tested += 1u64
+                        ei += 1u64
+                    }
+                } else {
+                    jt_round_trip(alg, "A256GCM", pub_k, priv_k, plain.view_of(), apu, apv, .None)?
+                    jt_round_trip(alg, "A128CBC-HS256", pub_k, priv_k, plain.view_of(), apu, apv, .None)?
+                    tested += 2u64
+                }
+                ai += 1u64
+            }
+            ci += 1u64
+        }
+        assert tested == 64u64
+    }
+}
+
+test "jwe_compact_rsa_oaep_all_variants_and_encs" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let plain: Vec<u8> = std.bytes.of_str("rsa oaep payload")
+        let encs: Vec<str> = jt_jwe_all_encs()
+        let kp: KeyPair = generate_key_pair(
+            "RSA-OAEP-256",
+            GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None },
+        )?
+        let pub_k: Key = Key {
+            material: kp.public_key.material.clone(),
+            kid: .None,
+            alg: .None,
+            use_: .None,
+            key_ops: .None,
+            ext: .None,
+        }
+        let priv_k: Key = Key {
+            material: kp.private_key.material.clone(),
+            kid: .None,
+            alg: .None,
+            use_: .None,
+            key_ops: .None,
+            ext: .None,
+        }
+        let rsa_algs: Vec<str> = Vec.with_capacity<str>(4u64)
+        rsa_algs.push("RSA-OAEP")
+        rsa_algs.push("RSA-OAEP-256")
+        rsa_algs.push("RSA-OAEP-384")
+        rsa_algs.push("RSA-OAEP-512")
+
+        let ai: u64 = 0u64
+        while ai < rsa_algs.len() {
+            let ei: u64 = 0u64
+            while ei < encs.len() {
+                jt_round_trip(rsa_algs[ai], encs[ei], pub_k.clone(), priv_k.clone(), plain.view_of(), .None, .None, .None)?
+                ei += 1u64
+            }
+            ai += 1u64
+        }
+    }
+}
+
+test "jwe_compact_pbes2_all_variants_encs_and_bounds" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let plain: Vec<u8> = std.bytes.of_str("pbes2 payload")
+        let pw: Key = key_from_secret(std.bytes.of_str("correct horse battery staple").view_of())
+        let encs: Vec<str> = jt_jwe_all_encs()
+        let pbes_algs: Vec<str> = Vec.with_capacity<str>(3u64)
+        pbes_algs.push("PBES2-HS256+A128KW")
+        pbes_algs.push("PBES2-HS384+A192KW")
+        pbes_algs.push("PBES2-HS512+A256KW")
+
+        let ai: u64 = 0u64
+        while ai < pbes_algs.len() {
+            let ei: u64 = 0u64
+            while ei < encs.len() {
+                jt_round_trip(pbes_algs[ai], encs[ei], pw.clone(), pw.clone(), plain.view_of(), .None, .None, .Some(1000u32))?
+                ei += 1u64
+            }
+            ai += 1u64
+        }
+
+        // p2c below default min (1000) rejected.
+        let low_hdr: JweHeader = jt_jwe_hdr("PBES2-HS256+A128KW", "A128GCM")
+        low_hdr.p2c = .Some(999u32)
+        let low_tok: str = compact_encrypt(plain.view_of(), low_hdr, pw.clone(), EncryptOptions.default())?
+        jt_assert_compact_decrypt_fails(low_tok, pw.clone(), DecryptOptions.default(), .JweInvalid, .NotSupported)
+
+        // p2c above default max (10000) rejected.
+        let high_hdr: JweHeader = jt_jwe_hdr("PBES2-HS256+A128KW", "A128GCM")
+        high_hdr.p2c = .Some(10_001u32)
+        let high_tok: str = compact_encrypt(plain.view_of(), high_hdr, pw.clone(), EncryptOptions.default())?
+        jt_assert_compact_decrypt_fails(high_tok, pw.clone(), DecryptOptions.default(), .JweInvalid, .NotSupported)
+
+        // Custom bounds allow p2c = 999 when min_pbes2_count = 500.
+        let custom_opts: DecryptOptions = DecryptOptions.default()
+        custom_opts.min_pbes2_count = 500u32
+        let ok_res: DecryptResult = jt_decrypt_offline(low_tok, pw.clone(), custom_opts)?
+        assert ok_res.plaintext.view_of() == plain.view_of()
+
+        // Short p2s (< 8 bytes) rejected on encrypt and decrypt.
+        let short_p2s: JweHeader = jt_jwe_hdr("PBES2-HS256+A128KW", "A128GCM")
+        short_p2s.p2s = .Some(b64url_encode(std.bytes.of_str("1234567").view_of()))
+        short_p2s.p2c = .Some(1000u32)
+        jt_assert_compact_encrypt_fails(plain.view_of(), short_p2s, pw.clone(), EncryptOptions.default(), .JweInvalid, .JweInvalid)
+
+        // Non-integer p2c in header JSON rejected.
+        let bad_p2c_json: str = "{\"alg\":\"PBES2-HS256+A128KW\",\"enc\":\"A128GCM\",\"p2c\":1000.5,\"p2s\":\"MDEyMzQ1Njc4OWFiY2RlZg\"}"
+        let bad_p2c_b64: str = b64url_encode(std.bytes.of_str(bad_p2c_json).view_of())
+        jt_assert_compact_decrypt_fails("${bad_p2c_b64}.AAAA.BBBB.CCCC.DDDD", pw.clone(), DecryptOptions.default(), .JweInvalid, .JweInvalid)
+    }
+}
+
+test "jwe_zip_def_and_limits" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let key: Key = generate_secret("A256GCM")?
+        let big_plain: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+        let i: u64 = 0u64
+        while i < 4096u64 {
+            big_plain.push(0x41u8)
+            i += 1u64
+        }
+        let hdr: JweHeader = jt_jwe_hdr("dir", "A256GCM")
+        hdr.zip = .Some("DEF")
+        let tok: str = compact_encrypt(big_plain.view_of(), hdr, key.clone(), EncryptOptions.default())?
+        let res: DecryptResult = jt_decrypt_offline(tok, key.clone(), DecryptOptions.default())?
+        assert res.plaintext.view_of() == big_plain.view_of()
+
+        // Zip bomb cap enforced via max_inflated_bytes.
+        let small_cap: DecryptOptions = DecryptOptions.default()
+        small_cap.max_inflated_bytes = 1024u64
+        jt_assert_compact_decrypt_fails(tok, key.clone(), small_cap, .JweInvalid, .JweInvalid)
+
+        // max_inflated_bytes == 0 disables zip.
+        let no_zip: DecryptOptions = DecryptOptions.default()
+        no_zip.max_inflated_bytes = 0u64
+        jt_assert_compact_decrypt_fails(tok, key.clone(), no_zip, .NotSupported, .NotSupported)
+
+        // Empty compressed payload round-trip.
+        let empty: [u8; 0] = []
+        let hdr_empty: JweHeader = jt_jwe_hdr("dir", "A256GCM")
+        hdr_empty.zip = .Some("DEF")
+        let tok_empty: str = compact_encrypt(empty, hdr_empty, key.clone(), EncryptOptions.default())?
+        let res_empty: DecryptResult = jt_decrypt_offline(tok_empty, key.clone(), DecryptOptions.default())?
+        assert res_empty.plaintext.len() == 0u64
+
+        // zip in unprotected header must be rejected.
+        let prot: JweHeader = jt_jwe_hdr("dir", "A256GCM")
+        let unprot: JweHeader = JweHeader.new()
+        unprot.zip = .Some("DEF")
+        let bad_flat: FlattenedJwe = FlattenedJwe {
+            protected: .Some(b64url_encode(std.bytes.of_str(jwe_header_to_json(prot)?).view_of())),
+            unprotected: .Some(unprot),
+            header: .None,
+            encrypted_key: .None,
+            iv: .Some(jt_get_compact_part(tok_empty, 2u64)),
+            ciphertext: jt_get_compact_part(tok_empty, 3u64),
+            tag: .Some(jt_get_compact_part(tok_empty, 4u64)),
+            aad: .None,
+        }
+        jt_assert_flattened_decrypt_fails(bad_flat, key.clone(), DecryptOptions.default(), .JweInvalid, .JweInvalid)
+
+        // Unsupported zip value rejected.
+        let gz_hdr: JweHeader = jt_jwe_hdr("dir", "A256GCM")
+        gz_hdr.zip = .Some("GZ")
+        jt_assert_compact_encrypt_fails(empty, gz_hdr, key, EncryptOptions.default(), .NotSupported, .NotSupported)
+    }
+}
+
+test "jwe_flattened_aad_and_general_multi_recipient" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let plain: Vec<u8> = std.bytes.of_str("multi-recipient secret")
+        let aad: Vec<u8> = std.bytes.of_str("context-bound-aad")
+
+        // Flattened with protected + shared unprotected + per-recipient header + aad.
+        let kw_key: Key = generate_secret("A256KW")?
+        let prot: JweHeader = jt_jwe_hdr("A256KW", "A256CBC-HS512")
+        let shared: JweHeader = JweHeader.new()
+        shared.cty = .Some("application/octet-stream")
+        let recip_hdr: JweHeader = JweHeader.new()
+        recip_hdr.kid = .Some("r1")
+
+        let flat: FlattenedJwe = flattened_encrypt(
+            plain.view_of(),
+            .Some(prot),
+            .Some(shared),
+            .Some(recip_hdr),
+            .Some(aad.view_of()),
+            kw_key.clone(),
+            EncryptOptions.default(),
+        )?
+        let flat_res: DecryptResult = jt_flattened_decrypt_offline(flat, kw_key.clone(), DecryptOptions.default())?
+        assert flat_res.plaintext.view_of() == plain.view_of()
+        assert flat_res.additional_authenticated_data == .Some(aad.clone())
+
+        // Tampered aad must fail decryption.
+        let bad_aad_flat: FlattenedJwe = flat
+        bad_aad_flat.aad = .Some(b64url_encode(std.bytes.of_str("tampered-aad").view_of()))
+        jt_assert_flattened_decrypt_fails(bad_aad_flat, kw_key.clone(), DecryptOptions.default(), .JweDecryptionFailed, .JweDecryptionFailed)
+
+        // General multi-recipient: RSA-OAEP-256 + A256KW + ECDH-ES+A256KW.
+        let rsa_kp: KeyPair = generate_key_pair("RSA-OAEP-256", GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None })?
+        let ecdh_kp: KeyPair = generate_key_pair("ECDH-ES+A256KW", GenerateKeyPairOptions { modulus_length: 2048u64, crv: .Some("P-256") })?
+
+        let r1_hdr: JweHeader = JweHeader.new()
+        r1_hdr.alg = .Some("RSA-OAEP-256")
+        r1_hdr.kid = .Some("rsa-1")
+        let r2_hdr: JweHeader = JweHeader.new()
+        r2_hdr.alg = .Some("A256KW")
+        r2_hdr.kid = .Some("kw-2")
+        let r3_hdr: JweHeader = JweHeader.new()
+        r3_hdr.alg = .Some("ECDH-ES+A256KW")
+        r3_hdr.kid = .Some("ecdh-3")
+
+        let recips: Vec<GeneralEncryptRecipient> = Vec.with_capacity<GeneralEncryptRecipient>(3u64)
+        recips.push(GeneralEncryptRecipient { header: .Some(r1_hdr), key: rsa_kp.public_key.clone(), crit: Vec.new<str>() })
+        recips.push(GeneralEncryptRecipient { header: .Some(r2_hdr), key: kw_key.clone(), crit: Vec.new<str>() })
+        recips.push(GeneralEncryptRecipient { header: .Some(r3_hdr), key: ecdh_kp.public_key.clone(), crit: Vec.new<str>() })
+
+        let g_prot: JweHeader = JweHeader.new()
+        g_prot.enc = .Some("A256GCM")
+
+        let gen: GeneralJwe = general_encrypt(
+            plain.view_of(),
+            .Some(g_prot.clone()),
+            .None,
+            .Some(aad.view_of()),
+            recips.view_of(),
+            EncryptOptions.default(),
+        )?
+        assert gen.recipients.len() == 3u64
+
+        let d1: DecryptResult = jt_general_decrypt_offline(gen, rsa_kp.private_key, DecryptOptions.default())?
+        let d2: DecryptResult = jt_general_decrypt_offline(gen, kw_key, DecryptOptions.default())?
+        let d3: DecryptResult = jt_general_decrypt_offline(gen, ecdh_kp.private_key, DecryptOptions.default())?
+        assert d1.plaintext.view_of() == plain.view_of()
+        assert d2.plaintext.view_of() == plain.view_of()
+        assert d3.plaintext.view_of() == plain.view_of()
+        assert d1.additional_authenticated_data == .Some(aad.clone())
+
+        let wrong_kw: Key = generate_secret("A256KW")?
+        jt_assert_general_decrypt_fails(gen, wrong_kw, DecryptOptions.default(), .JweDecryptionFailed, .JweDecryptionFailed)
+
+        // Multi-recipient dir and ECDH-ES rejected on encrypt and decrypt.
+        let dir_k: Key = generate_secret("A256GCM")?
+        let dir_r1: JweHeader = JweHeader.new()
+        dir_r1.alg = .Some("dir")
+        let dir_r2: JweHeader = JweHeader.new()
+        dir_r2.alg = .Some("A256KW")
+        let bad_recips: Vec<GeneralEncryptRecipient> = Vec.with_capacity<GeneralEncryptRecipient>(2u64)
+        bad_recips.push(GeneralEncryptRecipient { header: .Some(dir_r1.clone()), key: dir_k.clone(), crit: Vec.new<str>() })
+        bad_recips.push(GeneralEncryptRecipient { header: .Some(dir_r2.clone()), key: generate_secret("A256KW")?, crit: Vec.new<str>() })
+        jt_assert_general_encrypt_fails(plain.view_of(), .Some(g_prot.clone()), .None, .None, bad_recips.view_of(), EncryptOptions.default(), .JweInvalid)
+
+        let ecdh_r1: JweHeader = JweHeader.new()
+        ecdh_r1.alg = .Some("ECDH-ES")
+        let ecdh_recips: Vec<GeneralEncryptRecipient> = Vec.with_capacity<GeneralEncryptRecipient>(2u64)
+        ecdh_recips.push(GeneralEncryptRecipient { header: .Some(ecdh_r1), key: ecdh_kp.public_key.clone(), crit: Vec.new<str>() })
+        ecdh_recips.push(GeneralEncryptRecipient { header: .Some(dir_r2), key: generate_secret("A256KW")?, crit: Vec.new<str>() })
+        jt_assert_general_encrypt_fails(plain.view_of(), .Some(g_prot), .None, .None, ecdh_recips.view_of(), EncryptOptions.default(), .JweInvalid)
+
+        let forged_gen: GeneralJwe = gen
+        forged_gen.recipients[0u64].header = .Some(dir_r1)
+        jt_assert_general_decrypt_fails(forged_gen, dir_k, DecryptOptions.default(), .JweInvalid, .JweInvalid)
+    }
+}
+
+test "jwe_security_disjoint_crit_allowlists_and_negative_cases" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let plain: Vec<u8> = std.bytes.of_str("secret")
+        let dir_key: Key = generate_secret("A256GCM")?
+        let hdr: JweHeader = jt_jwe_hdr("dir", "A256GCM")
+        let tok: str = compact_encrypt(plain.view_of(), hdr, dir_key.clone(), EncryptOptions.default())?
+
+        // Non-empty encrypted_key for dir rejected.
+        let with_ek: str = jt_replace_compact_part(tok, 1u64, "AAAA")
+        jt_assert_compact_decrypt_fails(with_ek, dir_key.clone(), DecryptOptions.default(), .JweInvalid, .JweInvalid)
+
+        // Algorithm allowlists.
+        let bad_km: DecryptOptions = DecryptOptions.default()
+        let allowed_km: Vec<str> = Vec.new<str>()
+        allowed_km.push("A256KW")
+        bad_km.key_management_algorithms = .Some(allowed_km)
+        jt_assert_compact_decrypt_fails(tok, dir_key.clone(), bad_km, .AlgNotAllowed, .AlgNotAllowed)
+
+        let bad_enc: DecryptOptions = DecryptOptions.default()
+        let allowed_enc: Vec<str> = Vec.new<str>()
+        allowed_enc.push("A128GCM")
+        bad_enc.content_encryption_algorithms = .Some(allowed_enc)
+        jt_assert_compact_decrypt_fails(tok, dir_key.clone(), bad_enc, .AlgNotAllowed, .AlgNotAllowed)
+
+        // Tampered iv, ciphertext, tag fail with JweDecryptionFailed.
+        let bad_iv: str = jt_replace_compact_part(tok, 2u64, jt_flip_b64_byte(jt_get_compact_part(tok, 2u64))?)
+        let bad_ct: str = jt_replace_compact_part(tok, 3u64, jt_flip_b64_byte(jt_get_compact_part(tok, 3u64))?)
+        let bad_tag: str = jt_replace_compact_part(tok, 4u64, jt_flip_b64_byte(jt_get_compact_part(tok, 4u64))?)
+        jt_assert_compact_decrypt_fails(bad_iv, dir_key.clone(), DecryptOptions.default(), .JweDecryptionFailed, .JweDecryptionFailed)
+        jt_assert_compact_decrypt_fails(bad_ct, dir_key.clone(), DecryptOptions.default(), .JweDecryptionFailed, .JweDecryptionFailed)
+        jt_assert_compact_decrypt_fails(bad_tag, dir_key.clone(), DecryptOptions.default(), .JweDecryptionFailed, .JweDecryptionFailed)
+
+        // Wrong segment count rejected.
+        jt_assert_compact_decrypt_fails("a.b.c.d", dir_key.clone(), DecryptOptions.default(), .JweInvalid, .JweInvalid)
+        jt_assert_compact_decrypt_fails("a.b.c.d.e.f", dir_key.clone(), DecryptOptions.default(), .JweInvalid, .JweInvalid)
+
+        // Duplicate JSON keys rejected.
+        let dup_hdr: str = b64url_encode(std.bytes.of_str("{\"alg\":\"dir\",\"alg\":\"A256KW\",\"enc\":\"A256GCM\"}").view_of())
+        jt_assert_compact_decrypt_fails("${dup_hdr}..AAAA.BBBB.CCCC", dir_key.clone(), DecryptOptions.default(), .JweInvalid, .JweInvalid)
+
+        // crit extension: unrecognized fails NotSupported; recognized succeeds.
+        let crit_hdr: JweHeader = jt_jwe_hdr("dir", "A256GCM")
+        let crit_list: Vec<str> = Vec.new<str>()
+        crit_list.push("x-ext")
+        crit_hdr.crit = .Some(crit_list.clone())
+        crit_hdr.extra.insert_str_view("x-ext", .Str { value: "v1" })
+        let enc_opts: EncryptOptions = EncryptOptions.default()
+        enc_opts.crit = crit_list.clone()
+        let crit_tok: str = compact_encrypt(plain.view_of(), crit_hdr, dir_key.clone(), enc_opts)?
+        jt_assert_compact_decrypt_fails(crit_tok, dir_key.clone(), DecryptOptions.default(), .NotSupported, .NotSupported)
+        let dec_opts: DecryptOptions = DecryptOptions.default()
+        dec_opts.crit = crit_list
+        let crit_res: DecryptResult = jt_decrypt_offline(crit_tok, dir_key.clone(), dec_opts)?
+        assert crit_res.plaintext.view_of() == plain.view_of()
+
+        // Disjoint headers across protected, shared unprotected, and per-recipient header.
+        let p_hdr: JweHeader = jt_jwe_hdr("dir", "A256GCM")
+        p_hdr.kid = .Some("k1")
+        let u_hdr: JweHeader = JweHeader.new()
+        u_hdr.kid = .Some("k2")
+        let failed_disjoint: bool = try {
+            let _ = flattened_encrypt(plain.view_of(), .Some(p_hdr), .Some(u_hdr), .None, .None, dir_key.clone(), EncryptOptions.default())?
+            false
+        } catch {
+            e => {
+                assert e.code == .JweInvalid
+                true
+            },
+        }
+        assert failed_disjoint
+
+        // ECDH-ES non-empty encrypted_key, equal apu/apv, and epk with private 'd' rejected.
+        let ecdh_kp: KeyPair = generate_key_pair("ECDH-ES", GenerateKeyPairOptions { modulus_length: 2048u64, crv: .Some("P-256") })?
+        let ecdh_hdr: JweHeader = jt_jwe_hdr("ECDH-ES", "A256GCM")
+        let ecdh_tok: str = compact_encrypt(plain.view_of(), ecdh_hdr, ecdh_kp.public_key.clone(), EncryptOptions.default())?
+        jt_assert_compact_decrypt_fails(jt_replace_compact_part(ecdh_tok, 1u64, "AAAA"), ecdh_kp.private_key.clone(), DecryptOptions.default(), .JweInvalid, .JweInvalid)
+
+        let dup_party: JweHeader = jt_jwe_hdr("ECDH-ES", "A256GCM")
+        dup_party.apu = .Some("AAAA")
+        dup_party.apv = .Some("AAAA")
+        jt_assert_compact_encrypt_fails(plain.view_of(), dup_party, ecdh_kp.public_key.clone(), EncryptOptions.default(), .JweInvalid, .JweInvalid)
+
+        let priv_epk_json: str = "{\"alg\":\"ECDH-ES\",\"enc\":\"A256GCM\",\"epk\":${export_jwk(ecdh_kp.private_key)?}}"
+        let priv_epk_b64: str = b64url_encode(std.bytes.of_str(priv_epk_json).view_of())
+        jt_assert_compact_decrypt_fails("${priv_epk_b64}..AAAAAAAAAAAAAAAA.BBBB.CCCCCCCCCCCCCCCCCCCCCC", ecdh_kp.private_key.clone(), DecryptOptions.default(), .JweInvalid, .JweInvalid)
+
+        // Key metadata enforcement: use: "sig" rejected.
+        let sig_key: Key = dir_key.clone()
+        sig_key.use_ = .Some("sig")
+        jt_assert_compact_decrypt_fails(tok, sig_key, DecryptOptions.default(), .JweInvalid, .JweInvalid)
+
+        // Oversized token rejected upfront.
+        let big_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_TOKEN_BYTES + 1u64)
+        let bi: u64 = 0u64
+        while bi < MAX_TOKEN_BYTES + 1u64 {
+            big_buf.push_byte(0x61u8)
+            bi += 1u64
+        }
+        let big: str = match try std.bytes.Bytes.into_str(big_buf) {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                ""
+            },
+        }
+        jt_assert_compact_decrypt_fails(big, dir_key.clone(), DecryptOptions.default(), .JweInvalid, .JweInvalid)
+
+        // cek_override & iv_override honored on transport alg, rejected on dir.
+        let kw_k: Key = generate_secret("A128KW")?
+        let e_ovr: EncryptOptions = EncryptOptions.default()
+        let custom_cek: Vec<u8> = Vec.with_capacity<u8>(16u64)
+        let custom_iv: Vec<u8> = Vec.with_capacity<u8>(12u64)
+        let k: u64 = 0u64
+        while k < 16u64 {
+            custom_cek.push(0x42u8)
+            k += 1u64
+        }
+        k = 0u64
+        while k < 12u64 {
+            custom_iv.push(0x24u8)
+            k += 1u64
+        }
+        e_ovr.cek_override = .Some(custom_cek)
+        e_ovr.iv_override = .Some(custom_iv.clone())
+        let ovr_tok: str = compact_encrypt(plain.view_of(), jt_jwe_hdr("A128KW", "A128GCM"), kw_k.clone(), e_ovr)?
+        assert jt_get_compact_part(ovr_tok, 2u64) == b64url_encode(custom_iv.view_of())
+        let ovr_res: DecryptResult = jt_decrypt_offline(ovr_tok, kw_k, DecryptOptions.default())?
+        assert ovr_res.plaintext.view_of() == plain.view_of()
+
+        let bad_dir_ovr: EncryptOptions = EncryptOptions.default()
+        let dummy_cek: Vec<u8> = Vec.with_capacity<u8>(32u64)
+        k = 0u64
+        while k < 32u64 {
+            dummy_cek.push(1u8)
+            k += 1u64
+        }
+        bad_dir_ovr.cek_override = .Some(dummy_cek)
+        jt_assert_compact_encrypt_fails(plain.view_of(), jt_jwe_hdr("dir", "A256GCM"), dir_key, bad_dir_ovr, .JweInvalid, .JweInvalid)
+    }
+}

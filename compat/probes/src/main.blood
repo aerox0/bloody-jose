@@ -111,6 +111,49 @@ priv struct JwsGeneralSignResult {
     signatures: Vec<JwsGeneralSigResult>,
 }
 
+@derive(std.Json)
+priv struct JweCompactEncryptResult {
+    jwe: str,
+}
+
+@derive(std.Json)
+priv struct JweDecryptResultPayload {
+    plaintextB64: str,
+    protectedHeaderJson: Option<str>,
+    sharedUnprotectedHeaderJson: Option<str>,
+    unprotectedHeaderJson: Option<str>,
+    aadB64: Option<str>,
+}
+
+@derive(std.Json)
+priv struct JweFlattenedResult {
+    protected: Option<str>,
+    unprotectedHeaderJson: Option<str>,
+    headerJson: Option<str>,
+    encryptedKey: Option<str>,
+    iv: Option<str>,
+    ciphertext: str,
+    tag: Option<str>,
+    aad: Option<str>,
+}
+
+@derive(std.Json)
+priv struct JweGeneralRecipientResult {
+    headerJson: Option<str>,
+    encryptedKey: Option<str>,
+}
+
+@derive(std.Json)
+priv struct JweGeneralEncryptResult {
+    protected: Option<str>,
+    unprotectedHeaderJson: Option<str>,
+    iv: Option<str>,
+    aad: Option<str>,
+    ciphertext: str,
+    tag: Option<str>,
+    recipients: Vec<JweGeneralRecipientResult>,
+}
+
 priv fn opt_bool(c: std.json.Cursor, key: str) -> Option<bool> fails { bloody_jose.JoseError } {
     try {
         c.opt_bool(key)?
@@ -559,6 +602,311 @@ priv fn op_jwk_thumbprint_uri(params: std.json.Cursor) -> str fails { bloody_jos
     std.json.encode(ThumbprintUriResult { uri: uri })
 }
 
+priv fn encode_opt_jwe_header(
+    hdr: Option<bloody_jose.JweHeader>,
+) -> Option<str> fails { bloody_jose.JoseError } {
+    match hdr {
+        .Some(h) => .Some(bloody_jose.jwe_header_to_json(h)?),
+        .None => .None,
+    }
+}
+
+priv fn parse_opt_jwe_header(
+    c: std.json.Cursor,
+    key: str,
+) -> Option<bloody_jose.JweHeader> fails { bloody_jose.JoseError } {
+    match opt_str(c, key)? {
+        .Some(s) => .Some(bloody_jose.jwe_header_from_json(s)?),
+        .None => .None,
+    }
+}
+
+priv fn parse_jwe_encrypt_opts(
+    c: std.json.Cursor,
+) -> bloody_jose.EncryptOptions fails { bloody_jose.JoseError } {
+    let crit: Vec<str> = match opt_str_vec(c, "crit")? {
+        .Some(v) => v,
+        .None => Vec.new<str>(),
+    }
+    let cek_override: Option<Vec<u8>> = match opt_str(c, "cekOverrideB64")? {
+        .Some(s) => .Some(bloody_jose.b64url_decode(s)?),
+        .None => .None,
+    }
+    let iv_override: Option<Vec<u8>> = match opt_str(c, "ivOverrideB64")? {
+        .Some(s) => .Some(bloody_jose.b64url_decode(s)?),
+        .None => .None,
+    }
+    bloody_jose.EncryptOptions {
+        crit: crit,
+        cek_override: cek_override,
+        iv_override: iv_override,
+    }
+}
+
+priv fn parse_jwe_decrypt_opts(
+    c: std.json.Cursor,
+) -> bloody_jose.DecryptOptions fails { bloody_jose.JoseError } {
+    let opts: bloody_jose.DecryptOptions = bloody_jose.DecryptOptions.default()
+    opts.key_management_algorithms = opt_str_vec(c, "keyManagementAlgorithms")?
+    opts.content_encryption_algorithms = opt_str_vec(c, "contentEncryptionAlgorithms")?
+    match opt_str_vec(c, "crit")? {
+        .Some(v) => opts.crit = v,
+        .None => (),
+    }
+    match opt_u64(c, "minPbes2Count")? {
+        .Some(n) => {
+            if n > 0xffff_ffffu64 {
+                fail bloody_jose.JoseError.new(.JweInvalid, "minPbes2Count exceeds u32")
+            }
+            opts.min_pbes2_count = n.to_u32()
+        },
+        .None => (),
+    }
+    match opt_u64(c, "maxPbes2Count")? {
+        .Some(n) => {
+            if n > 0xffff_ffffu64 {
+                fail bloody_jose.JoseError.new(.JweInvalid, "maxPbes2Count exceeds u32")
+            }
+            opts.max_pbes2_count = n.to_u32()
+        },
+        .None => (),
+    }
+    match opt_u64(c, "maxInflatedBytes")? {
+        .Some(n) => opts.max_inflated_bytes = n,
+        .None => (),
+    }
+    opts
+}
+
+priv fn encode_jwe_decrypt_result(
+    res: bloody_jose.DecryptResult,
+) -> str fails { bloody_jose.JoseError } {
+    let aad_b64: Option<str> = match res.additional_authenticated_data {
+        .Some(bytes) => .Some(bloody_jose.b64url_encode(bytes.view_of())),
+        .None => .None,
+    }
+    std.json.encode(JweDecryptResultPayload {
+        plaintextB64: bloody_jose.b64url_encode(res.plaintext.view_of()),
+        protectedHeaderJson: encode_opt_jwe_header(res.protected_header)?,
+        sharedUnprotectedHeaderJson: encode_opt_jwe_header(res.shared_unprotected_header)?,
+        unprotectedHeaderJson: encode_opt_jwe_header(res.unprotected_header)?,
+        aadB64: aad_b64,
+    })
+}
+
+priv fn op_jwe_compact_encrypt(
+    params: std.json.Cursor,
+) -> str needs { bloody_jose.JoseCrypto, std.sys.Random } fails { bloody_jose.JoseError } {
+    let plaintext: Vec<u8> = bloody_jose.b64url_decode(req_str(params, "plaintextB64")?)?
+    let protected: bloody_jose.JweHeader = bloody_jose.jwe_header_from_json(
+        req_str(params, "protectedHeaderJson")?,
+    )?
+    let key: bloody_jose.Key = bloody_jose.import_jwk(
+        req_str(params, "keyJwk")?,
+        opt_str(params, "keyAlg")?,
+    )?
+    let opts: bloody_jose.EncryptOptions = parse_jwe_encrypt_opts(params)?
+    let jwe: str = bloody_jose.compact_encrypt(plaintext.view_of(), protected, key, opts)?
+    std.json.encode(JweCompactEncryptResult { jwe: jwe })
+}
+
+priv fn op_jwe_compact_decrypt(
+    params: std.json.Cursor,
+) -> str needs { bloody_jose.JoseCrypto } fails { bloody_jose.JoseError } {
+    let jwe: str = req_str(params, "jwe")?
+    let key: bloody_jose.Key = bloody_jose.import_jwk(
+        req_str(params, "keyJwk")?,
+        opt_str(params, "keyAlg")?,
+    )?
+    let opts: bloody_jose.DecryptOptions = parse_jwe_decrypt_opts(params)?
+    let res: bloody_jose.DecryptResult = bloody_jose.compact_decrypt(jwe, key, opts)?
+    encode_jwe_decrypt_result(res)?
+}
+
+priv fn op_jwe_flattened_encrypt(
+    params: std.json.Cursor,
+) -> str needs { bloody_jose.JoseCrypto, std.sys.Random } fails { bloody_jose.JoseError } {
+    let plaintext: Vec<u8> = bloody_jose.b64url_decode(req_str(params, "plaintextB64")?)?
+    let protected: Option<bloody_jose.JweHeader> = parse_opt_jwe_header(params, "protectedHeaderJson")?
+    let unprotected: Option<bloody_jose.JweHeader> = parse_opt_jwe_header(params, "sharedUnprotectedHeaderJson")?
+    let header: Option<bloody_jose.JweHeader> = parse_opt_jwe_header(params, "unprotectedHeaderJson")?
+    let has_aad: bool = false
+    let aad_bytes: Vec<u8> = match opt_str(params, "aadB64")? {
+        .Some(s) => {
+            has_aad = true
+            bloody_jose.b64url_decode(s)?
+        },
+        .None => Vec.new<u8>(),
+    }
+    let aad_slice: Option<[u8]> = if has_aad { .Some(aad_bytes.view_of()) } else { .None }
+    let key: bloody_jose.Key = bloody_jose.import_jwk(
+        req_str(params, "keyJwk")?,
+        opt_str(params, "keyAlg")?,
+    )?
+    let opts: bloody_jose.EncryptOptions = parse_jwe_encrypt_opts(params)?
+    let flat: bloody_jose.FlattenedJwe = bloody_jose.flattened_encrypt(
+        plaintext.view_of(),
+        protected,
+        unprotected,
+        header,
+        aad_slice,
+        key,
+        opts,
+    )?
+    std.json.encode(JweFlattenedResult {
+        protected: flat.protected,
+        unprotectedHeaderJson: encode_opt_jwe_header(flat.unprotected)?,
+        headerJson: encode_opt_jwe_header(flat.header)?,
+        encryptedKey: flat.encrypted_key,
+        iv: flat.iv,
+        ciphertext: flat.ciphertext,
+        tag: flat.tag,
+        aad: flat.aad,
+    })
+}
+
+priv fn op_jwe_flattened_decrypt(
+    params: std.json.Cursor,
+) -> str needs { bloody_jose.JoseCrypto } fails { bloody_jose.JoseError } {
+    let flat: bloody_jose.FlattenedJwe = bloody_jose.FlattenedJwe {
+        protected: opt_str(params, "protected")?,
+        unprotected: parse_opt_jwe_header(params, "unprotectedHeaderJson")?,
+        header: parse_opt_jwe_header(params, "headerJson")?,
+        encrypted_key: opt_str(params, "encryptedKey")?,
+        iv: opt_str(params, "iv")?,
+        ciphertext: req_str(params, "ciphertext")?,
+        tag: opt_str(params, "tag")?,
+        aad: opt_str(params, "aad")?,
+    }
+    let key: bloody_jose.Key = bloody_jose.import_jwk(
+        req_str(params, "keyJwk")?,
+        opt_str(params, "keyAlg")?,
+    )?
+    let opts: bloody_jose.DecryptOptions = parse_jwe_decrypt_opts(params)?
+    let res: bloody_jose.DecryptResult = bloody_jose.flattened_decrypt(flat, key, opts)?
+    encode_jwe_decrypt_result(res)?
+}
+
+priv fn op_jwe_general_encrypt(
+    params: std.json.Cursor,
+) -> str needs { bloody_jose.JoseCrypto, std.sys.Random } fails { bloody_jose.JoseError } {
+    let plaintext: Vec<u8> = bloody_jose.b64url_decode(req_str(params, "plaintextB64")?)?
+    let protected: Option<bloody_jose.JweHeader> = parse_opt_jwe_header(params, "protectedHeaderJson")?
+    let unprotected: Option<bloody_jose.JweHeader> = parse_opt_jwe_header(params, "sharedUnprotectedHeaderJson")?
+    let has_aad: bool = false
+    let aad_bytes: Vec<u8> = match opt_str(params, "aadB64")? {
+        .Some(s) => {
+            has_aad = true
+            bloody_jose.b64url_decode(s)?
+        },
+        .None => Vec.new<u8>(),
+    }
+    let aad_slice: Option<[u8]> = if has_aad { .Some(aad_bytes.view_of()) } else { .None }
+    let arr: std.json.Cursor = try {
+        params.field("recipients")?
+    } catch {
+        _ => fail bloody_jose.JoseError.new(.Generic, "missing or invalid recipients parameter"),
+    }
+    let recipients: Vec<bloody_jose.GeneralEncryptRecipient> = Vec.new<bloody_jose.GeneralEncryptRecipient>()
+    loop {
+        let next: Option<std.json.Cursor> = try {
+            arr.next_elem()?
+        } catch {
+            _ => fail bloody_jose.JoseError.new(.Generic, "invalid recipients array"),
+        }
+        match next {
+            .Some(elem) => {
+                let r_hdr: Option<bloody_jose.JweHeader> = parse_opt_jwe_header(elem, "headerJson")?
+                let r_key: bloody_jose.Key = bloody_jose.import_jwk(
+                    req_str(elem, "keyJwk")?,
+                    opt_str(elem, "keyAlg")?,
+                )?
+                let r_crit: Vec<str> = match opt_str_vec(elem, "crit")? {
+                    .Some(v) => v,
+                    .None => Vec.new<str>(),
+                }
+                recipients.push(bloody_jose.GeneralEncryptRecipient {
+                    header: r_hdr,
+                    key: r_key,
+                    crit: r_crit,
+                })
+            },
+            .None => break,
+        }
+    }
+    let opts: bloody_jose.EncryptOptions = parse_jwe_encrypt_opts(params)?
+    let gen: bloody_jose.GeneralJwe = bloody_jose.general_encrypt(
+        plaintext.view_of(),
+        protected,
+        unprotected,
+        aad_slice,
+        recipients.view_of(),
+        opts,
+    )?
+    let out_recips: Vec<JweGeneralRecipientResult> = Vec.with_capacity<JweGeneralRecipientResult>(gen.recipients.len())
+    let i: u64 = 0u64
+    while i < gen.recipients.len() {
+        let r: bloody_jose.GeneralJweRecipient = gen.recipients[i]
+        out_recips.push(JweGeneralRecipientResult {
+            headerJson: encode_opt_jwe_header(r.header)?,
+            encryptedKey: r.encrypted_key.clone(),
+        })
+        i += 1u64
+    }
+    std.json.encode(JweGeneralEncryptResult {
+        protected: gen.protected,
+        unprotectedHeaderJson: encode_opt_jwe_header(gen.unprotected)?,
+        iv: gen.iv,
+        aad: gen.aad,
+        ciphertext: gen.ciphertext,
+        tag: gen.tag,
+        recipients: out_recips,
+    })
+}
+
+priv fn op_jwe_general_decrypt(
+    params: std.json.Cursor,
+) -> str needs { bloody_jose.JoseCrypto } fails { bloody_jose.JoseError } {
+    let arr: std.json.Cursor = try {
+        params.field("recipients")?
+    } catch {
+        _ => fail bloody_jose.JoseError.new(.Generic, "missing or invalid recipients parameter"),
+    }
+    let recipients: Vec<bloody_jose.GeneralJweRecipient> = Vec.new<bloody_jose.GeneralJweRecipient>()
+    loop {
+        let next: Option<std.json.Cursor> = try {
+            arr.next_elem()?
+        } catch {
+            _ => fail bloody_jose.JoseError.new(.Generic, "invalid recipients array"),
+        }
+        match next {
+            .Some(elem) => {
+                recipients.push(bloody_jose.GeneralJweRecipient {
+                    header: parse_opt_jwe_header(elem, "headerJson")?,
+                    encrypted_key: opt_str(elem, "encryptedKey")?,
+                })
+            },
+            .None => break,
+        }
+    }
+    let gen: bloody_jose.GeneralJwe = bloody_jose.GeneralJwe {
+        protected: opt_str(params, "protected")?,
+        unprotected: parse_opt_jwe_header(params, "unprotectedHeaderJson")?,
+        iv: opt_str(params, "iv")?,
+        aad: opt_str(params, "aad")?,
+        ciphertext: req_str(params, "ciphertext")?,
+        tag: opt_str(params, "tag")?,
+        recipients: recipients,
+    }
+    let key: bloody_jose.Key = bloody_jose.import_jwk(
+        req_str(params, "keyJwk")?,
+        opt_str(params, "keyAlg")?,
+    )?
+    let opts: bloody_jose.DecryptOptions = parse_jwe_decrypt_opts(params)?
+    let res: bloody_jose.DecryptResult = bloody_jose.general_decrypt(gen, key, opts)?
+    encode_jwe_decrypt_result(res)?
+}
+
 /// Dispatches a single NDJSON RPC operation. Extend this table as protocol modules land.
 priv fn dispatch_op(
     op: str,
@@ -581,6 +929,12 @@ priv fn dispatch_op(
         "jws_flattened_verify" => op_jws_flattened_verify(params)?,
         "jws_general_sign" => op_jws_general_sign(params)?,
         "jws_general_verify" => op_jws_general_verify(params)?,
+        "jwe_compact_encrypt" => op_jwe_compact_encrypt(params)?,
+        "jwe_compact_decrypt" => op_jwe_compact_decrypt(params)?,
+        "jwe_flattened_encrypt" => op_jwe_flattened_encrypt(params)?,
+        "jwe_flattened_decrypt" => op_jwe_flattened_decrypt(params)?,
+        "jwe_general_encrypt" => op_jwe_general_encrypt(params)?,
+        "jwe_general_decrypt" => op_jwe_general_decrypt(params)?,
         _ => fail bloody_jose.JoseError.new(.NotSupported, "unknown probe operation: ${op}"),
     }
 }
