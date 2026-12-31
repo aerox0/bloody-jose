@@ -581,3 +581,109 @@ test "jwks_remote_cache_cooldown_max_age_export_import" {
         }
     }
 }
+
+test "jwks_remote_zero_cooldown_fetches_once_per_lookup" {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Live, std.sys.Clock.Test } {
+        let kp1: KeyPair = jwkst_make_es256_pair()?
+        let kp_missing: KeyPair = jwkst_make_es256_pair()?
+        kp1.public_key.kid = .Some("present")
+        let jwks_json: str = jwkst_make_jwks_json([export_jwk(kp1.public_key)?])
+        let tok_missing: str = jwkst_sign_es256_jwt(kp_missing.private_key, .Some("missing"), "u")?
+
+        let state: std.sync.Shared<std.sync.Mutex<MockFetcherState>> =
+            std.sync.Shared.new_mutex<MockFetcherState>(MockFetcherState {
+                calls: 0u64,
+                status: 200u16,
+                body: jwks_json,
+                cache_control: .Some("max-age=60"),
+                fail_timeout: false,
+            })
+        defer std.sync.Shared.release_mutex<MockFetcherState>(move state)
+
+        provide { MockJwksFetcher(state) } {
+            let opts: RemoteJwkSetOptions = RemoteJwkSetOptions.default()
+            opts.cooldown_duration_ms = 0u64
+            let remote: RemoteJwkSet = create_remote_jwk_set(
+                "https://jwks.example.test/zero-cd",
+                opts,
+            )
+
+            // Cold cache + unknown kid + cooldown=0 must fetch exactly once.
+            jwkst_assert_jwt_err(
+                try jwt_verify_remote(tok_missing, mut remote, JwtVerifyOptions.default()),
+                .JwksNoMatchingKey,
+            )
+            assert state.with_mutex(|mut s: MockFetcherState| -> u64 { s.calls }) == 1u64
+
+            // Warm fresh cache + unknown kid + cooldown=0 fetches once more (total 2, not 3).
+            jwkst_assert_jwt_err(
+                try jwt_verify_remote(tok_missing, mut remote, JwtVerifyOptions.default()),
+                .JwksNoMatchingKey,
+            )
+            assert state.with_mutex(|mut s: MockFetcherState| -> u64 { s.calls }) == 2u64
+        }
+    }
+}
+
+test "jwks_general_jws_unimportable_budget_and_jwks_invalid" {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let kp_valid: KeyPair = jwkst_make_es256_pair()?
+        kp_valid.public_key.kid = .Some("good")
+        let good_pub_json: str = export_jwk(kp_valid.public_key)?
+
+        // Private EC key matches ES256 metadata (`kty`, `crv`, `kid`, `use`), fails public import.
+        let kp_priv: KeyPair = jwkst_make_es256_pair()?
+        kp_priv.private_key.kid = .Some("bad")
+        let bad_priv_json: str = export_jwk(kp_priv.private_key)?
+
+        let jwks: LocalJwkSet = create_local_jwk_set(jwkst_make_jwks_json([
+            bad_priv_json,
+            good_pub_json,
+        ]))?
+
+        let payload: Vec<u8> = std.bytes.of_str("hello")
+        let bad_hdr: JwsHeader = JwsHeader.with_alg("ES256")
+        bad_hdr.kid = .Some("bad")
+        let good_hdr: JwsHeader = JwsHeader.with_alg("ES256")
+        good_hdr.kid = .Some("good")
+
+        // Single signature matching only unimportable entry -> JwksInvalid.
+        let gen_bad_only: GeneralJws = general_sign(
+            payload.view_of(),
+            [GeneralSignSignature {
+                protected: .Some(bad_hdr.clone()),
+                header: .None,
+                key: kp_priv.private_key.clone(),
+                opts: SignOptions.default(),
+            }],
+        )?
+        jwkst_assert_jws_err(
+            try general_verify_jwks(gen_bad_only, jwks, VerifyOptions.default()),
+            .JwksInvalid,
+        )
+
+        // 32 unimportable matching signatures exhaust the 32-candidate cap before signature 33 ("good").
+        let sigs: Vec<GeneralSignSignature> = Vec.with_capacity<GeneralSignSignature>(33u64)
+        let i: u64 = 0u64
+        while i < 32u64 {
+            sigs.push(GeneralSignSignature {
+                protected: .Some(bad_hdr.clone()),
+                header: .None,
+                key: kp_priv.private_key.clone(),
+                opts: SignOptions.default(),
+            })
+            i += 1u64
+        }
+        sigs.push(GeneralSignSignature {
+            protected: .Some(good_hdr),
+            header: .None,
+            key: kp_valid.private_key,
+            opts: SignOptions.default(),
+        })
+        let gen_cap: GeneralJws = general_sign(payload.view_of(), sigs.view_of())?
+        jwkst_assert_jws_err(
+            try general_verify_jwks(gen_cap, jwks, VerifyOptions.default()),
+            .JwksInvalid,
+        )
+    }
+}
