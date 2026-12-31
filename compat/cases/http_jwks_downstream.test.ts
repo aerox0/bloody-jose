@@ -106,6 +106,9 @@ pub layer HttpJwksFetcher(config: HttpJwksFetcherConfig): bloody_jose.JwksFetche
         if !https && !http_ok {
             fail bloody_jose.JoseError.new(.JwksInvalid, "JWKS URL must use HTTPS")
         }
+        if timeout_ms == 0u64 {
+            fail bloody_jose.JoseError.new(.JwksTimeout, "JWKS HTTP request timed out")
+        }
 
         let req: http.ClientRequest = http.ClientRequest.get(url)
         let i: u64 = 0u64
@@ -118,16 +121,11 @@ pub layer HttpJwksFetcher(config: HttpJwksFetcherConfig): bloody_jose.JwksFetche
             }
             i += 1u64
         }
-        let eff_timeout: u64 = if timeout_ms == 0u64 {
-            bloody_jose.DEFAULT_JWKS_TIMEOUT_MS
-        } else {
-            timeout_ms
-        }
         let timeout: http.ClientTimeout = http.ClientTimeout {
-            connect_ms: eff_timeout,
-            headers_ms: eff_timeout,
-            total_ms: eff_timeout,
-            idle_ms: eff_timeout,
+            connect_ms: timeout_ms,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
         }
         req = req
             .with_timeout(timeout)
@@ -138,11 +136,13 @@ pub layer HttpJwksFetcher(config: HttpJwksFetcherConfig): bloody_jose.JwksFetche
         } catch {
             err => fail map_client_error(err),
         }
+        let cache_control: Option<str> = resp.headers.get("cache-control")
         if resp.status != 200u16 {
-            fail bloody_jose.JoseError.new(
-                .JwksInvalid,
-                "Expected 200 OK from the JSON Web Key Set HTTP response",
-            )
+            return bloody_jose.JwksFetchResponse {
+                status: resp.status,
+                body: "",
+                cache_control: cache_control,
+            }
         }
         if resp.body.len() > bloody_jose.MAX_JWKS_BYTES {
             fail bloody_jose.JoseError.new(
@@ -157,7 +157,6 @@ pub layer HttpJwksFetcher(config: HttpJwksFetcherConfig): bloody_jose.JwksFetche
                 "JWKS HTTP response body is not valid UTF-8",
             ),
         }
-        let cache_control: Option<str> = resp.headers.get("cache-control")
         bloody_jose.JwksFetchResponse {
             status: resp.status,
             body: body_str,

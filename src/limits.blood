@@ -12,8 +12,8 @@ pub const MAX_JWKS_BYTES: u64 = 1_048_576u64
 /// Maximum accepted plaintext size in bytes (1 MiB).
 pub const MAX_PLAINTEXT_BYTES: u64 = 1_048_576u64
 
-/// Maximum inflated payload size for `zip: "DEF"` decompression (1 MiB).
-pub const MAX_INFLATED_BYTES: u64 = 1_048_576u64
+/// Maximum inflated payload size for `zip: "DEF"` decompression (250 KB, matching `panva/jose` v6.3.1).
+pub const MAX_INFLATED_BYTES: u64 = 250_000u64
 
 /// Maximum number of recipients in a General JSON JWE.
 pub const MAX_RECIPIENTS: u64 = 64u64
@@ -24,8 +24,8 @@ pub const MAX_SIGNATURES: u64 = 64u64
 /// Maximum candidate keys tried per JWKS verification/decryption attempt.
 pub const MAX_JWKS_CANDIDATES_TRIED: u64 = 32u64
 
-/// Default minimum PBES2 iteration count (`p2c`) enforced on decryption.
-pub const DEFAULT_MIN_PBES2_COUNT: u32 = 1000u32
+/// Default minimum PBES2 iteration count (`p2c`) enforced on decryption (matching `panva/jose` v6.3.1; PBES2 is opt-in via `key_management_algorithms`).
+pub const DEFAULT_MIN_PBES2_COUNT: u32 = 1u32
 
 /// Default maximum PBES2 iteration count (`p2c`) enforced on decryption.
 pub const DEFAULT_MAX_PBES2_COUNT: u32 = 10_000u32

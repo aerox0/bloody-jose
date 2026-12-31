@@ -65,11 +65,11 @@ test "safety_limits_match_specification" {
     assert MAX_HEADER_BYTES == 65_536u64
     assert MAX_JWKS_BYTES == 1_048_576u64
     assert MAX_PLAINTEXT_BYTES == 1_048_576u64
-    assert MAX_INFLATED_BYTES == 1_048_576u64
+    assert MAX_INFLATED_BYTES == 250_000u64
     assert MAX_RECIPIENTS == 64u64
     assert MAX_SIGNATURES == 64u64
     assert MAX_JWKS_CANDIDATES_TRIED == 32u64
-    assert DEFAULT_MIN_PBES2_COUNT == 1000u32
+    assert DEFAULT_MIN_PBES2_COUNT == 1u32
     assert DEFAULT_MAX_PBES2_COUNT == 10_000u32
     assert MIN_RSA_MODULUS_BITS == 2048u64
 }

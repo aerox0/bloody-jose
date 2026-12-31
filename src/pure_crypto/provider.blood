@@ -60,7 +60,7 @@ pub layer PureCrypto: JoseCrypto needs { crypto.Crypto, std.sys.Random } {
     ) -> Vec<u8> fails { JoseError } {
         match hash {
             .Sha256 => {
-                if iterations == 0u32 {
+                if iterations == 0u32 || iterations > 2_147_483_647u32 {
                     fail JoseError.new(.JweInvalid, "invalid PBKDF2 iteration count")
                 }
                 if out_len == 0u64 || out_len > MAX_PLAINTEXT_BYTES {
@@ -211,13 +211,17 @@ pub layer PureCrypto: JoseCrypto needs { crypto.Crypto, std.sys.Random } {
         {
             fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed")
         }
-        let expected_tag: Vec<u8> = compute_cbc_hmac_tag(
-            spec,
-            cek[0u64..spec.mac_key_len],
-            aad,
-            iv,
-            cipher,
-        )?
+        let expected_tag: Vec<u8> = try {
+            compute_cbc_hmac_tag(
+                spec,
+                cek[0u64..spec.mac_key_len],
+                aad,
+                iv,
+                cipher,
+            )?
+        } catch {
+            _ => fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed"),
+        }
         defer std.crypto.Wipe.wipe_in_place(mut expected_tag)
         if !ct_eq_bytes(tag, expected_tag.view_of()) {
             fail JoseError.new(.JweDecryptionFailed, "JWE decryption failed")

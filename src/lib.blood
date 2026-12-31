@@ -36,7 +36,7 @@
 namespace bloody_jose
 
 /// Semantic version of the `bloody_jose` library package.
-pub const VERSION: str = "0.2.1"
+pub const VERSION: str = "0.4.0"
 
 /// JWS HMAC using SHA-256 (`HS256`, RFC 7518 §3.2).
 pub const ALG_HS256: str = "HS256"

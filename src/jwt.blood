@@ -290,8 +290,88 @@ priv fn jwt_has_duplicate_strs(items: [str]) -> bool {
     false
 }
 
+priv fn jwt_unicode_lower_cp(cp: u32) -> u32 {
+    if cp >= 0x41u32 && cp <= 0x5au32 {
+        return cp + 0x20u32
+    }
+    // Latin-1 Supplement uppercase (À-Ö, Ø-Þ)
+    if (cp >= 0xc0u32 && cp <= 0xd6u32) || (cp >= 0xd8u32 && cp <= 0xdeu32) {
+        return cp + 0x20u32
+    }
+    // Greek uppercase (Α-Ρ, Σ-Ω)
+    if (cp >= 0x391u32 && cp <= 0x3a1u32) || (cp >= 0x3a3u32 && cp <= 0x3abu32) {
+        return cp + 0x20u32
+    }
+    // Cyrillic uppercase (А-Я)
+    if cp >= 0x410u32 && cp <= 0x42fu32 {
+        return cp + 0x20u32
+    }
+    // Cyrillic Ё..Џ -> ё..џ
+    if cp >= 0x400u32 && cp <= 0x40fu32 {
+        return cp + 0x50u32
+    }
+    cp
+}
+
+priv fn jwt_push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+priv fn jwt_lower_unicode(s: view str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    let i: u64 = 0u64
+    let n: u64 = s.len
+    while i < n {
+        let b0: u8 = s.byte(i)
+        if b0 < 0x80u8 {
+            out.push_byte(jwt_ascii_lower_byte(b0))
+            i += 1u64
+        } else if (b0 & 0xe0u8) == 0xc0u8 && i + 1u64 < n {
+            let b1: u8 = s.byte(i + 1u64)
+            let cp: u32 = ((b0 & 0x1fu8).to_u32() << 6u32) | (b1 & 0x3fu8).to_u32()
+            jwt_push_utf8_cp(mut out, jwt_unicode_lower_cp(cp))
+            i += 2u64
+        } else if (b0 & 0xf0u8) == 0xe0u8 && i + 2u64 < n {
+            let b1: u8 = s.byte(i + 1u64)
+            let b2: u8 = s.byte(i + 2u64)
+            let cp: u32 = ((b0 & 0x0fu8).to_u32() << 12u32)
+                | ((b1 & 0x3fu8).to_u32() << 6u32)
+                | (b2 & 0x3fu8).to_u32()
+            jwt_push_utf8_cp(mut out, jwt_unicode_lower_cp(cp))
+            i += 3u64
+        } else if (b0 & 0xf8u8) == 0xf0u8 && i + 3u64 < n {
+            out.push_byte(b0)
+            out.push_byte(s.byte(i + 1u64))
+            out.push_byte(s.byte(i + 2u64))
+            out.push_byte(s.byte(i + 3u64))
+            i += 4u64
+        } else {
+            out.push_byte(b0)
+            i += 1u64
+        }
+    }
+    match try std.bytes.Bytes.into_str(out) {
+        .Ok(res) => res,
+        .Err(_) => s.to_owned(),
+    }
+}
+
 priv fn jwt_normalize_typ(value: str) -> str {
-    let lower: str = jwt_ascii_lower(value)
+    let lower: str = jwt_lower_unicode(value)
     let i: u64 = 0u64
     while i < lower.len {
         if lower.byte(i) == 0x2fu8 {
@@ -451,8 +531,14 @@ pub fn parse_duration_seconds(spec: str) -> i64 fails { JoseError } {
     if !std.f64.is_finite(scaled) {
         fail JoseError.new(.JwtInvalid, "Invalid time period format")
     }
-    // `Math.round` for non-negative inputs matches `floor(x + 0.5)`.
-    let rounded: f64 = std.f64.floor(scaled + 0.5)
+    // Exact JS `Math.round` for non-negative finite IEEE 754 `f64` without double-rounding
+    // on `0.49999999999999994` or odd integers in `[2^52, 2^53)`.
+    let rounded: f64 = if scaled >= 4_503_599_627_370_496.0 {
+        scaled
+    } else {
+        let f: f64 = std.f64.floor(scaled)
+        if scaled - f >= 0.5 { f + 1.0 } else { f }
+    }
     if !std.f64.is_finite(rounded) || rounded < 0.0 || rounded > 9_223_372_036_854_774_784.0 {
         fail JoseError.new(.JwtInvalid, "Invalid time period format")
     }
@@ -829,21 +915,39 @@ pub fn SignJwt.set_claim(mut b: SignJwt, key: str, value: std.json.Value) {
     b.state.set_claim(key, value)
 }
 
+/// Signs the JWT into a Compact JWS string using explicit `SignOptions`. Rejects unencoded payloads (`b64: false`).
+pub fn SignJwt.sign_with_options(
+    b: SignJwt,
+    key: Key,
+    opts: SignOptions,
+) -> str needs { JoseCrypto, std.sys.Clock } fails { JoseError } {
+    let protected: JwsHeader = match b.protected_header {
+        .Some(h) => h.clone(),
+        .None => fail JoseError.new(.JwsInvalid, "either setProtectedHeader or setUnprotectedHeader must be called before #sign()"),
+    }
+    // Validate disjointness and crit/b64 BEFORE rejecting unencoded JWTs (matching `panva/jose` v6.3.1).
+    validate_headers_disjoint(.Some(protected.clone()), .None)?
+    let b64: bool = validate_crit_and_b64(
+        .Some(protected.clone()),
+        .None,
+        opts.crit.view_of(),
+        opts.crit_unprotected.view_of(),
+        true,
+    )?
+    if !b64 {
+        fail JoseError.new(.JwtInvalid, "JWTs MUST NOT use unencoded payload")
+    }
+    let claims_val: std.json.Value = b.state.build_value()?
+    let payload: Vec<u8> = jwt_claims_value_to_bytes(claims_val)?
+    compact_sign(payload.view_of(), protected, key, opts)?
+}
+
 /// Signs the JWT into a Compact JWS string. Rejects unencoded payloads (`b64: false`).
 pub fn SignJwt.sign(
     b: SignJwt,
     key: Key,
 ) -> str needs { JoseCrypto, std.sys.Clock } fails { JoseError } {
-    let protected: JwsHeader = match b.protected_header {
-        .Some(h) => h.clone(),
-        .None => fail JoseError.new(.JwtInvalid, "JWT protected header is missing"),
-    }
-    if jwt_header_has_b64_false(protected) {
-        fail JoseError.new(.JwtInvalid, "JWTs MUST NOT use unencoded payload")
-    }
-    let claims_val: std.json.Value = b.state.build_value()?
-    let payload: Vec<u8> = jwt_claims_value_to_bytes(claims_val)?
-    compact_sign(payload.view_of(), protected, key, SignOptions.default())?
+    b.sign_with_options(key, SignOptions.default())?
 }
 
 /// Builder for producing encrypted Compact JWTs (`EncryptJWT`).
@@ -962,37 +1066,46 @@ pub fn EncryptJwt.replicate_audience_as_header(mut b: EncryptJwt) {
     b.replicate_aud = true
 }
 
-/// Encrypts the JWT into a Compact JWE string.
-pub fn EncryptJwt.encrypt(
+/// Encrypts the JWT into a Compact JWE string using explicit `EncryptOptions`.
+pub fn EncryptJwt.encrypt_with_options(
     b: EncryptJwt,
     key: Key,
+    opts: EncryptOptions,
 ) -> str needs { JoseCrypto, std.sys.Random, std.sys.Clock } fails { JoseError } {
     let protected: JweHeader = match b.protected_header {
         .Some(h) => h.clone(),
-        .None => fail JoseError.new(.JwtInvalid, "JWT protected header is missing"),
+        .None => fail JoseError.new(.JweInvalid, "either setProtectedHeader, setUnprotectedHeader, or setSharedUnprotectedHeader must be called before #encrypt()"),
     }
     let claims_val: std.json.Value = b.state.build_value()?
     if b.replicate_iss {
         match claims_val.get_view("iss") {
             .Some(v) => protected.extra.insert_str_view("iss", v.to_owned()),
-            .None => (),
+            .None => { let _ = protected.extra.remove("iss") },
         }
     }
     if b.replicate_sub {
         match claims_val.get_view("sub") {
             .Some(v) => protected.extra.insert_str_view("sub", v.to_owned()),
-            .None => (),
+            .None => { let _ = protected.extra.remove("sub") },
         }
     }
     if b.replicate_aud {
         match claims_val.get_view("aud") {
             .Some(v) => protected.extra.insert_str_view("aud", v.to_owned()),
-            .None => (),
+            .None => { let _ = protected.extra.remove("aud") },
         }
     }
     let plaintext: Vec<u8> = jwt_claims_value_to_bytes(claims_val)?
     defer std.crypto.Wipe.wipe_in_place(mut plaintext)
-    compact_encrypt(plaintext.view_of(), protected, key, EncryptOptions.default())?
+    compact_encrypt(plaintext.view_of(), protected, key, opts)?
+}
+
+/// Encrypts the JWT into a Compact JWE string.
+pub fn EncryptJwt.encrypt(
+    b: EncryptJwt,
+    key: Key,
+) -> str needs { JoseCrypto, std.sys.Random, std.sys.Clock } fails { JoseError } {
+    b.encrypt_with_options(key, EncryptOptions.default())?
 }
 
 /// Verifies a Compact JWS JWT offline (requires only `JoseCrypto` and `Clock`; zero `Random` or `JwksFetcher`)
@@ -1009,6 +1122,7 @@ pub fn jwt_verify(
         algorithms: opts.verify.algorithms.clone(),
         crit: opts.verify.crit.clone(),
         allow_b64_false: true,
+        crit_unprotected: opts.verify.crit_unprotected.clone(),
     }
     let verified: VerifyResult = compact_verify(token, key, verify_opts)?
     let ph: JwsHeader = match verified.protected_header {
@@ -1030,6 +1144,58 @@ pub fn jwt_verify(
     }
 }
 
+priv fn jwt_json_primitive_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: x }, .Bool { value: y }) => x == y,
+        (.Str { value: x }, .Str { value: y }) => x == y,
+        (.Number { .. }, .Number { .. }) => match (a.as_f64(), b.as_f64()) {
+            (.Some(x), .Some(y)) => x == y,
+            _ => std.json.Value.encode(a) == std.json.Value.encode(b),
+        },
+        _ => false,
+    }
+}
+
+priv fn jwt_json_value_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: x }, .Bool { value: y }) => x == y,
+        (.Str { value: x }, .Str { value: y }) => x == y,
+        (.Number { .. }, .Number { .. }) => match (a.as_f64(), b.as_f64()) {
+            (.Some(x), .Some(y)) => x == y,
+            _ => std.json.Value.encode(a) == std.json.Value.encode(b),
+        },
+        (.List { items: xs }, .List { items: ys }) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < xs.len() {
+                if !jwt_json_value_eq(xs[i], ys[i]) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        (.Object { keys: xk, values: xv }, .Object { keys: yk, values: yv }) => {
+            if xk.len() != yk.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < xk.len() {
+                if xk.get(i) != yk.get(i) || !jwt_json_value_eq(xv.get(i), yv.get(i)) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
 priv fn jwt_check_replicated_claim(
     protected_header: JweHeader,
     payload: std.json.Value,
@@ -1041,8 +1207,12 @@ priv fn jwt_check_replicated_claim(
     }
     let matched: bool = match payload.get_view(claim) {
         .None => false,
-        .Some(pay_val) => {
-            std.json.Value.encode(hdr_val.to_owned()) == std.json.Value.encode(pay_val.to_owned())
+        .Some(pay_val) => if claim == "aud" {
+            jwt_json_value_eq(hdr_val.to_owned(), pay_val.to_owned())
+        } else {
+            // Matching `panva/jose` v6.3.1 `src/jwt/decrypt.ts`: `iss`/`sub` use strict primitive
+            // equality (`!==`), so arrays/objects never match across header and payload.
+            jwt_json_primitive_eq(hdr_val.to_owned(), pay_val.to_owned())
         },
     }
     if !matched {
@@ -1186,7 +1356,12 @@ pub fn UnsecuredJwt.encode(b: UnsecuredJwt) -> str needs { std.sys.Clock } fails
 priv fn jwt_unsecured_validate_crit_b64(hdr: JwsHeader) -> bool fails { JoseError } {
     let crit_list: Vec<str> = match hdr.crit {
         .Some(c) => c,
-        .None => return true,
+        .None => {
+            if hdr.extra.contains_str("crit") {
+                fail JoseError.new(.JwtInvalid, "Invalid Unsecured JWT")
+            }
+            return true
+        },
     }
     if crit_list.len() == 0u64 {
         fail JoseError.new(.JwtInvalid, "Invalid Unsecured JWT")
@@ -1198,24 +1373,32 @@ priv fn jwt_unsecured_validate_crit_b64(hdr: JwsHeader) -> bool fails { JoseErro
         }
         i += 1u64
     }
-    if jwt_has_duplicate_strs(crit_list.view_of()) {
-        fail JoseError.new(.JwtInvalid, "Invalid Unsecured JWT")
-    }
-    let b64: bool = true
+    // RFC 7515 §4.1.11 / `panva/jose` v6.3.1: duplicate `crit` entries are tolerated when consuming.
+    // Validate recognition & presence for ALL entries before validating `b64` boolean type.
+    let has_b64_crit: bool = false
     let j: u64 = 0u64
     while j < crit_list.len() {
         let param: str = crit_list[j]
         if param == "b64" {
-            match hdr.b64 {
-                .Some(flag) => b64 = flag,
-                .None => fail JoseError.new(.JwtInvalid, "Invalid Unsecured JWT"),
+            has_b64_crit = true
+            if !jws_header_has_param(hdr, "b64") {
+                fail JoseError.new(.JwtInvalid, "Extension Header Parameter \"b64\" is missing")
             }
         } else {
             fail JoseError.new(.NotSupported, "Extension Header Parameter \"${param}\" is not recognized")
         }
         j += 1u64
     }
-    b64
+    if has_b64_crit {
+        match hdr.b64 {
+            .Some(flag) => return flag,
+            .None => fail JoseError.new(
+                .JwtInvalid,
+                "The \"b64\" (base64url-encode payload) Header Parameter must be a boolean",
+            ),
+        }
+    }
+    true
 }
 
 /// Decodes and validates claims of an Unsecured JWT (`alg: "none"`, empty signature).
@@ -1327,8 +1510,9 @@ pub fn decode_jwt(token: str) -> std.json.Value fails { JoseError } {
         .Ok(s) => s,
         .Err(_) => fail JoseError.new(.JwtInvalid, "Failed to parse the decoded payload as JSON"),
     }
+    let clean: view str = strip_leading_utf8_bom(text)
     let parsed: std.json.Value = try {
-        std.json.Value.parse(text)?
+        std.json.Value.parse(clean)?
     } catch {
         _ => fail JoseError.new(.JwtInvalid, "Failed to parse the decoded payload as JSON"),
     }

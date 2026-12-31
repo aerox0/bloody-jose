@@ -324,7 +324,9 @@ describe("JWKS & RemoteJwkSet parity (bloody-jose + ProbeJwksFetcher <-> jose@6.
     expect(JSON.parse(r3.payloadJson).sub).toBe("r3");
     expect(hits.get("/max-age.json")).toBe(2);
 
-    // 6. HTTP 500 -> ERR_JWKS_INVALID.
+    // 6. HTTP 500 -> ERR_JOSE_GENERIC (1:1 with jose@6.3.1).
+    const joseErr500 = jose.createRemoteJWKSet(new URL(`${baseUrl}/error-500.json`));
+    expect(await expectJoseErr(() => jose.jwtVerify(tok1, joseErr500))).toBe("ERR_JOSE_GENERIC");
     await probe.call("remote_jwks_create", {
       handle: "err500",
       url: `${baseUrl}/error-500.json`,
@@ -333,7 +335,7 @@ describe("JWKS & RemoteJwkSet parity (bloody-jose + ProbeJwksFetcher <-> jose@6.
       await expectProbeErr(() =>
         probe.call("remote_jwks_verify_jwt", { handle: "err500", jwt: tok1 }),
       ),
-    ).toBe("ERR_JWKS_INVALID");
+    ).toBe("ERR_JOSE_GENERIC");
 
     // 7. Timeout -> ERR_JWKS_TIMEOUT.
     await probe.call("remote_jwks_create", {

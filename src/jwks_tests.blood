@@ -558,7 +558,7 @@ test "jwks_remote_cache_cooldown_max_age_export_import" {
             assert r3.payload.get_view("sub").get()?.as_str_view() == .Some("u1")
             assert state.with_mutex(|mut s: MockFetcherState| -> u64 { s.calls }) == 3u64
 
-            // HTTP 500 -> JwksInvalid.
+            // HTTP 500 -> Generic (matching panva/jose v6.3.1).
             state.with_mutex(|mut s: MockFetcherState| -> () {
                 s.status = 500u16
                 s.body = "boom"
@@ -568,7 +568,7 @@ test "jwks_remote_cache_cooldown_max_age_export_import" {
                     remote.reload()?
                     jwt_verify_remote(tok1, mut remote, JwtVerifyOptions.default())?
                 },
-                .JwksInvalid,
+                .Generic,
             )
 
             // Timeout -> JwksTimeout.
@@ -647,7 +647,8 @@ test "jwks_general_jws_unimportable_budget_and_jwks_invalid" {
         let good_hdr: JwsHeader = JwsHeader.with_alg("ES256")
         good_hdr.kid = .Some("good")
 
-        // Single signature matching only unimportable entry -> JwksInvalid.
+        // Single signature matching only unimportable entry -> collapsed to JwsSignatureVerificationFailed
+        // (matching panva/jose v6.3.1 generalVerify).
         let gen_bad_only: GeneralJws = general_sign(
             payload.view_of(),
             [GeneralSignSignature {
@@ -659,7 +660,7 @@ test "jwks_general_jws_unimportable_budget_and_jwks_invalid" {
         )?
         jwkst_assert_jws_err(
             try general_verify_jwks(gen_bad_only, jwks, VerifyOptions.default()),
-            .JwksInvalid,
+            .JwsSignatureVerificationFailed,
         )
 
         // 32 unimportable matching signatures exhaust the 32-candidate cap before signature 33 ("good").
@@ -683,7 +684,7 @@ test "jwks_general_jws_unimportable_budget_and_jwks_invalid" {
         let gen_cap: GeneralJws = general_sign(payload.view_of(), sigs.view_of())?
         jwkst_assert_jws_err(
             try general_verify_jwks(gen_cap, jwks, VerifyOptions.default()),
-            .JwksInvalid,
+            .JwsSignatureVerificationFailed,
         )
     }
 }

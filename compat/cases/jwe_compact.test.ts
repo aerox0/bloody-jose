@@ -191,6 +191,7 @@ describe("JWE Compact differential parity (bloody-jose <-> jose@6.3.1)", () => {
         }>("jwe_compact_decrypt", {
           jwe: joseTok,
           keyJwk: fx.decJwkJson,
+          ...(fx.isPbes2 ? { keyManagementAlgorithms: [fx.alg] } : {}),
         });
         expect(bjDec.plaintextB64).toBe(PAYLOAD_B64);
         const bjHdr = JSON.parse(bjDec.protectedHeaderJson!) as Record<string, unknown>;
@@ -259,32 +260,49 @@ describe("JWE Compact differential parity (bloody-jose <-> jose@6.3.1)", () => {
       .setProtectedHeader({ alg: "PBES2-HS256+A128KW", enc: "A128GCM" })
       .setKeyManagementParameters({ p2c: 999 })
       .encrypt(pwBytes);
+    // PBES2 is disallowed by default without explicit keyManagementAlgorithms opt-in (1:1 with jose@6.3.1).
+    await expect(jose.compactDecrypt(lowTok, pwBytes)).rejects.toMatchObject({
+      code: "ERR_JOSE_ALG_NOT_ALLOWED",
+    });
     await expect(
       probe.call("jwe_compact_decrypt", { jwe: lowTok, keyJwk: pwJwkJson }),
-    ).rejects.toMatchObject({
-      code: expect.stringMatching(/^(ERR_JWE_INVALID|ERR_JOSE_NOT_SUPPORTED)$/),
+    ).rejects.toMatchObject({ code: "ERR_JOSE_ALG_NOT_ALLOWED" });
+
+    // With explicit allowlist, p2c: 999 succeeds by default (DEFAULT_MIN_PBES2_COUNT = 1, 1:1 with jose@6.3.1)
+    // and fails when caller sets a higher minPbes2Count.
+    const joseLowOk = await jose.compactDecrypt(lowTok, pwBytes, {
+      keyManagementAlgorithms: ["PBES2-HS256+A128KW"],
     });
+    expect(Buffer.from(joseLowOk.plaintext).toString("base64url")).toBe(PAYLOAD_B64);
+    const okLow = await probe.call<{ plaintextB64: string }>("jwe_compact_decrypt", {
+      jwe: lowTok,
+      keyJwk: pwJwkJson,
+      keyManagementAlgorithms: ["PBES2-HS256+A128KW"],
+    });
+    expect(okLow.plaintextB64).toBe(PAYLOAD_B64);
+    await expect(
+      probe.call("jwe_compact_decrypt", {
+        jwe: lowTok,
+        keyJwk: pwJwkJson,
+        keyManagementAlgorithms: ["PBES2-HS256+A128KW"],
+        minPbes2Count: 1000,
+      }),
+    ).rejects.toMatchObject({ code: "ERR_JWE_INVALID" });
 
     const highTok = await new jose.CompactEncrypt(PAYLOAD)
       .setProtectedHeader({ alg: "PBES2-HS256+A128KW", enc: "A128GCM" })
       .setKeyManagementParameters({ p2c: 10001 })
       .encrypt(pwBytes);
     await expect(
-      probe.call("jwe_compact_decrypt", { jwe: highTok, keyJwk: pwJwkJson }),
-    ).rejects.toMatchObject({
-      code: expect.stringMatching(/^(ERR_JWE_INVALID|ERR_JOSE_NOT_SUPPORTED)$/),
-    });
+      probe.call("jwe_compact_decrypt", {
+        jwe: highTok,
+        keyJwk: pwJwkJson,
+        keyManagementAlgorithms: ["PBES2-HS256+A128KW"],
+      }),
+    ).rejects.toMatchObject({ code: "ERR_JWE_INVALID" });
     await expect(
       jose.compactDecrypt(highTok, pwBytes, { keyManagementAlgorithms: ["PBES2-HS256+A128KW"] }),
     ).rejects.toMatchObject({ code: "ERR_JWE_INVALID" });
-
-    // Custom minPbes2Count lets 999 succeed.
-    const okLow = await probe.call<{ plaintextB64: string }>("jwe_compact_decrypt", {
-      jwe: lowTok,
-      keyJwk: pwJwkJson,
-      minPbes2Count: 500,
-    });
-    expect(okLow.plaintextB64).toBe(PAYLOAD_B64);
 
     // Short p2s (< 8 bytes) rejected.
     await expect(

@@ -204,14 +204,14 @@ describe("Security negative parity suite (bloody-jose <-> jose@6.3.1)", () => {
       probe.call("jws_compact_verify", { jws: noneToken, keyJwk: hsJwkJson }),
     );
     expect(jCompact.code).toBe("ERR_JOSE_NOT_SUPPORTED");
-    expect(pCompact.code).toBe("ERR_JWS_INVALID");
+    expect(pCompact.code).toBe(jCompact.code);
 
     const jJwt = await expectJoseErr(() => jose.jwtVerify(noneToken, hsSecret));
     const pJwt = await expectProbeErr(() =>
       probe.call("jwt_verify", { jwt: noneToken, keyJwk: hsJwkJson }),
     );
     expect(jJwt.code).toBe("ERR_JOSE_NOT_SUPPORTED");
-    expect(pJwt.code).toBe("ERR_JWS_INVALID");
+    expect(pJwt.code).toBe(jJwt.code);
   });
 
   test("HS256 key-confusion rejected when verified with RSA, EC, and OKP public keys", async () => {
@@ -425,7 +425,11 @@ describe("Security negative parity suite (bloody-jose <-> jose@6.3.1)", () => {
       }),
     );
     const peDef = await expectProbeErr(() =>
-      probe.call("jwe_compact_decrypt", { jwe: tokDefaultOver, keyJwk: pwJwkJson }),
+      probe.call("jwe_compact_decrypt", {
+        jwe: tokDefaultOver,
+        keyJwk: pwJwkJson,
+        keyManagementAlgorithms: ["PBES2-HS256+A128KW"],
+      }),
     );
     expect(peDef.code).toBe(jeDef.code);
     expect(peDef.code).toBe("ERR_JWE_INVALID");
@@ -444,6 +448,7 @@ describe("Security negative parity suite (bloody-jose <-> jose@6.3.1)", () => {
       probe.call("jwe_compact_decrypt", {
         jwe: tokCustomOver,
         keyJwk: pwJwkJson,
+        keyManagementAlgorithms: ["PBES2-HS256+A128KW"],
         maxPbes2Count: 1500,
       }),
     );
@@ -466,7 +471,7 @@ describe("Security negative parity suite (bloody-jose <-> jose@6.3.1)", () => {
     const bombJwe = `${hdrB64}..${iv.toString("base64url")}.${ct.toString("base64url")}.${tag.toString("base64url")}`;
 
     const je = await expectJoseErr(() =>
-      jose.compactDecrypt(bombJwe, dirGcmKey, { maxDecompressedLength: 1_048_576 }),
+      jose.compactDecrypt(bombJwe, dirGcmKey),
     );
     const pe = await expectProbeErr(() =>
       probe.call("jwe_compact_decrypt", { jwe: bombJwe, keyJwk: dirGcmJwkJson }),

@@ -192,12 +192,12 @@ describe("keys differential parity (bloody-jose <-> jose@6.3.1)", () => {
     const privJwk = JSON.parse(kp.privateJwk) as jose.JWK;
     expect(pubJwk.kty).toBe("OKP");
     expect(pubJwk.crv).toBe("X25519");
+    expect(pubJwk.alg).toBeUndefined();
+    expect(privJwk.alg).toBeUndefined();
     expect("d" in pubJwk).toBe(false);
 
-    const { alg: _pubAlg, ...pubNoAlg } = pubJwk;
-    const { alg: _privAlg, ...privNoAlg } = privJwk;
-    const josePub = await jose.importJWK(pubNoAlg, "ECDH-ES", { extractable: true });
-    const josePriv = await jose.importJWK(privNoAlg, "ECDH-ES", { extractable: true });
+    const josePub = await jose.importJWK(pubJwk, "ECDH-ES", { extractable: true });
+    const josePriv = await jose.importJWK(privJwk, "ECDH-ES", { extractable: true });
     const joseSpki = await jose.importSPKI(kp.spki, "ECDH-ES", { extractable: true });
     const josePkcs8 = await jose.importPKCS8(kp.pkcs8, "ECDH-ES", { extractable: true });
 

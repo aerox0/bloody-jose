@@ -238,16 +238,16 @@ describe("JWS Compact differential parity (bloody-jose <-> jose@6.3.1)", () => {
       });
     }
 
-    // alg: "none" rejected by both.
+    // alg: "none" rejected with ERR_JOSE_NOT_SUPPORTED by both (1:1 with jose@6.3.1).
     const noneHdr = Buffer.from('{"alg":"none"}').toString("base64url");
     const noneTok = `${noneHdr}.${PAYLOAD_B64}.`;
     await expect(jose.compactVerify(noneTok, hs.joseVerifyKey)).rejects.toMatchObject({
-      code: expect.stringMatching(/^(ERR_JOSE_NOT_SUPPORTED|ERR_JWS_INVALID|ERR_JOSE_ALG_NOT_ALLOWED)$/),
+      code: "ERR_JOSE_NOT_SUPPORTED",
     });
     await expect(
       probe.call("jws_compact_verify", { jws: noneTok, keyJwk: hs.verifyJwkJson }),
     ).rejects.toMatchObject({
-      code: expect.stringMatching(/^(ERR_JWS_INVALID|ERR_JOSE_ALG_NOT_ALLOWED)$/),
+      code: "ERR_JOSE_NOT_SUPPORTED",
     });
 
     // algorithms allowlist rejects disallowed alg with ERR_JOSE_ALG_NOT_ALLOWED.

@@ -155,14 +155,27 @@ pub fn json_check_no_duplicate_keys(value: std.json.Value) fails { JoseError } {
     check_no_duplicate_keys_rec(value, 0u64)?
 }
 
+/// Strips a single leading UTF-8 BOM (`0xEF 0xBB 0xBF`, RFC 8259 §8.1 / `TextDecoder` default).
+priv fn strip_leading_utf8_bom(text: view str) -> view str {
+    if text.len >= 3u64
+        && text.byte(0u64) == 0xefu8
+        && text.byte(1u64) == 0xbbu8
+        && text.byte(2u64) == 0xbfu8
+    {
+        return text[3u64..text.len]
+    }
+    text
+}
+
 /// Parses a JSON object strictly, enforcing `max_bytes` and rejecting
 /// non-object values, duplicate keys at any nesting depth, and excessive depth.
 pub fn json_parse_object_strict(text: str, max_bytes: u64) -> std.json.Value fails { JoseError } {
     if text.len > max_bytes {
         fail JoseError.new(.Generic, "JSON input exceeds maximum allowed size")
     }
+    let clean: view str = strip_leading_utf8_bom(text)
     let parsed: std.json.Value = try {
-        std.json.Value.parse(text)?
+        std.json.Value.parse(clean)?
     } catch {
         std.json.Bad { .. } => fail JoseError.new(.Generic, "invalid JSON"),
     }

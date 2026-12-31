@@ -482,17 +482,17 @@ test "jws_crit_and_security_rejections" {
         let empty_crit: str = jt_make_compact_token("{\"alg\":\"HS256\",\"crit\":[]}", "aGk", "AAAA")
         jt_assert_verify_fails(empty_crit, hs_key, VerifyOptions.default(), .JwsInvalid, .JwsInvalid)
 
-        // alg: "none" rejected even if allowed in opts.algorithms.
+        // alg: "none" rejected with ERR_JOSE_NOT_SUPPORTED even if listed in opts.algorithms (matching jose@6.3.1).
         let none_tok: str = jt_make_compact_token("{\"alg\":\"none\"}", "aGk", "")
-        jt_assert_verify_fails(none_tok, hs_key, VerifyOptions.default(), .JwsInvalid, .AlgNotAllowed)
+        jt_assert_verify_fails(none_tok, hs_key, VerifyOptions.default(), .NotSupported, .NotSupported)
         let allow_none: Vec<str> = Vec.new<str>()
         allow_none.push("none")
         jt_assert_verify_fails(
             none_tok,
             hs_key,
             VerifyOptions { algorithms: .Some(allow_none), crit: Vec.new<str>(), allow_b64_false: false },
-            .JwsInvalid,
-            .AlgNotAllowed,
+            .NotSupported,
+            .NotSupported,
         )
 
         // Missing alg rejected.

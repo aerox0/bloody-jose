@@ -196,7 +196,13 @@ priv fn jt_round_trip(
     hdr.apv = apv.clone()
     hdr.p2c = p2c
     let token: str = compact_encrypt(plain, hdr, enc_key, EncryptOptions.default())?
-    let res: DecryptResult = jt_decrypt_offline(token, dec_key, DecryptOptions.default())?
+    let dec_opts: DecryptOptions = DecryptOptions.default()
+    if alg.len >= 5u64 && alg[0u64..5u64] == "PBES2" {
+        let allowed: Vec<str> = Vec.new<str>()
+        allowed.push(alg.clone())
+        dec_opts.key_management_algorithms = .Some(allowed)
+    }
+    let res: DecryptResult = jt_decrypt_offline(token, dec_key, dec_opts)?
     assert res.plaintext.view_of() == plain
     match res.protected_header {
         .Some(ph) => {
@@ -362,23 +368,31 @@ test "jwe_compact_pbes2_all_variants_encs_and_bounds" {
             ai += 1u64
         }
 
-        // p2c below default min (1000) rejected.
+        let pbes_opts: DecryptOptions = DecryptOptions.default()
+        let allowed_pb: Vec<str> = Vec.new<str>()
+        allowed_pb.push("PBES2-HS256+A128KW")
+        pbes_opts.key_management_algorithms = .Some(allowed_pb)
+
+        // PBES2 is rejected by default when key_management_algorithms is omitted (matching jose@6.3.1).
         let low_hdr: JweHeader = jt_jwe_hdr("PBES2-HS256+A128KW", "A128GCM")
         low_hdr.p2c = .Some(999u32)
         let low_tok: str = compact_encrypt(plain.view_of(), low_hdr, pw.clone(), EncryptOptions.default())?
-        jt_assert_compact_decrypt_fails(low_tok, pw.clone(), DecryptOptions.default(), .JweInvalid, .NotSupported)
+        jt_assert_compact_decrypt_fails(low_tok, pw.clone(), DecryptOptions.default(), .AlgNotAllowed, .AlgNotAllowed)
+
+        // With allowlist and default min_pbes2_count = 1, p2c = 999 succeeds (matching jose@6.3.1).
+        let ok_low: DecryptResult = jt_decrypt_offline(low_tok, pw.clone(), pbes_opts.clone())?
+        assert ok_low.plaintext.view_of() == plain.view_of()
+
+        // Explicit min_pbes2_count = 1000 rejects p2c = 999.
+        let strict_min_opts: DecryptOptions = pbes_opts.clone()
+        strict_min_opts.min_pbes2_count = 1000u32
+        jt_assert_compact_decrypt_fails(low_tok, pw.clone(), strict_min_opts, .JweInvalid, .JweInvalid)
 
         // p2c above default max (10000) rejected.
         let high_hdr: JweHeader = jt_jwe_hdr("PBES2-HS256+A128KW", "A128GCM")
         high_hdr.p2c = .Some(10_001u32)
         let high_tok: str = compact_encrypt(plain.view_of(), high_hdr, pw.clone(), EncryptOptions.default())?
-        jt_assert_compact_decrypt_fails(high_tok, pw.clone(), DecryptOptions.default(), .JweInvalid, .NotSupported)
-
-        // Custom bounds allow p2c = 999 when min_pbes2_count = 500.
-        let custom_opts: DecryptOptions = DecryptOptions.default()
-        custom_opts.min_pbes2_count = 500u32
-        let ok_res: DecryptResult = jt_decrypt_offline(low_tok, pw.clone(), custom_opts)?
-        assert ok_res.plaintext.view_of() == plain.view_of()
+        jt_assert_compact_decrypt_fails(high_tok, pw.clone(), pbes_opts.clone(), .JweInvalid, .JweInvalid)
 
         // Short p2s (< 8 bytes) rejected on encrypt and decrypt.
         let short_p2s: JweHeader = jt_jwe_hdr("PBES2-HS256+A128KW", "A128GCM")
@@ -389,7 +403,7 @@ test "jwe_compact_pbes2_all_variants_encs_and_bounds" {
         // Non-integer p2c in header JSON rejected.
         let bad_p2c_json: str = "{\"alg\":\"PBES2-HS256+A128KW\",\"enc\":\"A128GCM\",\"p2c\":1000.5,\"p2s\":\"MDEyMzQ1Njc4OWFiY2RlZg\"}"
         let bad_p2c_b64: str = b64url_encode(std.bytes.of_str(bad_p2c_json).view_of())
-        jt_assert_compact_decrypt_fails("${bad_p2c_b64}.AAAA.BBBB.CCCC.DDDD", pw.clone(), DecryptOptions.default(), .JweInvalid, .JweInvalid)
+        jt_assert_compact_decrypt_fails("${bad_p2c_b64}.AAAA.BBBB.CCCC.DDDD", pw.clone(), pbes_opts.clone(), .JweInvalid, .JweInvalid)
 
         // PBES2 key_ops parity with WebCrypto / jose@6.3.1: deriveBits succeeds, encrypt is rejected.
         let derive_ops: Vec<str> = Vec.new<str>()
@@ -399,7 +413,7 @@ test "jwe_compact_pbes2_all_variants_encs_and_bounds" {
         let derive_hdr: JweHeader = jt_jwe_hdr("PBES2-HS256+A128KW", "A128GCM")
         derive_hdr.p2c = .Some(1000u32)
         let derive_tok: str = compact_encrypt(plain.view_of(), derive_hdr, pw_derive, EncryptOptions.default())?
-        let derive_res: DecryptResult = jt_decrypt_offline(derive_tok, pw_derive, DecryptOptions.default())?
+        let derive_res: DecryptResult = jt_decrypt_offline(derive_tok, pw_derive, pbes_opts.clone())?
         assert derive_res.plaintext.view_of() == plain.view_of()
 
         let encrypt_ops: Vec<str> = Vec.new<str>()
@@ -409,7 +423,7 @@ test "jwe_compact_pbes2_all_variants_encs_and_bounds" {
         let bad_ops_hdr: JweHeader = jt_jwe_hdr("PBES2-HS256+A128KW", "A128GCM")
         bad_ops_hdr.p2c = .Some(1000u32)
         jt_assert_compact_encrypt_fails(plain.view_of(), bad_ops_hdr, pw_encrypt, EncryptOptions.default(), .JweInvalid, .JweInvalid)
-        jt_assert_compact_decrypt_fails(derive_tok, pw_encrypt, DecryptOptions.default(), .JweInvalid, .JweInvalid)
+        jt_assert_compact_decrypt_fails(derive_tok, pw_encrypt, pbes_opts, .JweInvalid, .JweInvalid)
     }
 }
 
@@ -433,12 +447,12 @@ test "jwe_zip_def_and_limits" {
         small_cap.max_inflated_bytes = 1024u64
         jt_assert_compact_decrypt_fails(tok, key.clone(), small_cap, .JweInvalid, .JweInvalid)
 
-        // max_inflated_bytes == 0 fails fast before key management / AEAD decryption.
+        // max_inflated_bytes == 0 rejects after AEAD authentication (matching jose@6.3.1).
         let no_zip: DecryptOptions = DecryptOptions.default()
         no_zip.max_inflated_bytes = 0u64
         jt_assert_compact_decrypt_fails(tok, key.clone(), no_zip, .NotSupported, .NotSupported)
-        let wrong_key: Key = generate_secret("A128GCM")?
-        jt_assert_compact_decrypt_fails(tok, wrong_key, no_zip, .NotSupported, .NotSupported)
+        let wrong_256: Key = generate_secret("A256GCM")?
+        jt_assert_compact_decrypt_fails(tok, wrong_256, no_zip, .JweDecryptionFailed, .JweDecryptionFailed)
 
         // Empty compressed payload round-trip.
         let empty: [u8; 0] = []

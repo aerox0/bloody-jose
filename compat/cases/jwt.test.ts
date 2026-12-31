@@ -384,7 +384,7 @@ describe("JWT differential parity (bloody-jose <-> jose@6.3.1)", () => {
       probe.call("jwt_verify", { jwt: joseUnsec, keyJwk: hsJwkJson }),
     );
     expect(je.code).toBe("ERR_JOSE_NOT_SUPPORTED");
-    expect(pe.code).toBe("ERR_JWS_INVALID");
+    expect(pe.code).toBe(je.code);
   });
 
   test("decodeJwt and decodeProtectedHeader match jose@6.3.1 on JWS and JWE", async () => {

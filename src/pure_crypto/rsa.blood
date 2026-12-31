@@ -389,6 +389,19 @@ priv fn parse_rsa_private(priv_key: RsaRawPrivate) -> Option<ParsedRsaPrivate> {
     if bits < MIN_RSA_MODULUS_BITS || bits > MAX_RSA_MODULUS_BITS {
         return .None
     }
+    let has_any_crt: bool = priv_key.p.is_some()
+        || priv_key.q.is_some()
+        || priv_key.dp.is_some()
+        || priv_key.dq.is_some()
+        || priv_key.qi.is_some()
+    let has_all_crt: bool = priv_key.p.is_some()
+        && priv_key.q.is_some()
+        && priv_key.dp.is_some()
+        && priv_key.dq.is_some()
+        && priv_key.qi.is_some()
+    if has_any_crt && !has_all_crt {
+        return .None
+    }
     let p_opt: Option<std.bigint.BigInt> = match priv_key.p {
         .Some(v) => bn_from_bytes(v.view_of()),
         .None => .None,

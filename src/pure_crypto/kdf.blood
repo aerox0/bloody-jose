@@ -69,7 +69,7 @@ pub fn pbkdf2_via_crypto_hmac(
     iterations: u32,
     out_len: u64,
 ) -> Vec<u8> needs { crypto.Crypto } fails { JoseError } {
-    if iterations == 0u32 {
+    if iterations == 0u32 || iterations > 2_147_483_647u32 {
         fail JoseError.new(.JweInvalid, "invalid PBKDF2 iteration count")
     }
     if out_len == 0u64 || out_len > MAX_PBKDF2_OUT_BYTES {

@@ -197,7 +197,15 @@ export class ProbeClient {
   }
 
   private async handleJwksCallback(req: JwksCallbackRequest): Promise<void> {
-    const timeoutMs = req.timeout_ms && req.timeout_ms > 0 ? req.timeout_ms : DEFAULT_JWKS_TIMEOUT_MS;
+    if (req.timeout_ms === 0) {
+      this.writeCallbackResponse({
+        ok: false,
+        timeout: true,
+        message: "JWKS HTTP request timed out",
+      });
+      return;
+    }
+    const timeoutMs = req.timeout_ms !== undefined && req.timeout_ms > 0 ? req.timeout_ms : DEFAULT_JWKS_TIMEOUT_MS;
     const headers = new Headers();
     if (Array.isArray(req.headers)) {
       for (const pair of req.headers) {
@@ -209,9 +217,23 @@ export class ProbeClient {
     try {
       const resp = await fetch(req.url, {
         headers,
-        redirect: "error",
+        redirect: "manual",
         signal: AbortSignal.timeout(timeoutMs),
       });
+      if (resp.status !== 200) {
+        try {
+          await resp.body?.cancel();
+        } catch {
+          // Ignore body cancel errors on non-200 responses.
+        }
+        this.writeCallbackResponse({
+          ok: true,
+          status: resp.status,
+          body: "",
+          cache_control: resp.headers.get("cache-control"),
+        });
+        return;
+      }
       let bodyText = "";
       if (resp.body) {
         const reader = resp.body.getReader();

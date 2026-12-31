@@ -404,7 +404,7 @@ test "jwt_unsecured_encode_decode_and_verify_rejection" {
             false
         } catch {
             e => {
-                assert e.code == .JwsInvalid
+                assert e.code == .NotSupported
                 true
             },
         }

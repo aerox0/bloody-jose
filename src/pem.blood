@@ -142,26 +142,12 @@ pub fn pem_decode(pem: str, expected_label: str) -> Vec<u8> fails { JoseError } 
     let n: u64 = pem.len
     let pos: u64 = 0u64
 
-    // Allow leading empty lines only.
-    let found_begin: bool = false
-    while pos < n {
-        let span: (u64, u64) = next_pem_line_end(pem, pos)
-        let line_end: u64 = span.0
-        let next_pos: u64 = span.1
-        if line_end == pos {
-            pos = next_pos
-            continue
-        }
-        if !pem_line_eq(pem, pos, line_end, begin_line) {
-            fail JoseError.new(.JwkInvalid, "unexpected PEM header label")
-        }
-        found_begin = true
-        pos = next_pos
-        break
+    // Reject leading blank lines or text before `-----BEGIN ...-----` (matching `panva/jose` v6.3.1).
+    let first_span: (u64, u64) = next_pem_line_end(pem, 0u64)
+    if !pem_line_eq(pem, 0u64, first_span.0, begin_line) {
+        fail JoseError.new(.JwkInvalid, "unexpected PEM header label")
     }
-    if !found_begin {
-        fail JoseError.new(.JwkInvalid, "missing PEM header")
-    }
+    pos = first_span.1
 
     let b64_buf: Vec<u8> = Vec.with_capacity<u8>(pem.len)
     defer std.crypto.Wipe.wipe_in_place(mut b64_buf)

@@ -364,6 +364,31 @@ priv fn validate_rsa_private_raw(
             qi: .Some(qi),
         }
     }
+    // Non-CRT RSA (n, e, d): verify d is consistent with (n, e) via (2^e)^d mod n == 2.
+    let n_bn: std.bigint.BigInt = match bn_from_bytes(pub_key.n.view_of()) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JwkInvalid, "invalid RSA modulus"),
+    }
+    let e_bn: std.bigint.BigInt = match bn_from_bytes(pub_key.e.view_of()) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JwkInvalid, "invalid RSA exponent"),
+    }
+    let d_bn: std.bigint.BigInt = match bn_from_bytes(d.view_of()) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JwkInvalid, "invalid RSA private exponent"),
+    }
+    let two: std.bigint.BigInt = std.bigint.BigInt.from_u64(2u64)
+    let c_bn: std.bigint.BigInt = match rsa_modpow(two, e_bn, n_bn) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JwkInvalid, "inconsistent RSA private exponent"),
+    }
+    let rt_bn: std.bigint.BigInt = match rsa_modpow(c_bn, d_bn, n_bn) {
+        .Some(v) => v,
+        .None => fail JoseError.new(.JwkInvalid, "inconsistent RSA private exponent"),
+    }
+    if rt_bn != two {
+        fail JoseError.new(.JwkInvalid, "inconsistent RSA private exponent")
+    }
     RsaRawPrivate {
         n: pub_key.n.clone(),
         e: pub_key.e.clone(),
@@ -489,6 +514,48 @@ priv fn json_push_kv_str(mut out: str, first: bool, key: str, value: str) -> boo
     out.push(":")
     json_push_str(mut out, value)?
     false
+}
+
+priv fn json_req_str_allow_empty(obj: std.json.Value, key: str) -> str fails { JoseError } {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_str_view() {
+            .Some(s) => s.to_owned(),
+            .None => fail JoseError.new(.JwkInvalid, "invalid JWK member type"),
+        },
+        .None => fail JoseError.new(.JwkInvalid, "missing required JWK member"),
+    }
+}
+
+priv fn decode_jwk_b64_allow_empty(obj: std.json.Value, key: str) -> Vec<u8> fails { JoseError } {
+    let encoded: str = json_req_str_allow_empty(obj, key)?
+    try {
+        b64url_decode(encoded)?
+    } catch {
+        _ => fail JoseError.new(.JwkInvalid, "invalid base64url JWK parameter"),
+    }
+}
+
+priv fn is_asymmetric_pem_alg(alg: str) -> bool {
+    is_rsa_alg(alg)
+        || ec_curve_for_es_alg(alg).is_some()
+        || is_ecdh_alg(alg)
+        || alg == "EdDSA"
+        || alg == "Ed25519"
+        || alg == "X25519"
+        || mldsa_alg_from_name(alg).is_some()
+}
+
+priv fn validate_asymmetric_pem_alg(alg: str) fails { JoseError } {
+    if !is_asymmetric_pem_alg(alg) {
+        fail JoseError.new(.NotSupported, "unsupported algorithm for asymmetric key import: ${alg}")
+    }
+}
+
+priv fn check_key_extractable(key: Key) fails { JoseError } {
+    match key.ext {
+        .Some(false) => fail JoseError.new(.JwkInvalid, "key is not extractable (ext: false)"),
+        _ => (),
+    }
 }
 
 priv fn json_req_str(obj: std.json.Value, key: str) -> str fails { JoseError } {
@@ -659,6 +726,7 @@ priv fn parse_rsassa_pss_params(data: [u8], seq_tlv: DerTlv, alg: str) fails { J
 
     let has_hash: bool = false
     let has_mgf: bool = false
+    let has_salt: bool = false
     let last_stage: u64 = 0u64
     let first: bool = true
     while cur.pos < cur.end {
@@ -700,6 +768,7 @@ priv fn parse_rsassa_pss_params(data: [u8], seq_tlv: DerTlv, alg: str) fails { J
             if salt_bytes.len() != 1u64 || salt_bytes[0u64].to_u64() != expected_salt {
                 fail JoseError.new(.JwkInvalid, "RSASSA-PSS salt length does not match requested algorithm")
             }
+            has_salt = true
         } else {
             let trailer_bytes: Vec<u8> = der_read_uint_bytes(data, mut fcur)?
             der_expect_end(fcur)?
@@ -709,8 +778,10 @@ priv fn parse_rsassa_pss_params(data: [u8], seq_tlv: DerTlv, alg: str) fails { J
         }
     }
     der_expect_end(cur)?
-    if !has_hash || !has_mgf {
-        fail JoseError.new(.JwkInvalid, "RSASSA-PSS parameters must specify matching hash and MGF1")
+    // Per RFC 4055 §3.1, omitting [2] saltLength defaults to 20 (SHA-1), which never matches
+    // PS256 (32), PS384 (48), or PS512 (64).
+    if !has_hash || !has_mgf || !has_salt {
+        fail JoseError.new(.JwkInvalid, "RSASSA-PSS parameters must specify matching hash, MGF1, and saltLength")
     }
 }
 
@@ -896,7 +967,8 @@ pub fn import_jwk(jwk_json: str, alg: Option<str>) -> Key needs { JoseCrypto } f
                 },
                 .None => (),
             }
-            let k: Vec<u8> = decode_jwk_b64_req(obj, "k")?
+            // Matching `panva/jose` v6.3.1: empty `oct` JWK (`k: ""`) is valid on import.
+            let k: Vec<u8> = decode_jwk_b64_allow_empty(obj, "k")?
             .Symmetric { bytes: k }
         },
         "RSA" => {
@@ -905,6 +977,9 @@ pub fn import_jwk(jwk_json: str, alg: Option<str>) -> Key needs { JoseCrypto } f
                     fail JoseError.new(.JwkInvalid, "RSA JWK does not match algorithm")
                 },
                 .None => (),
+            }
+            if obj.get_view("oth").is_some() {
+                fail JoseError.new(.NotSupported, "multi-prime RSA JWK (\"oth\") is not supported")
             }
             let n: Vec<u8> = decode_jwk_b64_req(obj, "n")?
             let e: Vec<u8> = decode_jwk_b64_req(obj, "e")?
@@ -1050,6 +1125,7 @@ pub fn import_jwk(jwk_json: str, alg: Option<str>) -> Key needs { JoseCrypto } f
 
 /// Serializes `key` to canonical JWK JSON. Public keys never emit private fields.
 pub fn export_jwk(key: Key) -> str fails { JoseError } {
+    check_key_extractable(key)?
     let out: str = "{"
     let first: bool = true
     let emitted_alg: bool = false
@@ -1167,12 +1243,14 @@ pub fn export_jwk(key: Key) -> str fails { JoseError } {
 
 /// Imports a PEM-encoded X.509 `SubjectPublicKeyInfo` (`PUBLIC KEY`) for `alg`.
 pub fn import_spki(pem: str, alg: str) -> Key fails { JoseError } {
+    validate_asymmetric_pem_alg(alg)?
     let der: Vec<u8> = pem_decode(pem, PEM_LABEL_PUBLIC_KEY)?
     parse_spki_der(der.view_of(), alg)?
 }
 
 /// Exports a public asymmetric `Key` as a PEM-encoded `SubjectPublicKeyInfo` (`PUBLIC KEY`).
 pub fn export_spki(key: Key) -> str fails { JoseError } {
+    check_key_extractable(key)?
     let alg_inner: Vec<u8> = Vec.new<u8>()
     let spk_bytes: Vec<u8> = Vec.new<u8>()
     match key.material {
@@ -1215,8 +1293,9 @@ pub fn export_spki(key: Key) -> str fails { JoseError } {
     pem_encode(PEM_LABEL_PUBLIC_KEY, spki_der.view_of())
 }
 
-/// Imports a PEM-encoded PKCS#8 `PrivateKeyInfo` (`PRIVATE KEY`) for `alg`.
+/// Imports a PEM-encoded PKCS#8 `PrivateKeyInfo` / RFC 5958 `OneAsymmetricKey` (`PRIVATE KEY`) for `alg`.
 pub fn import_pkcs8(pem: str, alg: str) -> Key needs { JoseCrypto } fails { JoseError } {
+    validate_asymmetric_pem_alg(alg)?
     let der: Vec<u8> = pem_decode(pem, PEM_LABEL_PRIVATE_KEY)?
     defer std.crypto.Wipe.wipe_in_place(mut der)
 
@@ -1226,15 +1305,40 @@ pub fn import_pkcs8(pem: str, alg: str) -> Key needs { JoseCrypto } fails { Jose
 
     let cur: DerCursor = der_cursor_inner(pki_seq)
     let version: Vec<u8> = der_read_uint_bytes(der.view_of(), mut cur)?
-    if version.len() != 1u64 || version[0u64] != 0u8 {
+    if version.len() != 1u64 || (version[0u64] != 0u8 && version[0u64] != 1u8) {
         fail JoseError.new(.JwkInvalid, "unsupported PKCS#8 version")
     }
+    let pkcs8_ver: u8 = version[0u64]
     let alg_seq: DerTlv = der_expect_tlv(der.view_of(), mut cur, DER_TAG_SEQUENCE)?
     let priv_octet: DerTlv = der_expect_tlv(der.view_of(), mut cur, DER_TAG_OCTET_STRING)?
-    // Optional [0] attributes.
+    // Optional [0] attributes (v1/v2) and optional [1] IMPLICIT BIT STRING publicKey (v2 only, RFC 5958).
+    let v2_pub_bytes: Option<Vec<u8>> = .None
     if cur.pos < cur.end {
-        let attrs: DerTlv = der_expect_tlv(der.view_of(), mut cur, DER_TAG_CTX0_CONSTRUCTED)?
-        der_validate_subtree(der.view_of(), attrs, 1u64)?
+        let next_tlv: DerTlv = der_read_tlv(der.view_of(), mut cur)?
+        if next_tlv.tag == DER_TAG_CTX0_CONSTRUCTED {
+            der_validate_subtree(der.view_of(), next_tlv, 1u64)?
+            if cur.pos < cur.end {
+                if pkcs8_ver != 1u8 {
+                    fail JoseError.new(.JwkInvalid, "unexpected trailing PKCS#8 v1 field")
+                }
+                let pub_tlv: DerTlv = der_expect_tlv(der.view_of(), mut cur, DER_TAG_CTX1_PRIMITIVE)?
+                if pub_tlv.content_start >= pub_tlv.content_end || der[pub_tlv.content_start] != 0u8 {
+                    fail JoseError.new(.JwkInvalid, "invalid PKCS#8 v2 publicKey bit string")
+                }
+                let pb: Vec<u8> = Vec.with_capacity<u8>(pub_tlv.content_end - pub_tlv.content_start - 1u64)
+                pb.push_bytes(der[pub_tlv.content_start + 1u64..pub_tlv.content_end])
+                v2_pub_bytes = .Some(pb)
+            }
+        } else if next_tlv.tag == DER_TAG_CTX1_PRIMITIVE && pkcs8_ver == 1u8 {
+            if next_tlv.content_start >= next_tlv.content_end || der[next_tlv.content_start] != 0u8 {
+                fail JoseError.new(.JwkInvalid, "invalid PKCS#8 v2 publicKey bit string")
+            }
+            let pb: Vec<u8> = Vec.with_capacity<u8>(next_tlv.content_end - next_tlv.content_start - 1u64)
+            pb.push_bytes(der[next_tlv.content_start + 1u64..next_tlv.content_end])
+            v2_pub_bytes = .Some(pb)
+        } else {
+            fail JoseError.new(.JwkInvalid, "unexpected trailing PKCS#8 field")
+        }
     }
     der_expect_end(cur)?
 
@@ -1268,6 +1372,17 @@ pub fn import_pkcs8(pem: str, alg: str) -> Key needs { JoseCrypto } fails { Jose
             der_expect_end(icur)?
 
             let pub_key: RsaRawPublic = validate_rsa_public_raw(n.view_of(), e.view_of())?
+            match v2_pub_bytes {
+                .Some(pb) => {
+                    let v2_pub: RsaRawPublic = parse_rsa_public_der(pb.view_of())?
+                    if !ct_eq_bytes(v2_pub.n.view_of(), pub_key.n.view_of())
+                        || !ct_eq_bytes(v2_pub.e.view_of(), pub_key.e.view_of())
+                    {
+                        fail JoseError.new(.JwkInvalid, "RSA PKCS#8 v2 publicKey does not match private key")
+                    }
+                },
+                .None => (),
+            }
             let priv_key: RsaRawPrivate = validate_rsa_private_raw(
                 pub_key,
                 d.view_of(),
@@ -1329,6 +1444,17 @@ pub fn import_pkcs8(pem: str, alg: str) -> Key needs { JoseCrypto } fails { Jose
                 }
             }
             der_expect_end(icur)?
+            match v2_pub_bytes {
+                .Some(pb) => {
+                    let xy: (Vec<u8>, Vec<u8>) = parse_uncompressed_ec_point(crv, pb.view_of())?
+                    if !ct_eq_bytes(xy.0.view_of(), derived.0.view_of())
+                        || !ct_eq_bytes(xy.1.view_of(), derived.1.view_of())
+                    {
+                        fail JoseError.new(.JwkInvalid, "EC PKCS#8 v2 publicKey does not match private scalar")
+                    }
+                },
+                .None => (),
+            }
             make_key(.EcPrivate { crv: crv, x: derived.0, y: derived.1, d: d }, .Some(alg.clone()))
         },
         .Okp { crv } => {
@@ -1340,6 +1466,12 @@ pub fn import_pkcs8(pem: str, alg: str) -> Key needs { JoseCrypto } fails { Jose
             let x: [u8; 32] = match crv {
                 .Ed25519 => JoseCrypto.ed25519_public(d)?,
                 .X25519 => JoseCrypto.x25519_public(d)?,
+            }
+            match v2_pub_bytes {
+                .Some(pb) => if !ct_eq_bytes(pb.view_of(), x) {
+                    fail JoseError.new(.JwkInvalid, "OKP PKCS#8 v2 publicKey does not match private seed")
+                },
+                .None => (),
             }
             make_key(.OkpPrivate { crv: crv, x: x, d: d }, .Some(alg.clone()))
         },
@@ -1372,6 +1504,12 @@ pub fn import_pkcs8(pem: str, alg: str) -> Key needs { JoseCrypto } fails { Jose
             }
             errdefer std.mem.volatile_zero_slice(mut seed)
             let pub_bytes: Vec<u8> = JoseCrypto.mldsa_public(mldsa_alg, seed)?
+            match v2_pub_bytes {
+                .Some(pb) => if !ct_eq_bytes(pb.view_of(), pub_bytes.view_of()) {
+                    fail JoseError.new(.JwkInvalid, "ML-DSA PKCS#8 v2 publicKey does not match private seed")
+                },
+                .None => (),
+            }
             make_key(
                 .AkpPrivate { alg: mldsa_alg, pub_bytes: pub_bytes, priv_seed: seed },
                 .Some(mldsa_alg.alg_name()),
@@ -1382,6 +1520,7 @@ pub fn import_pkcs8(pem: str, alg: str) -> Key needs { JoseCrypto } fails { Jose
 
 /// Exports a private asymmetric `Key` as a PEM-encoded PKCS#8 `PrivateKeyInfo` (`PRIVATE KEY`).
 pub fn export_pkcs8(key: Key) -> str fails { JoseError } {
+    check_key_extractable(key)?
     let alg_inner: Vec<u8> = Vec.new<u8>()
     let priv_payload: Vec<u8> = Vec.new<u8>()
     defer std.crypto.Wipe.wipe_in_place(mut priv_payload)
@@ -1457,6 +1596,7 @@ pub fn export_pkcs8(key: Key) -> str fails { JoseError } {
 
 /// Imports the `SubjectPublicKeyInfo` from a PEM-encoded X.509 `CERTIFICATE` for `alg`.
 pub fn import_x509(pem: str, alg: str) -> Key fails { JoseError } {
+    validate_asymmetric_pem_alg(alg)?
     let cert_der: Vec<u8> = pem_decode(pem, PEM_LABEL_CERTIFICATE)?
     let spki_der: Vec<u8> = x509_extract_spki(cert_der.view_of())?
     parse_spki_der(spki_der.view_of(), alg)?
@@ -1466,9 +1606,7 @@ pub fn import_x509(pem: str, alg: str) -> Key fails { JoseError } {
 pub fn import_raw_public(bytes: [u8], alg: str, crv: Option<str>) -> Key fails { JoseError } {
     match mldsa_alg_from_name(alg) {
         .Some(mldsa_alg) => {
-            if crv.is_some() {
-                fail JoseError.new(.NotSupported, "ML-DSA does not accept a crv option")
-            }
+            // Matching `panva/jose` v6.3.1: `crv` is ignored for ML-DSA raw public import.
             if bytes.len() != mldsa_alg.pub_len() {
                 fail JoseError.new(.JwkInvalid, "invalid ML-DSA public key length")
             }
@@ -1494,7 +1632,7 @@ pub fn import_raw_public(bytes: [u8], alg: str, crv: Option<str>) -> Key fails {
         match crv {
             .None | .Some("X25519") => {
                 let x: [u8; 32] = slice_to_32(bytes)?
-                return make_key(.OkpPublic { crv: .X25519, x: x }, .Some(alg.clone()))
+                return make_key(.OkpPublic { crv: .X25519, x: x }, .None)
             },
             .Some(_) => fail JoseError.new(.NotSupported, "unsupported OKP curve"),
         }
@@ -1504,7 +1642,7 @@ pub fn import_raw_public(bytes: [u8], alg: str, crv: Option<str>) -> Key fails {
             match crv {
                 .None => (),
                 .Some(name) => if name != ec_curve_name(expected_crv) {
-                    fail JoseError.new(.JwkInvalid, "EC curve does not match algorithm")
+                    fail JoseError.new(.NotSupported, "EC curve does not match algorithm")
                 },
             }
             let xy: (Vec<u8>, Vec<u8>) = parse_uncompressed_ec_point(expected_crv, bytes)?
@@ -1556,10 +1694,11 @@ pub fn import_raw_seed(bytes: [u8], alg: str) -> Key needs { JoseCrypto } fails 
         .Ed25519 => JoseCrypto.ed25519_public(d)?,
         .X25519 => JoseCrypto.x25519_public(d)?,
     }
-    make_key(.OkpPrivate { crv: crv, x: x, d: d }, .Some(alg.clone()))
+    let out_alg: Option<str> = if alg == "X25519" { .None } else { .Some(alg.clone()) }
+    make_key(.OkpPrivate { crv: crv, x: x, d: d }, out_alg)
 }
 
-priv fn generate_okp_pair(alg: str, crv: OkpCurve) -> KeyPair needs { JoseCrypto, std.sys.Random } fails { JoseError } {
+priv fn generate_okp_pair(alg: Option<str>, crv: OkpCurve) -> KeyPair needs { JoseCrypto, std.sys.Random } fails { JoseError } {
     let seed_vec: Vec<u8> = pure_random_bytes(32u64)?
     defer std.crypto.Wipe.wipe_in_place(mut seed_vec)
     let d: [u8; 32] = slice_to_32(seed_vec.view_of())?
@@ -1568,8 +1707,8 @@ priv fn generate_okp_pair(alg: str, crv: OkpCurve) -> KeyPair needs { JoseCrypto
         .X25519 => JoseCrypto.x25519_public(d)?,
     }
     KeyPair {
-        public_key: make_key(.OkpPublic { crv: crv, x: x }, .Some(alg.clone())),
-        private_key: make_key(.OkpPrivate { crv: crv, x: x, d: d }, .Some(alg.clone())),
+        public_key: make_key(.OkpPublic { crv: crv, x: x }, alg.clone()),
+        private_key: make_key(.OkpPrivate { crv: crv, x: x, d: d }, alg),
     }
 }
 
@@ -1628,7 +1767,7 @@ pub fn generate_key_pair(
             match opts.crv {
                 .None => (),
                 .Some(name) => if name != ec_curve_name(expected_crv) {
-                    fail JoseError.new(.JwkInvalid, "EC curve does not match algorithm")
+                    fail JoseError.new(.NotSupported, "EC curve does not match algorithm")
                 },
             }
             return generate_ec_pair(alg, expected_crv)?
@@ -1637,21 +1776,19 @@ pub fn generate_key_pair(
     }
     if alg == "EdDSA" || alg == "Ed25519" {
         match opts.crv {
-            .None | .Some("Ed25519") => return generate_okp_pair(alg, .Ed25519)?,
+            .None | .Some("Ed25519") => return generate_okp_pair(.Some(alg.clone()), .Ed25519)?,
             .Some(_) => fail JoseError.new(.NotSupported, "unsupported OKP curve"),
         }
     }
     if alg == "X25519" {
         match opts.crv {
-            .None | .Some("X25519") => return generate_okp_pair(alg, .X25519)?,
+            .None | .Some("X25519") => return generate_okp_pair(.None, .X25519)?,
             .Some(_) => fail JoseError.new(.NotSupported, "unsupported OKP curve"),
         }
     }
     match mldsa_alg_from_name(alg) {
         .Some(mldsa_alg) => {
-            if opts.crv.is_some() {
-                fail JoseError.new(.NotSupported, "ML-DSA does not accept a crv option")
-            }
+            // Matching `panva/jose` v6.3.1: `crv` is ignored for ML-DSA key generation.
             return generate_mldsa_pair(mldsa_alg)?
         },
         .None => (),
@@ -1662,7 +1799,7 @@ pub fn generate_key_pair(
             .None => "P-256",
         }
         if crv_name == "X25519" {
-            return generate_okp_pair(alg, .X25519)?
+            return generate_okp_pair(.Some(alg.clone()), .X25519)?
         }
         let ec_crv: EcCurve = match ec_curve_from_name(crv_name) {
             .Some(c) => c,
@@ -1754,7 +1891,8 @@ pub fn calculate_jwk_thumbprint(jwk_json: str, digest: ThumbprintDigest) -> str 
             let _ = json_push_kv_str(mut canonical, first, "x", x)?
         },
         "oct" => {
-            let k: str = json_req_str(obj, "k")?
+            // Matching `panva/jose` v6.3.1: `{ kty: "oct", k: "" }` is valid for RFC 7638 thumbprints.
+            let k: str = json_req_str_allow_empty(obj, "k")?
             first = json_push_kv_str(mut canonical, first, "k", k)?
             let _ = json_push_kv_str(mut canonical, first, "kty", "oct")?
         },

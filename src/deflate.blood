@@ -283,7 +283,7 @@ priv fn read_dynamic_tables(data: [u8], mut br: BitReader) -> (HuffTable, HuffTa
         code_lengths[DEFLATE_CLEN_ORDER[i]] = br_read_bits(data, mut br, 3u32)?.to_u8()
         i += 1u64
     }
-    let code_huff: HuffTable = build_huff(code_lengths, 0u64, 19u64, false, false)?
+    let code_huff: HuffTable = build_huff(code_lengths, 0u64, 19u64, false, true)?
 
     let total: u64 = hlit + hdist
     let lengths: [u8; 316] = [0u8; 316]
