@@ -1597,6 +1597,137 @@ priv fn compact_pending(mut pending: std.bytes.Bytes, read_offset: u64) -> std.b
     next
 }
 
+@derive(std.Json)
+priv struct JwksCallbackRequest {
+    callback: str,
+    url: str,
+    timeout_ms: u64,
+    headers: Vec<Vec<str>>,
+}
+
+priv fn read_stdin_line(max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Stdio } fails { bloody_jose.JoseError } {
+    let line: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+    loop {
+        chunk.clear()
+        let n: u64 = match try std.sys.Stdio.read_in_max(mut chunk, 1u64) {
+            .Ok(count) => count,
+            .Err(_) => fail bloody_jose.JoseError.new(.JwksInvalid, "JWKS callback stdin read failed"),
+        }
+        if n == 0u64 {
+            break
+        }
+        let b: u8 = chunk.view_of()[0u64]
+        if b == 0x0au8 {
+            break
+        }
+        if line.len() >= max_bytes {
+            fail bloody_jose.JoseError.new(.JwksInvalid, "JWKS callback response exceeds maximum allowed size")
+        }
+        line.push_bytes(chunk.view_of()[0u64..1u64])
+    }
+    line
+}
+
+/// NDJSON-proxied `bloody_jose.JwksFetcher` layer for the compat probe binaries.
+///
+/// Emits `{"callback":"fetch_jwks",...}` on stdout and reads a single NDJSON
+/// response line from stdin, keeping `http`/`tls` dependencies out of this repo.
+pub layer ProbeJwksFetcher: bloody_jose.JwksFetcher needs { std.sys.Stdio } {
+    fn fetch_jwks(
+        url: str,
+        timeout_ms: u64,
+        headers: Vec<(str, str)>,
+    ) -> bloody_jose.JwksFetchResponse fails { bloody_jose.JoseError } {
+        let req_headers: Vec<Vec<str>> = Vec.new<Vec<str>>()
+        let i: u64 = 0u64
+        while i < headers.len() {
+            let (name, value): (str, str) = headers[i]
+            let pair: Vec<str> = Vec.new<str>()
+            pair.push(name.clone())
+            pair.push(value.clone())
+            req_headers.push(pair)
+            i += 1u64
+        }
+        let req_json: str = std.json.encode(JwksCallbackRequest {
+            callback: "fetch_jwks",
+            url: url.clone(),
+            timeout_ms: timeout_ms,
+            headers: req_headers,
+        })
+        let line_out: str = "${req_json}\n"
+        match try std.sys.Stdio.write_out(line_out) {
+            .Ok(()) => {},
+            .Err(_) => fail bloody_jose.JoseError.new(.JwksInvalid, "JWKS callback stdout write failed"),
+        }
+
+        let resp_buf: std.bytes.Bytes = read_stdin_line(MAX_LINE_BYTES)?
+        let raw_view: [u8] = resp_buf.view_of()
+        let end: u64 = raw_view.len()
+        if end > 0u64 && raw_view[end - 1u64] == 0x0du8 {
+            end -= 1u64
+        }
+        let trimmed: [u8] = raw_view[0u64..end]
+        if is_ascii_whitespace_line(trimmed) {
+            fail bloody_jose.JoseError.new(.JwksInvalid, "empty JWKS callback response")
+        }
+
+        let root: std.json.Cursor = std.json.Cursor.new(trimmed)
+        let ok: bool = match try opt_bool(root, "ok") {
+            .Ok(.Some(v)) => v,
+            _ => fail bloody_jose.JoseError.new(.JwksInvalid, "missing or invalid ok field in JWKS callback response"),
+        }
+        if !ok {
+            let is_timeout: bool = match try opt_bool(root, "timeout") {
+                .Ok(.Some(v)) => v,
+                _ => false,
+            }
+            let msg: str = match try opt_str(root, "message") {
+                .Ok(.Some(m)) => m,
+                _ => if is_timeout {
+                    "JWKS HTTP request timed out"
+                } else {
+                    "JWKS HTTP request failed"
+                },
+            }
+            if is_timeout {
+                fail bloody_jose.JoseError.new(.JwksTimeout, msg)
+            }
+            fail bloody_jose.JoseError.new(.JwksInvalid, msg)
+        }
+
+        let status: u64 = match try opt_u64(root, "status") {
+            .Ok(.Some(s)) => s,
+            _ => fail bloody_jose.JoseError.new(.JwksInvalid, "missing or invalid status field in JWKS callback response"),
+        }
+        if status != 200u64 {
+            fail bloody_jose.JoseError.new(
+                .JwksInvalid,
+                "Expected 200 OK from the JSON Web Key Set HTTP response",
+            )
+        }
+        let body: str = match try opt_str(root, "body") {
+            .Ok(.Some(b)) => b,
+            _ => fail bloody_jose.JoseError.new(.JwksInvalid, "missing or invalid body field in JWKS callback response"),
+        }
+        if body.len > bloody_jose.MAX_JWKS_BYTES {
+            fail bloody_jose.JoseError.new(
+                .JwksInvalid,
+                "JWKS response body exceeds maximum allowed size",
+            )
+        }
+        let cache_control: Option<str> = match try opt_str(root, "cache_control") {
+            .Ok(v) => v,
+            .Err(_) => fail bloody_jose.JoseError.new(.JwksInvalid, "invalid cache_control field in JWKS callback response"),
+        }
+        bloody_jose.JwksFetchResponse {
+            status: 200u16,
+            body: body,
+            cache_control: cache_control,
+        }
+    }
+}
+
 pub fn run_probe_loop(probe_name: str) -> u8 needs { bloody_jose.JoseCrypto, bloody_jose.JwksFetcher, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     let pending: std.bytes.Bytes = std.bytes.Bytes.new()
     let remote_sets: Map<str, bloody_jose.RemoteJwkSet> = Map.new<str, bloody_jose.RemoteJwkSet>()

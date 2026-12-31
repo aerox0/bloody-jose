@@ -5,10 +5,7 @@ pub fn main() -> u8 {
         std.sys.Host,
         crypto.Unaudited,
         bloody_jose.PureCrypto,
-        tls.Unaudited,
-        http.DnsLookup,
-        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-        bloody_jose_http.HttpJwksFetcher(bloody_jose_http.HttpJwksFetcherConfig { allow_http: true }),
+        bloody_jose_probe_common.ProbeJwksFetcher,
     } {
         bloody_jose_probe_common.run_probe_loop("bloody_jose_probe")
     }

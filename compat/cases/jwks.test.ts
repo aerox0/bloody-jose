@@ -23,7 +23,7 @@ async function expectJoseErr(fn: () => Promise<unknown>): Promise<string> {
   throw new Error("Expected jose operation to throw");
 }
 
-describe("JWKS & RemoteJwkSet parity (bloody-jose + bloody_jose_http <-> jose@6.3.1)", () => {
+describe("JWKS & RemoteJwkSet parity (bloody-jose + ProbeJwksFetcher <-> jose@6.3.1)", () => {
   let probe: ProbeClient;
   let kp1: jose.GenerateKeyPairResult;
   let kp2: jose.GenerateKeyPairResult;

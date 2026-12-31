@@ -151,7 +151,7 @@ pub fn main() -> u8 {
         const repoUrl = `file://${repoRoot}`;
 
         const addCommands = [
-          ["blood", "pkg", "add", repoUrl, "--name", "bloody_jose", "--rev", headRev, "--path", "core", "--caps", "Clock,Random"],
+          ["blood", "pkg", "add", repoUrl, "--name", "bloody_jose", "--rev", headRev, "--caps", "Clock,Random"],
           ["blood", "pkg", "add", repoUrl, "--name", "bloody_jose_awslc", "--rev", headRev, "--path", "awslc", "--allow-ffi", "--caps", "Clock,Random"],
           ["blood", "pkg", "add", "crypto"],
           ["blood", "pkg", "add", "crypto.awslc", "--allow-ffi"],

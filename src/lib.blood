@@ -1,7 +1,7 @@
 //! Pure-Blood JOSE (`RFC 7515`–`7519`, `RFC 7638`, `RFC 7797`, `RFC 8037`, `RFC 9278`)
 //! implementation aligned with `panva/jose` v6.3.1.
 //!
-//! All modules in `core/src/` share `namespace bloody_jose`, exposing:
+//! All modules in `src/` share `namespace bloody_jose`, exposing:
 //! - **Keys & Thumbprints**: `Key`, `KeyMaterial`, `KeyPair`, `GenerateKeyPairOptions`,
 //!   `ThumbprintDigest`, `key_from_secret`, `key_from_rsa_public_components`,
 //!   `import_jwk`/`export_jwk`, `import_spki`/`export_spki`, `import_pkcs8`/`export_pkcs8`,
@@ -31,7 +31,7 @@
 //!   and security bound constants (`MAX_*`, `DEFAULT_*`, `MIN_RSA_MODULUS_BITS`).
 //!
 //! Static effect isolation ensures offline verification never requires `JwksFetcher` or
-//! `std.sys.Random`; remote HTTP/TLS fetching lives separately in `bloody_jose_http`.
+//! `std.sys.Random`; remote HTTP/TLS fetching lives separately in `aerox0/bloody-jose-http`.
 namespace bloody_jose
 
 /// Semantic version of the `bloody_jose` library package.

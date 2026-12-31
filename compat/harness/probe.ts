@@ -17,6 +17,16 @@ interface ProbeResponse<T> {
   error?: ProbeErrorPayload;
 }
 
+interface JwksCallbackRequest {
+  callback: "fetch_jwks";
+  url: string;
+  timeout_ms?: number;
+  headers?: Array<[string, string]>;
+}
+
+const MAX_JWKS_BYTES = 1_048_576;
+const DEFAULT_JWKS_TIMEOUT_MS = 5_000;
+
 interface PendingCall {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
@@ -170,28 +180,102 @@ export class ProbeClient {
     this.pending.clear();
   }
 
+  private writeCallbackResponse(payload: Record<string, unknown>): void {
+    if (this.closed) return;
+    try {
+      this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
+      void this.proc.stdin.flush();
+    } catch {
+      // Probe may have exited before callback finished.
+    }
+  }
+
+  private async handleJwksCallback(req: JwksCallbackRequest): Promise<void> {
+    const timeoutMs = req.timeout_ms && req.timeout_ms > 0 ? req.timeout_ms : DEFAULT_JWKS_TIMEOUT_MS;
+    const headers = new Headers();
+    if (Array.isArray(req.headers)) {
+      for (const pair of req.headers) {
+        if (Array.isArray(pair) && pair.length === 2) {
+          headers.set(pair[0], pair[1]);
+        }
+      }
+    }
+    try {
+      const resp = await fetch(req.url, {
+        headers,
+        redirect: "error",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      let bodyText = "";
+      if (resp.body) {
+        const reader = resp.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            total += value.byteLength;
+            if (total > MAX_JWKS_BYTES) {
+              await reader.cancel();
+              this.writeCallbackResponse({
+                ok: false,
+                timeout: false,
+                message: "JWKS response body exceeds maximum allowed size",
+              });
+              return;
+            }
+            chunks.push(value);
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        bodyText = Buffer.concat(chunks, total).toString("utf8");
+      }
+      this.writeCallbackResponse({
+        ok: true,
+        status: resp.status,
+        body: bodyText,
+        cache_control: resp.headers.get("cache-control"),
+      });
+    } catch (err) {
+      const isTimeout =
+        err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+      this.writeCallbackResponse({
+        ok: false,
+        timeout: isTimeout,
+        message: isTimeout ? "JWKS HTTP request timed out" : String(err),
+      });
+    }
+  }
+
   private handleResponseLine(line: string): void {
     if (line.trim().length === 0) return;
-    let parsed: ProbeResponse<unknown>;
+    let parsed: ProbeResponse<unknown> | JwksCallbackRequest;
     try {
-      parsed = JSON.parse(line) as ProbeResponse<unknown>;
+      parsed = JSON.parse(line) as ProbeResponse<unknown> | JwksCallbackRequest;
     } catch (err) {
       this.rejectAllPending(
         new Error(`probe emitted malformed JSON line: ${line.slice(0, 200)} (${String(err)})`),
       );
       return;
     }
-    const waiter = this.pending.get(parsed.id);
+    if ("callback" in parsed && parsed.callback === "fetch_jwks") {
+      void this.handleJwksCallback(parsed);
+      return;
+    }
+    const resp = parsed as ProbeResponse<unknown>;
+    const waiter = this.pending.get(resp.id);
     if (!waiter) {
       return;
     }
-    this.pending.delete(parsed.id);
-    if (parsed.ok) {
-      waiter.resolve(parsed.result);
-    } else if (parsed.error) {
-      waiter.reject(new ProbeRpcError(parsed.error));
+    this.pending.delete(resp.id);
+    if (resp.ok) {
+      waiter.resolve(resp.result);
+    } else if (resp.error) {
+      waiter.reject(new ProbeRpcError(resp.error));
     } else {
-      waiter.reject(new Error(`probe returned error without payload for id=${parsed.id}`));
+      waiter.reject(new Error(`probe returned error without payload for id=${resp.id}`));
     }
   }
 

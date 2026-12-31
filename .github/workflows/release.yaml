@@ -69,7 +69,7 @@ jobs:
           path: |
             ~/.blood
             ~/.cache/blood
-          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-release-${{ hashFiles('package.lock', 'workspace.blood', 'core/package.blood', 'remote/package.blood', 'awslc/package.blood') }}
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-release-${{ hashFiles('package.lock', 'workspace.blood', 'package.blood', 'awslc/package.blood') }}
           restore-keys: |
             blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
           save-always: true
@@ -142,7 +142,7 @@ jobs:
           ## Bloody JOSE ${TAG}
 
           - **Upstream \`panva/jose\` parity target:** \`v${JOSE_PARITY_VERSION}\`
-          - **Blood toolchain:** \`${BLOOD_VERSION}\` (FFI-free pure-Blood core; optional \`remote/\` HTTP JWKS and \`awslc/\` AWS-LC DI backend)
+          - **Blood toolchain:** \`${BLOOD_VERSION}\` (FFI-free pure-Blood core at repo root; optional \`awslc/\` AWS-LC DI backend; optional HTTP JWKS in companion repo \`aerox0/bloody-jose-http\`)
 
           ### Install as a Blood Library
 
@@ -150,16 +150,14 @@ jobs:
 
           \`\`\`sh
           blood pkg add github:${GITHUB_REPOSITORY}@${TAG} \\
-            --path core \\
             --name bloody_jose \\
             --caps Clock,Random
           \`\`\`
 
-          Optional Remote HTTP JWKS (\`remote/\`):
+          Optional Remote HTTP JWKS (companion repo \`aerox0/bloody-jose-http\`):
 
           \`\`\`sh
-          blood pkg add github:${GITHUB_REPOSITORY}@${TAG} \\
-            --path remote \\
+          blood pkg add github:aerox0/bloody-jose-http@${TAG} \\
             --name bloody_jose_http \\
             --caps Clock,Fs,Net,Process,Random,Scheduler
           \`\`\`
