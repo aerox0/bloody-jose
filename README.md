@@ -92,7 +92,12 @@ blood pkg add github:aerox0/bloody-jose@v0.1.0 --path awslc --name bloody_jose_a
 
 ### 1. Offline Pure Blood (`PureCrypto` + `crypto.Unaudited`)
 
-Requires only `caps: [.Clock, .Random]` (plus `.Stdio` if printing) and zero `Grant` entries:
+Requires only `caps: [.Clock, .Random]` (plus `.Stdio` if printing) and zero `Grant` entries (add `crypto` directly when wiring `crypto.Unaudited`):
+
+```sh
+blood pkg add github:aerox0/bloody-jose@v0.1.0 --path core --name bloody_jose --caps Clock,Random
+blood pkg add crypto
+```
 
 ```blood
 namespace my_app
