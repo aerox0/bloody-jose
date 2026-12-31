@@ -9,6 +9,17 @@ priv enum JwsAlgKind {
     RsaPss { hash: HashAlg },
     Ecdsa { crv: EcCurve, hash: HashAlg },
     Ed25519,
+    MlDsa44,
+    MlDsa65,
+    MlDsa87,
+}
+
+priv fn jws_mldsa_alg(kind: JwsAlgKind) -> MldsaAlg {
+    match kind {
+        .MlDsa44 => .MlDsa44,
+        .MlDsa65 => .MlDsa65,
+        _ => .MlDsa87,
+    }
 }
 
 priv fn lookup_jws_alg(alg: str) -> Option<JwsAlgKind> {
@@ -26,6 +37,9 @@ priv fn lookup_jws_alg(alg: str) -> Option<JwsAlgKind> {
         "ES384" => .Some(.Ecdsa { crv: .P384, hash: .Sha384 }),
         "ES512" => .Some(.Ecdsa { crv: .P521, hash: .Sha512 }),
         "EdDSA" | "Ed25519" => .Some(.Ed25519),
+        "ML-DSA-44" => .Some(.MlDsa44),
+        "ML-DSA-65" => .Some(.MlDsa65),
+        "ML-DSA-87" => .Some(.MlDsa87),
         _ => .None,
     }
 }
@@ -724,6 +738,26 @@ priv fn validate_jws_key(
                 _ => fail JoseError.new(.JwsInvalid, "algorithm ${alg} verification requires an Ed25519 public key"),
             }
         },
+        .MlDsa44 | .MlDsa65 | .MlDsa87 => {
+            let expected_alg: MldsaAlg = jws_mldsa_alg(kind)
+            if is_sign {
+                match key.material {
+                    .AkpPrivate { alg: key_alg, .. } => if key_alg != expected_alg {
+                        fail JoseError.new(.JwsInvalid, "AKP key algorithm does not match ${alg}")
+                    },
+                    _ => fail JoseError.new(.JwsInvalid, "algorithm ${alg} signing requires an AKP private key"),
+                }
+            } else {
+                match key.material {
+                    .AkpPublic { alg: key_alg, .. } | .AkpPrivate { alg: key_alg, .. } => {
+                        if key_alg != expected_alg {
+                            fail JoseError.new(.JwsInvalid, "AKP key algorithm does not match ${alg}")
+                        }
+                    },
+                    _ => fail JoseError.new(.JwsInvalid, "algorithm ${alg} verification requires an AKP key"),
+                }
+            }
+        },
     }
 }
 
@@ -757,6 +791,18 @@ priv fn jws_crypto_sign(
                 out
             },
             _ => fail JoseError.new(.JwsInvalid, "expected Ed25519 private key"),
+        },
+        .MlDsa44 | .MlDsa65 | .MlDsa87 => {
+            let expected_alg: MldsaAlg = jws_mldsa_alg(kind)
+            match key.material {
+                .AkpPrivate { alg: key_alg, priv_seed, .. } => {
+                    if key_alg != expected_alg {
+                        fail JoseError.new(.JwsInvalid, "AKP key algorithm does not match JWS header \"alg\"")
+                    }
+                    JoseCrypto.mldsa_sign(expected_alg, priv_seed, signing_input)?
+                },
+                _ => fail JoseError.new(.JwsInvalid, "expected AKP private key"),
+            }
         },
     }
 }
@@ -804,6 +850,19 @@ priv fn jws_crypto_verify(
                 JoseCrypto.ed25519_verify(x, signing_input, sig64)
             },
             _ => fail JoseError.new(.JwsInvalid, "expected Ed25519 public key"),
+        },
+        .MlDsa44 | .MlDsa65 | .MlDsa87 => {
+            let expected_alg: MldsaAlg = jws_mldsa_alg(kind)
+            match key.material {
+                .AkpPublic { alg: key_alg, pub_bytes }
+                | .AkpPrivate { alg: key_alg, pub_bytes, .. } => {
+                    if key_alg != expected_alg {
+                        return false
+                    }
+                    JoseCrypto.mldsa_verify(expected_alg, pub_bytes.view_of(), signing_input, sig)
+                },
+                _ => fail JoseError.new(.JwsInvalid, "expected AKP key"),
+            }
         },
     }
 }

@@ -135,6 +135,32 @@ pub fn raw_verify_ed25519(
     JoseCrypto.ed25519_verify(pub_x, message, sig64)
 }
 
+/// Verifies a pure FIPS 204 ML-DSA signature (`ML-DSA-44`, `ML-DSA-65`, or `ML-DSA-87`).
+///
+/// Fails closed to `false` on unsupported algorithms, mismatched parameter sets, or non-public keys.
+pub fn raw_verify_mldsa(
+    alg: str,
+    key: Key,
+    message: [u8],
+    signature: [u8],
+) -> bool needs { JoseCrypto } {
+    let expected_alg: MldsaAlg = match alg {
+        "ML-DSA-44" => MldsaAlg.MlDsa44,
+        "ML-DSA-65" => MldsaAlg.MlDsa65,
+        "ML-DSA-87" => MldsaAlg.MlDsa87,
+        _ => return false,
+    }
+    match key.material {
+        .AkpPublic { alg: key_alg, pub_bytes } => {
+            if key_alg != expected_alg {
+                return false
+            }
+            JoseCrypto.mldsa_verify(key_alg, pub_bytes.view_of(), message, signature)
+        },
+        _ => false,
+    }
+}
+
 /// Extracts the big-endian P-256 affine coordinates `(x, y)` from a public or private EC key.
 ///
 /// Returns `.None` for non-P-256 keys, non-EC keys, or malformed coordinate lengths.

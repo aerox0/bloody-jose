@@ -20,6 +20,8 @@ pub enum KeyMaterial {
     EcPrivate { crv: EcCurve, x: Vec<u8>, y: Vec<u8>, d: Vec<u8> },
     OkpPublic { crv: OkpCurve, x: [u8; 32] },
     OkpPrivate { crv: OkpCurve, x: [u8; 32], d: [u8; 32] },
+    AkpPublic { alg: MldsaAlg, pub_bytes: Vec<u8> },
+    AkpPrivate { alg: MldsaAlg, pub_bytes: Vec<u8>, priv_seed: [u8; 32] },
 }
 
 /// Immutable pre-parsed JOSE key carrying optional JWK metadata.
@@ -54,6 +56,9 @@ pub enum ThumbprintDigest {
     Sha256,
     Sha384,
     Sha512,
+    Sha3_256,
+    Sha3_384,
+    Sha3_512,
 }
 
 priv fn make_key(material: KeyMaterial, alg: Option<str>) -> Key {
@@ -88,6 +93,39 @@ priv fn okp_curve_name(crv: OkpCurve) -> str {
     match crv {
         .Ed25519 => "Ed25519",
         .X25519 => "X25519",
+    }
+}
+
+priv fn mldsa_alg_from_name(alg: str) -> Option<MldsaAlg> {
+    match alg {
+        "ML-DSA-44" => .Some(.MlDsa44),
+        "ML-DSA-65" => .Some(.MlDsa65),
+        "ML-DSA-87" => .Some(.MlDsa87),
+        _ => .None,
+    }
+}
+
+priv fn mldsa_expanded_sk_len(alg: MldsaAlg) -> u64 {
+    match alg {
+        .MlDsa44 => 2560u64,
+        .MlDsa65 => 4032u64,
+        .MlDsa87 => 4896u64,
+    }
+}
+
+priv fn mldsa_oid_bytes(alg: MldsaAlg) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(9u64)
+    match alg {
+        .MlDsa44 => out.push_bytes(OID_ML_DSA_44),
+        .MlDsa65 => out.push_bytes(OID_ML_DSA_65),
+        .MlDsa87 => out.push_bytes(OID_ML_DSA_87),
+    }
+    out
+}
+
+priv fn validate_mldsa_alg(alg: str, expected: MldsaAlg) fails { JoseError } {
+    if alg != expected.alg_name() {
+        fail JoseError.new(.JwkInvalid, "ML-DSA key does not match requested algorithm")
     }
 }
 
@@ -574,6 +612,7 @@ priv enum ParsedKeyAlg {
     Rsa,
     Ec { crv: EcCurve },
     Okp { crv: OkpCurve },
+    Mldsa { alg: MldsaAlg },
 }
 
 priv fn validate_pss_hash_alg_id(
@@ -732,6 +771,24 @@ priv fn parse_key_algorithm_identifier(
         return .Okp { crv: .X25519 }
     }
 
+    if der_content_eq(data, oid_tlv, OID_ML_DSA_44) {
+        der_expect_end(alg_cur)?
+        validate_mldsa_alg(alg, .MlDsa44)?
+        return .Mldsa { alg: .MlDsa44 }
+    }
+
+    if der_content_eq(data, oid_tlv, OID_ML_DSA_65) {
+        der_expect_end(alg_cur)?
+        validate_mldsa_alg(alg, .MlDsa65)?
+        return .Mldsa { alg: .MlDsa65 }
+    }
+
+    if der_content_eq(data, oid_tlv, OID_ML_DSA_87) {
+        der_expect_end(alg_cur)?
+        validate_mldsa_alg(alg, .MlDsa87)?
+        return .Mldsa { alg: .MlDsa87 }
+    }
+
     fail JoseError.new(.NotSupported, "unsupported key algorithm OID")
 }
 
@@ -770,6 +827,14 @@ priv fn parse_spki_der(der: [u8], alg: str) -> Key fails { JoseError } {
         .Okp { crv } => {
             let x: [u8; 32] = slice_to_32(spk_slice)?
             make_key(.OkpPublic { crv: crv, x: x }, .Some(alg.clone()))
+        },
+        .Mldsa { alg: mldsa_alg } => {
+            if spk_slice.len() != mldsa_alg.pub_len() {
+                fail JoseError.new(.JwkInvalid, "invalid ML-DSA public key length")
+            }
+            let pub_bytes: Vec<u8> = Vec.with_capacity<u8>(spk_slice.len())
+            pub_bytes.push_bytes(spk_slice)
+            make_key(.AkpPublic { alg: mldsa_alg, pub_bytes: pub_bytes }, .Some(mldsa_alg.alg_name()))
         },
     }
 }
@@ -938,6 +1003,38 @@ pub fn import_jwk(jwk_json: str, alg: Option<str>) -> Key needs { JoseCrypto } f
                 .OkpPrivate { crv: crv, x: x, d: d }
             }
         },
+        "AKP" => {
+            let akp_alg_name: str = match jwk_alg.clone() {
+                .Some(a) => {
+                    if a.len == 0u64 {
+                        fail JoseError.new(.JwkInvalid, "missing required AKP JWK alg parameter")
+                    }
+                    a
+                },
+                .None => fail JoseError.new(.JwkInvalid, "missing required AKP JWK alg parameter"),
+            }
+            let mldsa_alg: MldsaAlg = match mldsa_alg_from_name(akp_alg_name) {
+                .Some(m) => m,
+                .None => fail JoseError.new(.NotSupported, "unsupported AKP JWK algorithm"),
+            }
+            let pub_bytes: Vec<u8> = decode_jwk_b64_req(obj, "pub")?
+            if pub_bytes.len() != mldsa_alg.pub_len() {
+                fail JoseError.new(.JwkInvalid, "invalid AKP JWK public key length")
+            }
+            let priv_vec: Vec<u8> = decode_jwk_b64_or_empty(obj, "priv")?
+            defer std.crypto.Wipe.wipe_in_place(mut priv_vec)
+            if priv_vec.len() == 0u64 {
+                .AkpPublic { alg: mldsa_alg, pub_bytes: pub_bytes }
+            } else {
+                let seed: [u8; 32] = slice_to_32(priv_vec.view_of())?
+                errdefer std.mem.volatile_zero_slice(mut seed)
+                let derived: Vec<u8> = JoseCrypto.mldsa_public(mldsa_alg, seed)?
+                if !ct_eq_bytes(derived.view_of(), pub_bytes.view_of()) {
+                    fail JoseError.new(.JwkInvalid, "AKP JWK private seed does not match public key")
+                }
+                .AkpPrivate { alg: mldsa_alg, pub_bytes: pub_bytes, priv_seed: seed }
+            }
+        },
         _ => fail JoseError.new(.NotSupported, "unsupported JWK key type"),
     }
 
@@ -955,6 +1052,7 @@ pub fn import_jwk(jwk_json: str, alg: Option<str>) -> Key needs { JoseCrypto } f
 pub fn export_jwk(key: Key) -> str fails { JoseError } {
     let out: str = "{"
     let first: bool = true
+    let emitted_alg: bool = false
     match key.material {
         .Symmetric { bytes } => {
             first = json_push_kv_str(mut out, first, "kty", "oct")?
@@ -1005,14 +1103,29 @@ pub fn export_jwk(key: Key) -> str fails { JoseError } {
             first = json_push_kv_str(mut out, first, "x", b64url_encode(x))?
             first = json_push_kv_str(mut out, first, "d", b64url_encode(d))?
         },
+        .AkpPublic { alg, pub_bytes } => {
+            first = json_push_kv_str(mut out, first, "kty", "AKP")?
+            first = json_push_kv_str(mut out, first, "alg", alg.alg_name())?
+            first = json_push_kv_str(mut out, first, "pub", b64url_encode(pub_bytes.view_of()))?
+            emitted_alg = true
+        },
+        .AkpPrivate { alg, pub_bytes, priv_seed } => {
+            first = json_push_kv_str(mut out, first, "kty", "AKP")?
+            first = json_push_kv_str(mut out, first, "alg", alg.alg_name())?
+            first = json_push_kv_str(mut out, first, "pub", b64url_encode(pub_bytes.view_of()))?
+            first = json_push_kv_str(mut out, first, "priv", b64url_encode(priv_seed))?
+            emitted_alg = true
+        },
     }
     match key.kid {
         .Some(v) => { first = json_push_kv_str(mut out, first, "kid", v)? },
         .None => (),
     }
-    match key.alg {
-        .Some(v) => { first = json_push_kv_str(mut out, first, "alg", v)? },
-        .None => (),
+    if !emitted_alg {
+        match key.alg {
+            .Some(v) => { first = json_push_kv_str(mut out, first, "alg", v)? },
+            .None => (),
+        }
     }
     match key.use_ {
         .Some(v) => { first = json_push_kv_str(mut out, first, "use", v)? },
@@ -1084,8 +1197,13 @@ pub fn export_spki(key: Key) -> str fails { JoseError } {
             }
             spk_bytes.push_bytes(x)
         },
+        .AkpPublic { alg, pub_bytes } => {
+            let oid: Vec<u8> = mldsa_oid_bytes(alg)
+            der_write_oid(mut alg_inner, oid.view_of())
+            spk_bytes.push_bytes(pub_bytes.view_of())
+        },
         .Symmetric { .. } => fail JoseError.new(.NotSupported, "symmetric keys cannot be exported as SPKI"),
-        .RsaPrivate { .. } | .EcPrivate { .. } | .OkpPrivate { .. } => {
+        .RsaPrivate { .. } | .EcPrivate { .. } | .OkpPrivate { .. } | .AkpPrivate { .. } => {
             fail JoseError.new(.JwkInvalid, "expected public key for SPKI export")
         },
     }
@@ -1225,6 +1343,32 @@ pub fn import_pkcs8(pem: str, alg: str) -> Key needs { JoseCrypto } fails { Jose
             }
             make_key(.OkpPrivate { crv: crv, x: x, d: d }, .Some(alg.clone()))
         },
+        .Mldsa { alg: mldsa_alg } => {
+            let kcur: DerCursor = DerCursor { pos: 0u64, end: priv_slice.len() }
+            let choice_tlv: DerTlv = der_read_tlv(priv_slice, mut kcur)?
+            der_expect_end(kcur)?
+            let seed: [u8; 32] = if choice_tlv.tag == DER_TAG_CTX0_PRIMITIVE {
+                slice_to_32(priv_slice[choice_tlv.content_start..choice_tlv.content_end])?
+            } else if choice_tlv.tag == DER_TAG_SEQUENCE {
+                let bcur: DerCursor = der_cursor_inner(choice_tlv)
+                let seed_tlv: DerTlv = der_expect_tlv(priv_slice, mut bcur, DER_TAG_OCTET_STRING)?
+                let expanded_tlv: DerTlv = der_expect_tlv(priv_slice, mut bcur, DER_TAG_OCTET_STRING)?
+                der_expect_end(bcur)?
+                let expanded_len: u64 = expanded_tlv.content_end - expanded_tlv.content_start
+                if expanded_len != mldsa_expanded_sk_len(mldsa_alg) {
+                    fail JoseError.new(.JwkInvalid, "invalid ML-DSA expanded private key length")
+                }
+                slice_to_32(priv_slice[seed_tlv.content_start..seed_tlv.content_end])?
+            } else {
+                fail JoseError.new(.JwkInvalid, "unsupported ML-DSA PKCS#8 private key encoding")
+            }
+            errdefer std.mem.volatile_zero_slice(mut seed)
+            let pub_bytes: Vec<u8> = JoseCrypto.mldsa_public(mldsa_alg, seed)?
+            make_key(
+                .AkpPrivate { alg: mldsa_alg, pub_bytes: pub_bytes, priv_seed: seed },
+                .Some(mldsa_alg.alg_name()),
+            )
+        },
     }
 }
 
@@ -1279,8 +1423,13 @@ pub fn export_pkcs8(key: Key) -> str fails { JoseError } {
             }
             der_write_octet_string(mut priv_payload, d)
         },
+        .AkpPrivate { alg, priv_seed, .. } => {
+            let oid: Vec<u8> = mldsa_oid_bytes(alg)
+            der_write_oid(mut alg_inner, oid.view_of())
+            der_write_tlv(mut priv_payload, DER_TAG_CTX0_PRIMITIVE, priv_seed)
+        },
         .Symmetric { .. } => fail JoseError.new(.NotSupported, "symmetric keys cannot be exported as PKCS#8"),
-        .RsaPublic { .. } | .EcPublic { .. } | .OkpPublic { .. } => {
+        .RsaPublic { .. } | .EcPublic { .. } | .OkpPublic { .. } | .AkpPublic { .. } => {
             fail JoseError.new(.JwkInvalid, "expected private key for PKCS#8 export")
         },
     }
@@ -1305,8 +1454,25 @@ pub fn import_x509(pem: str, alg: str) -> Key fails { JoseError } {
     parse_spki_der(spki_der.view_of(), alg)?
 }
 
-/// Imports raw public key bytes (`Ed25519`, `X25519`, or uncompressed `0x04 || x || y` NIST EC).
+/// Imports raw public key bytes (`Ed25519`, `X25519`, `ML-DSA-44/65/87`, or uncompressed `0x04 || x || y` NIST EC).
 pub fn import_raw_public(bytes: [u8], alg: str, crv: Option<str>) -> Key fails { JoseError } {
+    match mldsa_alg_from_name(alg) {
+        .Some(mldsa_alg) => {
+            if crv.is_some() {
+                fail JoseError.new(.NotSupported, "ML-DSA does not accept a crv option")
+            }
+            if bytes.len() != mldsa_alg.pub_len() {
+                fail JoseError.new(.JwkInvalid, "invalid ML-DSA public key length")
+            }
+            let pub_bytes: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+            pub_bytes.push_bytes(bytes)
+            return make_key(
+                .AkpPublic { alg: mldsa_alg, pub_bytes: pub_bytes },
+                .Some(mldsa_alg.alg_name()),
+            )
+        },
+        .None => (),
+    }
     if alg == "Ed25519" || alg == "EdDSA" {
         match crv {
             .None | .Some("Ed25519") => {
@@ -1357,8 +1523,20 @@ pub fn import_raw_public(bytes: [u8], alg: str, crv: Option<str>) -> Key fails {
     fail JoseError.new(.NotSupported, "unsupported algorithm for raw public key import")
 }
 
-/// Imports a 32-byte raw private seed for `Ed25519`/`EdDSA` or `X25519`.
+/// Imports a 32-byte raw private seed for `Ed25519`/`EdDSA`, `X25519`, or `ML-DSA-44/65/87`.
 pub fn import_raw_seed(bytes: [u8], alg: str) -> Key needs { JoseCrypto } fails { JoseError } {
+    match mldsa_alg_from_name(alg) {
+        .Some(mldsa_alg) => {
+            let seed: [u8; 32] = slice_to_32(bytes)?
+            errdefer std.mem.volatile_zero_slice(mut seed)
+            let pub_bytes: Vec<u8> = JoseCrypto.mldsa_public(mldsa_alg, seed)?
+            return make_key(
+                .AkpPrivate { alg: mldsa_alg, pub_bytes: pub_bytes, priv_seed: seed },
+                .Some(mldsa_alg.alg_name()),
+            )
+        },
+        .None => (),
+    }
     let crv: OkpCurve = match alg {
         "Ed25519" | "EdDSA" => .Ed25519,
         "X25519" => .X25519,
@@ -1397,6 +1575,25 @@ priv fn generate_ec_pair(alg: str, crv: EcCurve) -> KeyPair needs { JoseCrypto }
         private_key: make_key(
             .EcPrivate { crv: crv, x: raw.pub_x, y: raw.pub_y, d: raw.priv_d },
             .Some(alg.clone()),
+        ),
+    }
+}
+
+priv fn generate_mldsa_pair(alg: MldsaAlg) -> KeyPair needs { JoseCrypto, std.sys.Random } fails { JoseError } {
+    let seed_vec: Vec<u8> = pure_random_bytes(32u64)?
+    defer std.crypto.Wipe.wipe_in_place(mut seed_vec)
+    let seed: [u8; 32] = slice_to_32(seed_vec.view_of())?
+    errdefer std.mem.volatile_zero_slice(mut seed)
+    let pub_bytes: Vec<u8> = JoseCrypto.mldsa_public(alg, seed)?
+    let alg_name: str = alg.alg_name()
+    KeyPair {
+        public_key: make_key(
+            .AkpPublic { alg: alg, pub_bytes: pub_bytes.clone() },
+            .Some(alg_name.clone()),
+        ),
+        private_key: make_key(
+            .AkpPrivate { alg: alg, pub_bytes: pub_bytes, priv_seed: seed },
+            .Some(alg_name),
         ),
     }
 }
@@ -1442,6 +1639,15 @@ pub fn generate_key_pair(
             .Some(_) => fail JoseError.new(.NotSupported, "unsupported OKP curve"),
         }
     }
+    match mldsa_alg_from_name(alg) {
+        .Some(mldsa_alg) => {
+            if opts.crv.is_some() {
+                fail JoseError.new(.NotSupported, "ML-DSA does not accept a crv option")
+            }
+            return generate_mldsa_pair(mldsa_alg)?
+        },
+        .None => (),
+    }
     if is_ecdh_alg(alg) {
         let crv_name: str = match opts.crv {
             .Some(name) => name,
@@ -1483,6 +1689,18 @@ priv fn hash_thumbprint_bytes(data: [u8], digest: ThumbprintDigest) -> str {
             let h: [u8; 64] = std.crypto.sha512(data)
             b64url_encode(h)
         },
+        .Sha3_256 => {
+            let h: [u8; 32] = sha3_256(data)
+            b64url_encode(h)
+        },
+        .Sha3_384 => {
+            let h: [u8; 48] = sha3_384(data)
+            b64url_encode(h)
+        },
+        .Sha3_512 => {
+            let h: [u8; 64] = sha3_512(data)
+            b64url_encode(h)
+        },
     }
 }
 
@@ -1497,6 +1715,13 @@ pub fn calculate_jwk_thumbprint(jwk_json: str, digest: ThumbprintDigest) -> str 
     let canonical: str = "{"
     let first: bool = true
     match kty {
+        "AKP" => {
+            let alg_param: str = json_req_str(obj, "alg")?
+            let pub_param: str = json_req_str(obj, "pub")?
+            first = json_push_kv_str(mut canonical, first, "alg", alg_param)?
+            first = json_push_kv_str(mut canonical, first, "kty", "AKP")?
+            let _ = json_push_kv_str(mut canonical, first, "pub", pub_param)?
+        },
         "RSA" => {
             let e: str = json_req_str(obj, "e")?
             let n: str = json_req_str(obj, "n")?
@@ -1542,6 +1767,9 @@ pub fn calculate_jwk_thumbprint_uri(
         .Sha256 => "urn:ietf:params:oauth:jwk-thumbprint:sha-256:",
         .Sha384 => "urn:ietf:params:oauth:jwk-thumbprint:sha-384:",
         .Sha512 => "urn:ietf:params:oauth:jwk-thumbprint:sha-512:",
+        .Sha3_256 => "urn:ietf:params:oauth:jwk-thumbprint:sha3-256:",
+        .Sha3_384 => "urn:ietf:params:oauth:jwk-thumbprint:sha3-384:",
+        .Sha3_512 => "urn:ietf:params:oauth:jwk-thumbprint:sha3-512:",
     }
     let tp: str = calculate_jwk_thumbprint(jwk_json, digest)?
     "${prefix}${tp}"

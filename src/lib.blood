@@ -1,5 +1,5 @@
-//! Pure-Blood JOSE (`RFC 7515`–`7519`, `RFC 7638`, `RFC 7797`, `RFC 8037`, `RFC 9278`)
-//! implementation aligned with `panva/jose` v6.3.1.
+//! Pure-Blood JOSE (`RFC 7515`–`7519`, `RFC 7638`, `RFC 7797`, `RFC 8037`, `RFC 9278`,
+//! `RFC 9881`, `FIPS 204`) implementation aligned with `panva/jose` v6.3.1.
 //!
 //! All modules in `src/` share `namespace bloody_jose`, exposing:
 //! - **Keys & Thumbprints**: `Key`, `KeyMaterial`, `KeyPair`, `GenerateKeyPairOptions`,
@@ -24,7 +24,8 @@
 //!   `JwksFetcher`, `JwksFetchResponse`, `KeyProvider`, and `*_jwks` / `*_embedded` /
 //!   `*_remote` / `*_with_provider` verification and decryption helpers.
 //! - **Raw Crypto Helpers**: `raw_hash_bytes`, `raw_verify_rsa`, `raw_verify_ec`,
-//!   `raw_sign_es256`, `raw_verify_ed25519`, `raw_ec_p256_xy`, `raw_aes_cbc_decrypt`.
+//!   `raw_sign_es256`, `raw_verify_ed25519`, `raw_verify_mldsa`, `raw_ec_p256_xy`,
+//!   `raw_aes_cbc_decrypt`.
 //! - **Encoding, DEFLATE, Errors & Limits**: `b64url_encode`, `b64url_decode`,
 //!   `json_parse_object_strict`, `json_check_no_duplicate_keys`, `ct_eq_bytes`,
 //!   `inflate_raw`, `deflate_raw`, `JoseError`, `JoseErrorCode`, `JoseCrypto`, `PureCrypto`,
@@ -35,7 +36,7 @@
 namespace bloody_jose
 
 /// Semantic version of the `bloody_jose` library package.
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 /// JWS HMAC using SHA-256 (`HS256`, RFC 7518 §3.2).
 pub const ALG_HS256: str = "HS256"
@@ -69,6 +70,13 @@ pub const ALG_ES512: str = "ES512"
 pub const ALG_EDDSA: str = "EdDSA"
 /// JWS fully-specified Ed25519 signature algorithm (`Ed25519`, RFC 9864).
 pub const ALG_ED25519: str = "Ed25519"
+
+/// JWS ML-DSA-44 signature algorithm (`ML-DSA-44`, FIPS 204 / RFC 9881).
+pub const ALG_ML_DSA_44: str = "ML-DSA-44"
+/// JWS ML-DSA-65 signature algorithm (`ML-DSA-65`, FIPS 204 / RFC 9881).
+pub const ALG_ML_DSA_65: str = "ML-DSA-65"
+/// JWS ML-DSA-87 signature algorithm (`ML-DSA-87`, FIPS 204 / RFC 9881).
+pub const ALG_ML_DSA_87: str = "ML-DSA-87"
 
 /// JWE direct encryption with a shared symmetric key (`dir`, RFC 7518 §4.5).
 pub const JWE_ALG_DIR: str = "dir"

@@ -9,7 +9,7 @@ pub const DEFAULT_JWKS_CACHE_MAX_AGE_MS: u64 = 600_000u64
 /// Default HTTP request timeout for remote JWKS fetches (5 seconds).
 pub const DEFAULT_JWKS_TIMEOUT_MS: u64 = 5_000u64
 
-priv const JWKS_USER_AGENT: str = "bloody-jose/0.1.0"
+priv const JWKS_USER_AGENT: str = "bloody-jose/0.2.0"
 priv const JWKS_ACCEPT: str = "application/json, application/jwk-set+json"
 priv const JWKS_MAX_ENCODED_HEADER_BYTES: u64 = (MAX_HEADER_BYTES * 4u64) / 3u64 + 4u64
 
@@ -204,6 +204,7 @@ priv fn jwks_jws_alg_filter(alg: str) -> Option<JwsAlgFilter> {
         "ES384" => .Some(JwsAlgFilter { kty: "EC", crv: .Some("P-384") }),
         "ES512" => .Some(JwsAlgFilter { kty: "EC", crv: .Some("P-521") }),
         "EdDSA" | "Ed25519" => .Some(JwsAlgFilter { kty: "OKP", crv: .Some("Ed25519") }),
+        "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87" => .Some(JwsAlgFilter { kty: "AKP", crv: .None }),
         _ => .None,
     }
 }
@@ -222,22 +223,31 @@ priv fn jwks_is_supported_jws_alg_including_secret(alg: str) -> bool {
         | "RS256" | "RS384" | "RS512"
         | "PS256" | "PS384" | "PS512"
         | "ES256" | "ES384" | "ES512"
-        | "EdDSA" | "Ed25519" => true,
+        | "EdDSA" | "Ed25519"
+        | "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87" => true,
         _ => false,
     }
 }
 
 priv fn jwks_is_public_key(key: Key) -> bool {
     match key.material {
-        .RsaPublic { .. } | .EcPublic { .. } | .OkpPublic { .. } => true,
-        .RsaPrivate { .. } | .EcPrivate { .. } | .OkpPrivate { .. } | .Symmetric { .. } => false,
+        .RsaPublic { .. } | .EcPublic { .. } | .OkpPublic { .. } | .AkpPublic { .. } => true,
+        .RsaPrivate { .. }
+        | .EcPrivate { .. }
+        | .OkpPrivate { .. }
+        | .AkpPrivate { .. }
+        | .Symmetric { .. } => false,
     }
 }
 
 priv fn jwks_is_private_key(key: Key) -> bool {
     match key.material {
-        .RsaPrivate { .. } | .EcPrivate { .. } | .OkpPrivate { .. } => true,
-        .RsaPublic { .. } | .EcPublic { .. } | .OkpPublic { .. } | .Symmetric { .. } => false,
+        .RsaPrivate { .. } | .EcPrivate { .. } | .OkpPrivate { .. } | .AkpPrivate { .. } => true,
+        .RsaPublic { .. }
+        | .EcPublic { .. }
+        | .OkpPublic { .. }
+        | .AkpPublic { .. }
+        | .Symmetric { .. } => false,
     }
 }
 
@@ -398,7 +408,7 @@ priv fn jwks_entry_matches(
     }
     match entry.alg.clone() {
         .Some(ja) => if ja != alg { return false },
-        .None => (),
+        .None => if entry.kty == .Some("AKP") { return false },
     }
     match header.crv.clone() {
         .Some(hc) => match entry.crv.clone() {
@@ -713,6 +723,7 @@ pub fn embedded_jwk(
         .None => fail JoseError.new(.JwsInvalid, "Invalid Embedded JWK"),
     }
     if obj.get_view("d").is_some()
+        || obj.get_view("priv").is_some()
         || obj.get_view("p").is_some()
         || obj.get_view("q").is_some()
         || obj.get_view("dp").is_some()

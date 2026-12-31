@@ -306,7 +306,8 @@ describe("keys differential parity (bloody-jose <-> jose@6.3.1)", () => {
     expect(await jose.calculateJwkThumbprint(joseXPriv, "sha256")).toBe(xTp);
     await assertThumbprintsMatch(probe, bloodyXJwk, bloodyX.jwk);
 
-    // In jose@6.3.1, importRawSeed only accepts AKP (ML-DSA-*); confirm rejection for OKP & EC.
+    // In jose@6.3.1, importRawSeed only accepts AKP (ML-DSA-*); confirm rejection for OKP & EC
+    // and parity for ML-DSA-44/65/87.
     for (const alg of ["Ed25519", "X25519", "ES256"]) {
       await expect(jose.importRawSeed(edSeed, alg, { extractable: true })).rejects.toMatchObject({
         code: "ERR_JOSE_NOT_SUPPORTED",
@@ -316,6 +317,14 @@ describe("keys differential parity (bloody-jose <-> jose@6.3.1)", () => {
       await expect(probe.importRawSeed(edSeed, alg)).rejects.toMatchObject({
         code: "ERR_JOSE_NOT_SUPPORTED",
       });
+    }
+    for (const alg of ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"] as const) {
+      const joseSeedKey = await jose.importRawSeed(edSeed, alg, { extractable: true });
+      const josePkcs8 = await jose.exportPKCS8(joseSeedKey);
+      const joseJwk = await jose.exportJWK(joseSeedKey);
+      const bloodySeed = await probe.importRawSeed(edSeed, alg);
+      expect(bloodySeed.pkcs8.trim()).toBe(josePkcs8.trim());
+      await assertThumbprintsMatch(probe, joseJwk, bloodySeed.jwk);
     }
   });
 

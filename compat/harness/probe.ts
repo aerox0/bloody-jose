@@ -1,7 +1,13 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 
-export type ThumbprintDigest = "sha256" | "sha384" | "sha512";
+export type ThumbprintDigest =
+  | "sha256"
+  | "sha384"
+  | "sha512"
+  | "sha3-256"
+  | "sha3-384"
+  | "sha3-512";
 
 export interface ProbeErrorPayload {
   code: string;

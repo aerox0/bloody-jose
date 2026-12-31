@@ -12,6 +12,7 @@ pub const DER_TAG_CTX0_CONSTRUCTED: u8 = 0xa0u8
 pub const DER_TAG_CTX1_CONSTRUCTED: u8 = 0xa1u8
 pub const DER_TAG_CTX2_CONSTRUCTED: u8 = 0xa2u8
 pub const DER_TAG_CTX3_CONSTRUCTED: u8 = 0xa3u8
+pub const DER_TAG_CTX0_PRIMITIVE: u8 = 0x80u8
 pub const DER_TAG_CTX1_PRIMITIVE: u8 = 0x81u8
 pub const DER_TAG_CTX2_PRIMITIVE: u8 = 0x82u8
 
@@ -73,6 +74,21 @@ pub const OID_SHA384: [u8; 9] = [
 /// 2.16.840.1.101.3.4.2.3 (`id-sha512`)
 pub const OID_SHA512: [u8; 9] = [
     0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x03u8,
+]
+
+/// 2.16.840.1.101.3.4.3.17 (`id-ml-dsa-44`, RFC 9881)
+pub const OID_ML_DSA_44: [u8; 9] = [
+    0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x03u8, 0x11u8,
+]
+
+/// 2.16.840.1.101.3.4.3.18 (`id-ml-dsa-65`, RFC 9881)
+pub const OID_ML_DSA_65: [u8; 9] = [
+    0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x03u8, 0x12u8,
+]
+
+/// 2.16.840.1.101.3.4.3.19 (`id-ml-dsa-87`, RFC 9881)
+pub const OID_ML_DSA_87: [u8; 9] = [
+    0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x03u8, 0x13u8,
 ]
 
 priv const DER_MAX_DEPTH: u64 = 32u64

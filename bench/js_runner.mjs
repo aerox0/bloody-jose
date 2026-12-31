@@ -121,12 +121,18 @@ async function main() {
   const ps256Kp = await generateKeyPair("PS256", { modulusLength: 2048 });
   const rsaOaepKp = await generateKeyPair("RSA-OAEP-256", { modulusLength: 2048 });
   const ecdhKp = await generateKeyPair("ECDH-ES+A256KW", { crv: "P-256" });
+  const mldsa44Kp = await generateKeyPair("ML-DSA-44");
+  const mldsa65Kp = await generateKeyPair("ML-DSA-65");
+  const mldsa87Kp = await generateKeyPair("ML-DSA-87");
 
   await runJwsRoundtrip("SignJWT+jwtVerify HS256", "HS256", hs256Key, hs256Key, 100, 500, 20000);
   await runJwsRoundtrip("SignJWT+jwtVerify EdDSA", "EdDSA", edKp.privateKey, edKp.publicKey, 100, 500, 20000);
   await runJwsRoundtrip("SignJWT+jwtVerify ES256", "ES256", es256Kp.privateKey, es256Kp.publicKey, 20, 100, 5000);
   await runJwsRoundtrip("SignJWT+jwtVerify RS256", "RS256", rs256Kp.privateKey, rs256Kp.publicKey, 10, 50, 2000);
   await runJwsRoundtrip("SignJWT+jwtVerify PS256", "PS256", ps256Kp.privateKey, ps256Kp.publicKey, 10, 50, 2000);
+  await runJwsRoundtrip("SignJWT+jwtVerify ML-DSA-44", "ML-DSA-44", mldsa44Kp.privateKey, mldsa44Kp.publicKey, 5, 20, 500);
+  await runJwsRoundtrip("SignJWT+jwtVerify ML-DSA-65", "ML-DSA-65", mldsa65Kp.privateKey, mldsa65Kp.publicKey, 5, 20, 500);
+  await runJwsRoundtrip("SignJWT+jwtVerify ML-DSA-87", "ML-DSA-87", mldsa87Kp.privateKey, mldsa87Kp.publicKey, 5, 20, 500);
 
   // LocalJwkSet (10 ES256 keys) jwtVerify
   const jwkList = [];

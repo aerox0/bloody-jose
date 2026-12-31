@@ -180,8 +180,19 @@ test "rfc7638_thumbprints_and_uris" {
     }
     assert missing_failed
 
-    let bad_kty_failed: bool = try {
+    let akp_missing_alg_failed: bool = try {
         let _ = calculate_jwk_thumbprint("{\"kty\":\"AKP\",\"pub\":\"AA\"}", .Sha256)?
+        false
+    } catch {
+        e => {
+            assert e.code == .JwkInvalid
+            true
+        },
+    }
+    assert akp_missing_alg_failed
+
+    let bad_kty_failed: bool = try {
+        let _ = calculate_jwk_thumbprint("{\"kty\":\"FOO\",\"pub\":\"AA\"}", .Sha256)?
         false
     } catch {
         e => {

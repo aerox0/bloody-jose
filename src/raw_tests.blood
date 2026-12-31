@@ -398,7 +398,7 @@ test "raw_verify_ed25519_and_aes_cbc_decrypt" {
 }
 
 test "lib_facade_algorithm_constants" {
-    assert VERSION == "0.1.0"
+    assert VERSION == "0.2.0"
     assert ALG_HS256 == "HS256"
     assert ALG_HS384 == "HS384"
     assert ALG_HS512 == "HS512"
@@ -413,6 +413,9 @@ test "lib_facade_algorithm_constants" {
     assert ALG_ES512 == "ES512"
     assert ALG_EDDSA == "EdDSA"
     assert ALG_ED25519 == "Ed25519"
+    assert ALG_ML_DSA_44 == "ML-DSA-44"
+    assert ALG_ML_DSA_65 == "ML-DSA-65"
+    assert ALG_ML_DSA_87 == "ML-DSA-87"
     assert JWE_ALG_DIR == "dir"
     assert JWE_ALG_A128KW == "A128KW"
     assert JWE_ALG_A192KW == "A192KW"
