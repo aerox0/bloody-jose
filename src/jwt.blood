@@ -1,0 +1,1347 @@
+namespace bloody_jose
+
+priv const JWT_MAX_ENCODED_HEADER_BYTES: u64 = (MAX_HEADER_BYTES * 4u64) / 3u64 + 4u64
+priv const JWT_I64_MAX: i64 = 9_223_372_036_854_775_807
+priv const JWT_I64_MIN: i64 = -9_223_372_036_854_775_807 - 1
+priv const JWT_I64_MAX_U64: u64 = 9_223_372_036_854_775_807u64
+priv const JWT_I64_MIN_ABS_U64: u64 = 9_223_372_036_854_775_808u64
+
+/// Options for validating registered and custom JWT claims (matching `panva/jose` v6.3.1).
+pub struct JwtClaimOptions {
+    pub issuer: Option<Vec<str>>,
+    pub audience: Option<Vec<str>>,
+    pub subject: Option<str>,
+    pub typ: Option<str>,
+    pub clock_tolerance: u64,
+    pub current_date: Option<i64>,
+    pub max_token_age: Option<i64>,
+    pub required_claims: Vec<str>,
+}
+
+/// Returns default `JwtClaimOptions` with zero clock tolerance and no required claims.
+pub fn JwtClaimOptions.default() -> JwtClaimOptions {
+    JwtClaimOptions {
+        issuer: .None,
+        audience: .None,
+        subject: .None,
+        typ: .None,
+        clock_tolerance: 0u64,
+        current_date: .None,
+        max_token_age: .None,
+        required_claims: Vec.new<str>(),
+    }
+}
+
+/// Options for `jwt_verify`, combining JWS verification and JWT claim options.
+pub struct JwtVerifyOptions {
+    pub verify: VerifyOptions,
+    pub claims: JwtClaimOptions,
+}
+
+/// Returns default `JwtVerifyOptions`.
+pub fn JwtVerifyOptions.default() -> JwtVerifyOptions {
+    JwtVerifyOptions {
+        verify: VerifyOptions.default(),
+        claims: JwtClaimOptions.default(),
+    }
+}
+
+/// Verified JWT claims set, parsed JWS protected header, and verification key.
+pub struct JwtVerifyResult {
+    pub payload: std.json.Value,
+    pub protected_header: JwsHeader,
+    pub key: Key,
+}
+
+/// Options for `jwt_decrypt`, combining JWE decryption and JWT claim options.
+pub struct JwtDecryptOptions {
+    pub decrypt: DecryptOptions,
+    pub claims: JwtClaimOptions,
+}
+
+/// Returns default `JwtDecryptOptions`.
+pub fn JwtDecryptOptions.default() -> JwtDecryptOptions {
+    JwtDecryptOptions {
+        decrypt: DecryptOptions.default(),
+        claims: JwtClaimOptions.default(),
+    }
+}
+
+/// Decrypted JWT claims set, parsed JWE protected header, and decryption key.
+pub struct JwtDecryptResult {
+    pub payload: std.json.Value,
+    pub protected_header: JweHeader,
+    pub key: Key,
+}
+
+/// Decoded payload and header from an Unsecured JWT (`alg: "none"`).
+pub struct UnsecuredJwtResult {
+    pub payload: std.json.Value,
+    pub header: JwsHeader,
+}
+
+priv enum JwtClaimTime {
+    Now,
+    Epoch { secs: i64 },
+    Relative { spec: str },
+}
+
+priv struct JwtClaimsState {
+    claims: Map<str, std.json.Value>,
+    nbf_time: Option<JwtClaimTime>,
+    exp_time: Option<JwtClaimTime>,
+    iat_time: Option<JwtClaimTime>,
+}
+
+priv fn JwtClaimsState.new() -> JwtClaimsState {
+    JwtClaimsState {
+        claims: Map.new<str, std.json.Value>(),
+        nbf_time: .None,
+        exp_time: .None,
+        iat_time: .None,
+    }
+}
+
+priv fn JwtClaimsState.from_value(claims: std.json.Value) -> JwtClaimsState fails { JoseError } {
+    let state: JwtClaimsState = JwtClaimsState.new()
+    match claims {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                state.claims.insert_str_view(keys.get(i), values.get(i).clone())
+                i += 1u64
+            }
+        },
+        _ => fail JoseError.new(.JwtInvalid, "JWT Claims Set MUST be an object"),
+    }
+    state
+}
+
+priv fn JwtClaimsState.set_aud_list(mut state: JwtClaimsState, auds: [str]) {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    std.buf.reserve(mut items, auds.len())
+    let i: u64 = 0u64
+    while i < auds.len() {
+        std.buf.push(mut items, .Str { value: auds[i].clone() })
+        i += 1u64
+    }
+    state.claims.insert_str_view("aud", .List { items: items })
+}
+
+priv fn jwt_now_unix_secs() -> i64 needs { std.sys.Clock } {
+    std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000_000)
+}
+
+priv fn jwt_checked_add_i64(a: i64, b: i64) -> i64 fails { JoseError } {
+    if b > 0 && a > JWT_I64_MAX - b {
+        fail JoseError.new(.JwtInvalid, "JWT timestamp overflows i64")
+    }
+    if b < 0 && a < JWT_I64_MIN - b {
+        fail JoseError.new(.JwtInvalid, "JWT timestamp underflows i64")
+    }
+    a + b
+}
+
+priv fn jwt_resolve_time(
+    spec: JwtClaimTime,
+    cached_now: Option<i64>,
+) -> (i64, Option<i64>) needs { std.sys.Clock } fails { JoseError } {
+    match spec {
+        .Epoch { secs } => (secs, cached_now),
+        .Now => {
+            let now: i64 = match cached_now {
+                .Some(t) => t,
+                .None => jwt_now_unix_secs(),
+            }
+            (now, .Some(now))
+        },
+        .Relative { spec: dur } => {
+            let delta: i64 = parse_duration_seconds(dur)?
+            let now: i64 = match cached_now {
+                .Some(t) => t,
+                .None => jwt_now_unix_secs(),
+            }
+            (jwt_checked_add_i64(now, delta)?, .Some(now))
+        },
+    }
+}
+
+priv fn JwtClaimsState.build_value(
+    state: JwtClaimsState,
+) -> std.json.Value needs { std.sys.Clock } fails { JoseError } {
+    let builder: std.json.ObjectBuilder = std.json.object()
+    let has_nbf_override: bool = state.nbf_time.is_some()
+    let has_exp_override: bool = state.exp_time.is_some()
+    let has_iat_override: bool = state.iat_time.is_some()
+
+    let keys: [str] = state.claims.keys_view()
+    let vals: [std.json.Value] = state.claims.values_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k: str = keys[i]
+        if (k == "nbf" && has_nbf_override)
+            || (k == "exp" && has_exp_override)
+            || (k == "iat" && has_iat_override)
+        {
+            i += 1u64
+            continue
+        }
+        builder.push(k, vals[i].clone())
+        i += 1u64
+    }
+
+    let cached_now: Option<i64> = .None
+    match state.nbf_time {
+        .Some(t) => {
+            let (secs, next_now): (i64, Option<i64>) = jwt_resolve_time(t, cached_now)?
+            cached_now = next_now
+            builder.push("nbf", std.json.Value.from_i64(secs))
+        },
+        .None => (),
+    }
+    match state.exp_time {
+        .Some(t) => {
+            let (secs, next_now): (i64, Option<i64>) = jwt_resolve_time(t, cached_now)?
+            cached_now = next_now
+            builder.push("exp", std.json.Value.from_i64(secs))
+        },
+        .None => (),
+    }
+    match state.iat_time {
+        .Some(t) => {
+            let (secs, _next_now): (i64, Option<i64>) = jwt_resolve_time(t, cached_now)?
+            builder.push("iat", std.json.Value.from_i64(secs))
+        },
+        .None => (),
+    }
+    builder.finish()
+}
+
+priv fn jwt_claims_value_to_bytes(value: std.json.Value) -> Vec<u8> fails { JoseError } {
+    let encoded: str = std.json.Value.encode(value)
+    if encoded.len > MAX_PLAINTEXT_BYTES {
+        fail JoseError.new(.JwtInvalid, "JWT claims set exceeds maximum allowed size")
+    }
+    std.bytes.of_str(encoded)
+}
+
+priv fn jwt_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5au8 { b + 0x20u8 } else { b }
+}
+
+priv fn jwt_ascii_lower(s: view str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    let i: u64 = 0u64
+    while i < s.len {
+        out.push_byte(jwt_ascii_lower_byte(s.byte(i)))
+        i += 1u64
+    }
+    match try std.bytes.Bytes.into_str(out) {
+        .Ok(res) => res,
+        .Err(_) => s.to_owned(),
+    }
+}
+
+priv fn jwt_contains_str(items: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn jwt_has_duplicate_strs(items: [str]) -> bool {
+    let n: u64 = items.len()
+    if n <= 16u64 {
+        let i: u64 = 0u64
+        while i < n {
+            let j: u64 = i + 1u64
+            while j < n {
+                if items[i] == items[j] {
+                    return true
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        return false
+    }
+    let seen: Set<str> = Set.new<str>()
+    let i: u64 = 0u64
+    while i < n {
+        if !seen.insert(items[i].clone()) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn jwt_normalize_typ(value: str) -> str {
+    let lower: str = jwt_ascii_lower(value)
+    let i: u64 = 0u64
+    while i < lower.len {
+        if lower.byte(i) == 0x2fu8 {
+            return lower
+        }
+        i += 1u64
+    }
+    "application/${lower}"
+}
+
+priv fn jwt_header_has_b64_false(hdr: JwsHeader) -> bool {
+    match hdr.crit {
+        .Some(crit_list) => {
+            if !jwt_contains_str(crit_list.view_of(), "b64") {
+                return false
+            }
+            match hdr.b64 {
+                .Some(false) => true,
+                _ => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn jwt_duration_unit_multiplier(unit: str) -> Option<u64> {
+    match unit {
+        "s" | "sec" | "secs" | "second" | "seconds" => .Some(1u64),
+        "m" | "min" | "mins" | "minute" | "minutes" => .Some(60u64),
+        "h" | "hr" | "hrs" | "hour" | "hours" => .Some(3600u64),
+        "d" | "day" | "days" => .Some(86400u64),
+        "w" | "week" | "weeks" => .Some(604800u64),
+        "y" | "yr" | "yrs" | "year" | "years" => .Some(31_557_600u64),
+        _ => .None,
+    }
+}
+
+priv fn jwt_parse_uint_checked(digits: view str, mult: u64, neg: bool) -> i64 fails { JoseError } {
+    let limit: u64 = if neg { JWT_I64_MIN_ABS_U64 } else { JWT_I64_MAX_U64 }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < digits.len {
+        let d: u64 = (digits.byte(i) - 0x30u8).to_u64()
+        if acc > (limit - d) / 10u64 {
+            fail JoseError.new(.JwtInvalid, "Invalid time period format")
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    if acc > limit / mult {
+        fail JoseError.new(.JwtInvalid, "Invalid time period format")
+    }
+    let scaled: u64 = acc * mult
+    if neg {
+        if scaled == JWT_I64_MIN_ABS_U64 {
+            return JWT_I64_MIN
+        }
+        -scaled.to_i64()
+    } else {
+        scaled.to_i64()
+    }
+}
+
+/// Parses a `panva/jose` duration string (`"10s"`, `"15m"`, `"2h"`, `"7d"`, `"1w"`, `"1y"`,
+/// optional sign or `"ago"` / `"from now"`, optional decimal) into rounded seconds.
+pub fn parse_duration_seconds(spec: str) -> i64 fails { JoseError } {
+    let n: u64 = spec.len
+    if n == 0u64 {
+        fail JoseError.new(.JwtInvalid, "Invalid time period format")
+    }
+    let i: u64 = 0u64
+    let has_sign: bool = false
+    let neg: bool = false
+    let first: u8 = spec.byte(i)
+    if first == 0x2bu8 {
+        has_sign = true
+        i += 1u64
+    } else if first == 0x2du8 {
+        has_sign = true
+        neg = true
+        i += 1u64
+    }
+
+    if i < n && spec.byte(i) == 0x20u8 {
+        i += 1u64
+    }
+
+    let num_start: u64 = i
+    while i < n && spec.byte(i) >= 0x30u8 && spec.byte(i) <= 0x39u8 {
+        i += 1u64
+    }
+    if i == num_start {
+        fail JoseError.new(.JwtInvalid, "Invalid time period format")
+    }
+    let has_dot: bool = false
+    if i < n && spec.byte(i) == 0x2eu8 {
+        has_dot = true
+        i += 1u64
+        let frac_start: u64 = i
+        while i < n && spec.byte(i) >= 0x30u8 && spec.byte(i) <= 0x39u8 {
+            i += 1u64
+        }
+        if i == frac_start {
+            fail JoseError.new(.JwtInvalid, "Invalid time period format")
+        }
+    }
+    let num_end: u64 = i
+
+    if i < n && spec.byte(i) == 0x20u8 {
+        i += 1u64
+    }
+
+    let unit_start: u64 = i
+    while i < n {
+        let b: u8 = spec.byte(i)
+        if (b >= 0x41u8 && b <= 0x5au8) || (b >= 0x61u8 && b <= 0x7au8) {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if i == unit_start {
+        fail JoseError.new(.JwtInvalid, "Invalid time period format")
+    }
+    let unit_lower: str = jwt_ascii_lower(spec[unit_start..i])
+    let mult: u64 = match jwt_duration_unit_multiplier(unit_lower) {
+        .Some(m) => m,
+        .None => fail JoseError.new(.JwtInvalid, "Invalid time period format"),
+    }
+
+    if i < n {
+        if has_sign || spec.byte(i) != 0x20u8 {
+            fail JoseError.new(.JwtInvalid, "Invalid time period format")
+        }
+        let suffix_lower: str = jwt_ascii_lower(spec[i + 1u64..n])
+        if suffix_lower == "ago" {
+            neg = true
+        } else if suffix_lower == "from now" {
+            neg = false
+        } else {
+            fail JoseError.new(.JwtInvalid, "Invalid time period format")
+        }
+    }
+
+    if !has_dot {
+        return jwt_parse_uint_checked(spec[num_start..num_end], mult, neg)?
+    }
+    let value: f64 = try {
+        std.num.parse_f64(spec[num_start..num_end])?
+    } catch {
+        _ => fail JoseError.new(.JwtInvalid, "Invalid time period format"),
+    }
+    if !std.f64.is_finite(value) || value < 0.0 {
+        fail JoseError.new(.JwtInvalid, "Invalid time period format")
+    }
+    let scaled: f64 = value * mult.to_f64()
+    if !std.f64.is_finite(scaled) {
+        fail JoseError.new(.JwtInvalid, "Invalid time period format")
+    }
+    // `Math.round` for non-negative inputs matches `floor(x + 0.5)`.
+    let rounded: f64 = std.f64.floor(scaled + 0.5)
+    if !std.f64.is_finite(rounded) || rounded < 0.0 || rounded > 9_223_372_036_854_774_784.0 {
+        fail JoseError.new(.JwtInvalid, "Invalid time period format")
+    }
+    let mag: i64 = rounded.to_i64()
+    if neg { -mag } else { mag }
+}
+
+priv fn jwt_obj_has_key(claims: std.json.Value, target: str) -> bool {
+    claims.get_view(target).is_some()
+}
+
+priv fn jwt_validate_numeric_claim(
+    claims: std.json.Value,
+    claim: str,
+    required: bool,
+) -> Option<f64> fails { JoseError } {
+    match claims.get_view(claim) {
+        .None => {
+            if required {
+                fail JoseError.claim_failed(
+                    .JwtClaimValidationFailed,
+                    "\"${claim}\" claim must be a number",
+                    claim,
+                    "invalid",
+                )
+            }
+            .None
+        },
+        .Some(v) => match v.as_f64() {
+            .Some(num) => {
+                if !std.f64.is_finite(num) {
+                    fail JoseError.claim_failed(
+                        .JwtClaimValidationFailed,
+                        "\"${claim}\" claim must be a number",
+                        claim,
+                        "invalid",
+                    )
+                }
+                .Some(num)
+            },
+            .None => fail JoseError.claim_failed(
+                .JwtClaimValidationFailed,
+                "\"${claim}\" claim must be a number",
+                claim,
+                "invalid",
+            ),
+        },
+    }
+}
+
+priv fn jwt_check_audience_presence(
+    aud_opt: Option<view std.json.Value>,
+    expected: [str],
+) -> bool {
+    let aud_val: view std.json.Value = match aud_opt {
+        .Some(v) => v,
+        .None => return false,
+    }
+    match aud_val.to_owned() {
+        .Str { value } => jwt_contains_str(expected, value),
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < expected.len() {
+                let target: str = expected[i]
+                let j: u64 = 0u64
+                while j < items.len() {
+                    match items[j] {
+                        .Str { value } => if value == target {
+                            return true
+                        },
+                        _ => (),
+                    }
+                    j += 1u64
+                }
+                i += 1u64
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn jwt_push_unique_claim(mut out: Vec<str>, claim: str) {
+    if !jwt_contains_str(out.view_of(), claim) {
+        out.push(claim.clone())
+    }
+}
+
+/// Validates a JWT claims set JSON byte slice using `panva/jose` v6.3.1's exact check order,
+/// error codes, `claim`, and `reason` values.
+priv fn validate_jwt_claims_set(
+    protected_typ: Option<str>,
+    claims_bytes: [u8],
+    opts: JwtClaimOptions,
+) -> std.json.Value needs { std.sys.Clock } fails { JoseError } {
+    let text: str = match try std.bytes.to_str(claims_bytes) {
+        .Ok(s) => s,
+        .Err(_) => fail JoseError.new(.JwtInvalid, "JWT Claims Set must be a top-level JSON object"),
+    }
+    let claims: std.json.Value = try {
+        json_parse_object_strict(text, MAX_PLAINTEXT_BYTES)?
+    } catch {
+        _ => fail JoseError.new(.JwtInvalid, "JWT Claims Set must be a top-level JSON object"),
+    }
+
+    // 1. typ (with RFC 7515/8725 media-type normalization)
+    match opts.typ {
+        .Some(expected_typ) => {
+            let matches: bool = match protected_typ {
+                .Some(actual_typ) => jwt_normalize_typ(actual_typ) == jwt_normalize_typ(expected_typ),
+                .None => false,
+            }
+            if !matches {
+                fail JoseError.claim_failed(
+                    .JwtClaimValidationFailed,
+                    "unexpected \"typ\" JWT header value",
+                    "typ",
+                    "check_failed",
+                )
+            }
+        },
+        .None => (),
+    }
+
+    // 2. Presence checks matching `jose@6.3.1`'s `new Set([...requiredClaims, maxTokenAge?"iat", aud?"aud", sub?"sub", iss?"iss"].reverse())`.
+    let presence: Vec<str> = Vec.new<str>()
+    if opts.issuer.is_some() {
+        jwt_push_unique_claim(mut presence, "iss")
+    }
+    if opts.subject.is_some() {
+        jwt_push_unique_claim(mut presence, "sub")
+    }
+    if opts.audience.is_some() {
+        jwt_push_unique_claim(mut presence, "aud")
+    }
+    if opts.max_token_age.is_some() {
+        jwt_push_unique_claim(mut presence, "iat")
+    }
+    let r: u64 = opts.required_claims.len()
+    while r > 0u64 {
+        r -= 1u64
+        jwt_push_unique_claim(mut presence, opts.required_claims[r])
+    }
+    let p: u64 = 0u64
+    while p < presence.len() {
+        let req_claim: str = presence[p]
+        if !jwt_obj_has_key(claims, req_claim) {
+            fail JoseError.claim_failed(
+                .JwtClaimValidationFailed,
+                "missing required \"${req_claim}\" claim",
+                req_claim,
+                "missing",
+            )
+        }
+        p += 1u64
+    }
+
+    // 3. Value checks: iss -> sub -> aud
+    match opts.issuer {
+        .Some(allowed_iss) => {
+            let ok: bool = match claims.get_view("iss") {
+                .Some(v) => match v.as_str_view() {
+                    .Some(s) => jwt_contains_str(allowed_iss.view_of(), s.to_owned()),
+                    .None => false,
+                },
+                .None => false,
+            }
+            if !ok {
+                fail JoseError.claim_failed(
+                    .JwtClaimValidationFailed,
+                    "unexpected \"iss\" claim value",
+                    "iss",
+                    "check_failed",
+                )
+            }
+        },
+        .None => (),
+    }
+    match opts.subject {
+        .Some(expected_sub) => {
+            let ok: bool = match claims.get_view("sub") {
+                .Some(v) => match v.as_str_view() {
+                    .Some(s) => s.to_owned() == expected_sub,
+                    .None => false,
+                },
+                .None => false,
+            }
+            if !ok {
+                fail JoseError.claim_failed(
+                    .JwtClaimValidationFailed,
+                    "unexpected \"sub\" claim value",
+                    "sub",
+                    "check_failed",
+                )
+            }
+        },
+        .None => (),
+    }
+    match opts.audience {
+        .Some(expected_aud) => {
+            if !jwt_check_audience_presence(claims.get_view("aud"), expected_aud.view_of()) {
+                fail JoseError.claim_failed(
+                    .JwtClaimValidationFailed,
+                    "unexpected \"aud\" claim value",
+                    "aud",
+                    "check_failed",
+                )
+            }
+        },
+        .None => (),
+    }
+
+    // 4. Timestamp checks: iat (numeric) -> nbf -> exp -> maxTokenAge
+    let tol: f64 = opts.clock_tolerance.to_f64()
+    let now_secs: i64 = match opts.current_date {
+        .Some(d) => d,
+        .None => jwt_now_unix_secs(),
+    }
+    let now: f64 = now_secs.to_f64()
+
+    let iat_opt: Option<f64> = jwt_validate_numeric_claim(claims, "iat", opts.max_token_age.is_some())?
+    let nbf_opt: Option<f64> = jwt_validate_numeric_claim(claims, "nbf", false)?
+    match nbf_opt {
+        .Some(nbf) => if nbf > now + tol {
+            fail JoseError.claim_failed(
+                .JwtClaimValidationFailed,
+                "\"nbf\" claim timestamp check failed",
+                "nbf",
+                "check_failed",
+            )
+        },
+        .None => (),
+    }
+    let exp_opt: Option<f64> = jwt_validate_numeric_claim(claims, "exp", false)?
+    match exp_opt {
+        .Some(exp) => if exp <= now - tol {
+            fail JoseError.claim_failed(
+                .JwtExpired,
+                "\"exp\" claim timestamp check failed",
+                "exp",
+                "check_failed",
+            )
+        },
+        .None => (),
+    }
+    match opts.max_token_age {
+        .Some(max_age) => {
+            if max_age < 0 {
+                fail JoseError.new(.JwtInvalid, "Invalid maxTokenAge option input")
+            }
+            let iat: f64 = match iat_opt {
+                .Some(v) => v,
+                .None => fail JoseError.claim_failed(
+                    .JwtClaimValidationFailed,
+                    "\"iat\" claim must be a number",
+                    "iat",
+                    "invalid",
+                ),
+            }
+            let age: f64 = now - iat
+            let max_f: f64 = max_age.to_f64()
+            if age - tol > max_f {
+                fail JoseError.claim_failed(
+                    .JwtExpired,
+                    "\"iat\" claim timestamp check failed (too far in the past)",
+                    "iat",
+                    "check_failed",
+                )
+            }
+            if age < -tol {
+                fail JoseError.claim_failed(
+                    .JwtClaimValidationFailed,
+                    "\"iat\" claim timestamp check failed (it should be in the past)",
+                    "iat",
+                    "check_failed",
+                )
+            }
+        },
+        .None => (),
+    }
+
+    claims
+}
+
+/// Builder for producing signed Compact JWTs (`SignJWT`).
+pub struct SignJwt {
+    protected_header: Option<JwsHeader>,
+    state: JwtClaimsState,
+}
+
+/// Creates a new empty `SignJwt` builder.
+pub fn SignJwt.new() -> SignJwt {
+    SignJwt {
+        protected_header: .None,
+        state: JwtClaimsState.new(),
+    }
+}
+
+/// Creates a `SignJwt` builder seeded with an existing JSON object claims set.
+pub fn SignJwt.from_claims(claims: std.json.Value) -> SignJwt fails { JoseError } {
+    SignJwt {
+        protected_header: .None,
+        state: JwtClaimsState.from_value(claims)?,
+    }
+}
+
+/// Sets the JWS protected header for `SignJwt`.
+pub fn SignJwt.set_protected_header(mut b: SignJwt, header: JwsHeader) {
+    b.protected_header = .Some(header.clone())
+}
+
+/// Sets the `"iss"` (Issuer) claim.
+pub fn SignJwt.set_issuer(mut b: SignJwt, issuer: str) {
+    b.state.claims.insert_str_view("iss", .Str { value: issuer.clone() })
+}
+
+/// Sets the `"sub"` (Subject) claim.
+pub fn SignJwt.set_subject(mut b: SignJwt, subject: str) {
+    b.state.claims.insert_str_view("sub", .Str { value: subject.clone() })
+}
+
+/// Sets the `"aud"` (Audience) claim to a single string.
+pub fn SignJwt.set_audience(mut b: SignJwt, audience: str) {
+    b.state.claims.insert_str_view("aud", .Str { value: audience.clone() })
+}
+
+/// Sets the `"aud"` (Audience) claim to an array of strings.
+pub fn SignJwt.set_audience_list(mut b: SignJwt, audiences: [str]) {
+    b.state.set_aud_list(audiences)
+}
+
+/// Sets the `"jti"` (JWT ID) claim.
+pub fn SignJwt.set_jti(mut b: SignJwt, jti: str) {
+    b.state.claims.insert_str_view("jti", .Str { value: jti.clone() })
+}
+
+/// Sets the `"nbf"` (Not Before) claim to a Unix epoch second timestamp.
+pub fn SignJwt.set_not_before(mut b: SignJwt, unix_secs: i64) {
+    b.state.nbf_time = .Some(.Epoch { secs: unix_secs })
+}
+
+/// Sets the `"nbf"` (Not Before) claim to a relative duration string resolved at `sign()` time.
+pub fn SignJwt.set_not_before_str(mut b: SignJwt, spec: str) {
+    b.state.nbf_time = .Some(.Relative { spec: spec.clone() })
+}
+
+/// Sets the `"exp"` (Expiration Time) claim to a Unix epoch second timestamp.
+pub fn SignJwt.set_expiration_time(mut b: SignJwt, unix_secs: i64) {
+    b.state.exp_time = .Some(.Epoch { secs: unix_secs })
+}
+
+/// Sets the `"exp"` (Expiration Time) claim to a relative duration string resolved at `sign()` time.
+pub fn SignJwt.set_expiration_time_str(mut b: SignJwt, spec: str) {
+    b.state.exp_time = .Some(.Relative { spec: spec.clone() })
+}
+
+/// Sets the `"iat"` (Issued At) claim to the current clock time resolved at `sign()` time.
+pub fn SignJwt.set_issued_at(mut b: SignJwt) {
+    b.state.iat_time = .Some(.Now)
+}
+
+/// Sets the `"iat"` (Issued At) claim to a Unix epoch second timestamp.
+pub fn SignJwt.set_issued_at_secs(mut b: SignJwt, unix_secs: i64) {
+    b.state.iat_time = .Some(.Epoch { secs: unix_secs })
+}
+
+/// Sets the `"iat"` (Issued At) claim to a relative duration string resolved at `sign()` time.
+pub fn SignJwt.set_issued_at_str(mut b: SignJwt, spec: str) {
+    b.state.iat_time = .Some(.Relative { spec: spec.clone() })
+}
+
+/// Sets an arbitrary claim on the JWT claims set.
+pub fn SignJwt.set_claim(mut b: SignJwt, key: str, value: std.json.Value) {
+    b.state.claims.insert_str_view(key, value.clone())
+}
+
+/// Signs the JWT into a Compact JWS string. Rejects unencoded payloads (`b64: false`).
+pub fn SignJwt.sign(
+    b: SignJwt,
+    key: Key,
+) -> str needs { JoseCrypto, std.sys.Clock } fails { JoseError } {
+    let protected: JwsHeader = match b.protected_header {
+        .Some(h) => h.clone(),
+        .None => fail JoseError.new(.JwtInvalid, "JWT protected header is missing"),
+    }
+    if jwt_header_has_b64_false(protected) {
+        fail JoseError.new(.JwtInvalid, "JWTs MUST NOT use unencoded payload")
+    }
+    let claims_val: std.json.Value = b.state.build_value()?
+    let payload: Vec<u8> = jwt_claims_value_to_bytes(claims_val)?
+    compact_sign(payload.view_of(), protected, key, SignOptions.default())?
+}
+
+/// Builder for producing encrypted Compact JWTs (`EncryptJWT`).
+pub struct EncryptJwt {
+    protected_header: Option<JweHeader>,
+    state: JwtClaimsState,
+    replicate_iss: bool,
+    replicate_sub: bool,
+    replicate_aud: bool,
+}
+
+/// Creates a new empty `EncryptJwt` builder.
+pub fn EncryptJwt.new() -> EncryptJwt {
+    EncryptJwt {
+        protected_header: .None,
+        state: JwtClaimsState.new(),
+        replicate_iss: false,
+        replicate_sub: false,
+        replicate_aud: false,
+    }
+}
+
+/// Creates an `EncryptJwt` builder seeded with an existing JSON object claims set.
+pub fn EncryptJwt.from_claims(claims: std.json.Value) -> EncryptJwt fails { JoseError } {
+    EncryptJwt {
+        protected_header: .None,
+        state: JwtClaimsState.from_value(claims)?,
+        replicate_iss: false,
+        replicate_sub: false,
+        replicate_aud: false,
+    }
+}
+
+/// Sets the JWE protected header for `EncryptJwt`.
+pub fn EncryptJwt.set_protected_header(mut b: EncryptJwt, header: JweHeader) {
+    b.protected_header = .Some(header.clone())
+}
+
+/// Sets the `"iss"` (Issuer) claim.
+pub fn EncryptJwt.set_issuer(mut b: EncryptJwt, issuer: str) {
+    b.state.claims.insert_str_view("iss", .Str { value: issuer.clone() })
+}
+
+/// Sets the `"sub"` (Subject) claim.
+pub fn EncryptJwt.set_subject(mut b: EncryptJwt, subject: str) {
+    b.state.claims.insert_str_view("sub", .Str { value: subject.clone() })
+}
+
+/// Sets the `"aud"` (Audience) claim to a single string.
+pub fn EncryptJwt.set_audience(mut b: EncryptJwt, audience: str) {
+    b.state.claims.insert_str_view("aud", .Str { value: audience.clone() })
+}
+
+/// Sets the `"aud"` (Audience) claim to an array of strings.
+pub fn EncryptJwt.set_audience_list(mut b: EncryptJwt, audiences: [str]) {
+    b.state.set_aud_list(audiences)
+}
+
+/// Sets the `"jti"` (JWT ID) claim.
+pub fn EncryptJwt.set_jti(mut b: EncryptJwt, jti: str) {
+    b.state.claims.insert_str_view("jti", .Str { value: jti.clone() })
+}
+
+/// Sets the `"nbf"` (Not Before) claim to a Unix epoch second timestamp.
+pub fn EncryptJwt.set_not_before(mut b: EncryptJwt, unix_secs: i64) {
+    b.state.nbf_time = .Some(.Epoch { secs: unix_secs })
+}
+
+/// Sets the `"nbf"` (Not Before) claim to a relative duration string resolved at `encrypt()` time.
+pub fn EncryptJwt.set_not_before_str(mut b: EncryptJwt, spec: str) {
+    b.state.nbf_time = .Some(.Relative { spec: spec.clone() })
+}
+
+/// Sets the `"exp"` (Expiration Time) claim to a Unix epoch second timestamp.
+pub fn EncryptJwt.set_expiration_time(mut b: EncryptJwt, unix_secs: i64) {
+    b.state.exp_time = .Some(.Epoch { secs: unix_secs })
+}
+
+/// Sets the `"exp"` (Expiration Time) claim to a relative duration string resolved at `encrypt()` time.
+pub fn EncryptJwt.set_expiration_time_str(mut b: EncryptJwt, spec: str) {
+    b.state.exp_time = .Some(.Relative { spec: spec.clone() })
+}
+
+/// Sets the `"iat"` (Issued At) claim to the current clock time resolved at `encrypt()` time.
+pub fn EncryptJwt.set_issued_at(mut b: EncryptJwt) {
+    b.state.iat_time = .Some(.Now)
+}
+
+/// Sets the `"iat"` (Issued At) claim to a Unix epoch second timestamp.
+pub fn EncryptJwt.set_issued_at_secs(mut b: EncryptJwt, unix_secs: i64) {
+    b.state.iat_time = .Some(.Epoch { secs: unix_secs })
+}
+
+/// Sets the `"iat"` (Issued At) claim to a relative duration string resolved at `encrypt()` time.
+pub fn EncryptJwt.set_issued_at_str(mut b: EncryptJwt, spec: str) {
+    b.state.iat_time = .Some(.Relative { spec: spec.clone() })
+}
+
+/// Sets an arbitrary claim on the JWT claims set.
+pub fn EncryptJwt.set_claim(mut b: EncryptJwt, key: str, value: std.json.Value) {
+    b.state.claims.insert_str_view(key, value.clone())
+}
+
+/// Replicates the `"iss"` claim into the JWE protected header (RFC 7519 §5.3).
+pub fn EncryptJwt.replicate_issuer_as_header(mut b: EncryptJwt) {
+    b.replicate_iss = true
+}
+
+/// Replicates the `"sub"` claim into the JWE protected header (RFC 7519 §5.3).
+pub fn EncryptJwt.replicate_subject_as_header(mut b: EncryptJwt) {
+    b.replicate_sub = true
+}
+
+/// Replicates the `"aud"` claim into the JWE protected header (RFC 7519 §5.3).
+pub fn EncryptJwt.replicate_audience_as_header(mut b: EncryptJwt) {
+    b.replicate_aud = true
+}
+
+/// Encrypts the JWT into a Compact JWE string.
+pub fn EncryptJwt.encrypt(
+    b: EncryptJwt,
+    key: Key,
+) -> str needs { JoseCrypto, std.sys.Random, std.sys.Clock } fails { JoseError } {
+    let protected: JweHeader = match b.protected_header {
+        .Some(h) => h.clone(),
+        .None => fail JoseError.new(.JwtInvalid, "JWT protected header is missing"),
+    }
+    let claims_val: std.json.Value = b.state.build_value()?
+    if b.replicate_iss {
+        match claims_val.get_view("iss") {
+            .Some(v) => protected.extra.insert_str_view("iss", v.to_owned()),
+            .None => (),
+        }
+    }
+    if b.replicate_sub {
+        match claims_val.get_view("sub") {
+            .Some(v) => protected.extra.insert_str_view("sub", v.to_owned()),
+            .None => (),
+        }
+    }
+    if b.replicate_aud {
+        match claims_val.get_view("aud") {
+            .Some(v) => protected.extra.insert_str_view("aud", v.to_owned()),
+            .None => (),
+        }
+    }
+    let plaintext: Vec<u8> = jwt_claims_value_to_bytes(claims_val)?
+    defer std.crypto.Wipe.wipe_in_place(mut plaintext)
+    compact_encrypt(plaintext.view_of(), protected, key, EncryptOptions.default())?
+}
+
+/// Verifies a Compact JWS JWT offline (requires only `JoseCrypto` and `Clock`; zero `Random` or `JwksFetcher`)
+/// and validates its claims set against `opts.claims`.
+pub fn jwt_verify(
+    token: str,
+    key: Key,
+    opts: JwtVerifyOptions,
+) -> JwtVerifyResult needs { JoseCrypto, std.sys.Clock } fails { JoseError } {
+    // Pass `allow_b64_false: true` so signature verification runs first and validly signed
+    // `b64: false` JWTs fail with `ERR_JWT_INVALID` rather than `ERR_JOSE_NOT_SUPPORTED`
+    // (matching `panva/jose` v6.3.1). Unencoded JWT payloads are always rejected immediately below.
+    let verify_opts: VerifyOptions = VerifyOptions {
+        algorithms: opts.verify.algorithms.clone(),
+        crit: opts.verify.crit.clone(),
+        allow_b64_false: true,
+    }
+    let verified: VerifyResult = compact_verify(token, key, verify_opts)?
+    let ph: JwsHeader = match verified.protected_header {
+        .Some(h) => h,
+        .None => fail JoseError.new(.JwtInvalid, "JWT protected header is missing"),
+    }
+    if jwt_header_has_b64_false(ph) {
+        fail JoseError.new(.JwtInvalid, "JWTs MUST NOT use unencoded payload")
+    }
+    let payload: std.json.Value = validate_jwt_claims_set(
+        ph.typ,
+        verified.payload.view_of(),
+        opts.claims,
+    )?
+    JwtVerifyResult {
+        payload: payload,
+        protected_header: ph,
+        key: verified.key,
+    }
+}
+
+priv fn jwt_check_replicated_claim(
+    protected_header: JweHeader,
+    payload: std.json.Value,
+    claim: str,
+) fails { JoseError } {
+    let hdr_val: view std.json.Value = match protected_header.extra.get_view_str(claim) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let matched: bool = match payload.get_view(claim) {
+        .None => false,
+        .Some(pay_val) => {
+            std.json.Value.encode(hdr_val.to_owned()) == std.json.Value.encode(pay_val.to_owned())
+        },
+    }
+    if !matched {
+        fail JoseError.claim_failed(
+            .JwtClaimValidationFailed,
+            "replicated \"${claim}\" claim header parameter mismatch",
+            claim,
+            "mismatch",
+        )
+    }
+}
+
+/// Decrypts a Compact JWE JWT offline (requires only `JoseCrypto` and `Clock`; zero `Random` or `JwksFetcher`),
+/// validates its claims set, and verifies any replicated `iss`/`sub`/`aud` header parameters.
+///
+/// Nested JWTs (`cty: "JWT"`) whose plaintext is a Compact JWS string are rejected with `ERR_JWT_INVALID`
+/// (matching `panva/jose` v6.3.1); callers must decrypt with `compact_decrypt` and verify the inner token
+/// with `jwt_verify`.
+pub fn jwt_decrypt(
+    token: str,
+    key: Key,
+    opts: JwtDecryptOptions,
+) -> JwtDecryptResult needs { JoseCrypto, std.sys.Clock } fails { JoseError } {
+    let decrypted: DecryptResult = compact_decrypt(token, key, opts.decrypt)?
+    let ph: JweHeader = match decrypted.protected_header {
+        .Some(h) => h,
+        .None => fail JoseError.new(.JwtInvalid, "JWT protected header is missing"),
+    }
+    let payload: std.json.Value = {
+        defer std.crypto.Wipe.wipe_in_place(mut decrypted.plaintext)
+        validate_jwt_claims_set(
+            ph.typ,
+            decrypted.plaintext.view_of(),
+            opts.claims,
+        )?
+    }
+    jwt_check_replicated_claim(ph, payload, "iss")?
+    jwt_check_replicated_claim(ph, payload, "sub")?
+    jwt_check_replicated_claim(ph, payload, "aud")?
+    JwtDecryptResult {
+        payload: payload,
+        protected_header: ph,
+        key: decrypted.key,
+    }
+}
+
+/// Builder/decoder for Unsecured JWTs (RFC 7519 §6, `alg: "none"`).
+pub struct UnsecuredJwt {
+    state: JwtClaimsState,
+}
+
+/// Creates a new empty `UnsecuredJwt` builder.
+pub fn UnsecuredJwt.new() -> UnsecuredJwt {
+    UnsecuredJwt { state: JwtClaimsState.new() }
+}
+
+/// Creates an `UnsecuredJwt` builder seeded with an existing JSON object claims set.
+pub fn UnsecuredJwt.from_claims(claims: std.json.Value) -> UnsecuredJwt fails { JoseError } {
+    UnsecuredJwt { state: JwtClaimsState.from_value(claims)? }
+}
+
+/// Sets the `"iss"` (Issuer) claim.
+pub fn UnsecuredJwt.set_issuer(mut b: UnsecuredJwt, issuer: str) {
+    b.state.claims.insert_str_view("iss", .Str { value: issuer.clone() })
+}
+
+/// Sets the `"sub"` (Subject) claim.
+pub fn UnsecuredJwt.set_subject(mut b: UnsecuredJwt, subject: str) {
+    b.state.claims.insert_str_view("sub", .Str { value: subject.clone() })
+}
+
+/// Sets the `"aud"` (Audience) claim to a single string.
+pub fn UnsecuredJwt.set_audience(mut b: UnsecuredJwt, audience: str) {
+    b.state.claims.insert_str_view("aud", .Str { value: audience.clone() })
+}
+
+/// Sets the `"aud"` (Audience) claim to an array of strings.
+pub fn UnsecuredJwt.set_audience_list(mut b: UnsecuredJwt, audiences: [str]) {
+    b.state.set_aud_list(audiences)
+}
+
+/// Sets the `"jti"` (JWT ID) claim.
+pub fn UnsecuredJwt.set_jti(mut b: UnsecuredJwt, jti: str) {
+    b.state.claims.insert_str_view("jti", .Str { value: jti.clone() })
+}
+
+/// Sets the `"nbf"` (Not Before) claim to a Unix epoch second timestamp.
+pub fn UnsecuredJwt.set_not_before(mut b: UnsecuredJwt, unix_secs: i64) {
+    b.state.nbf_time = .Some(.Epoch { secs: unix_secs })
+}
+
+/// Sets the `"nbf"` (Not Before) claim to a relative duration string resolved at `encode()` time.
+pub fn UnsecuredJwt.set_not_before_str(mut b: UnsecuredJwt, spec: str) {
+    b.state.nbf_time = .Some(.Relative { spec: spec.clone() })
+}
+
+/// Sets the `"exp"` (Expiration Time) claim to a Unix epoch second timestamp.
+pub fn UnsecuredJwt.set_expiration_time(mut b: UnsecuredJwt, unix_secs: i64) {
+    b.state.exp_time = .Some(.Epoch { secs: unix_secs })
+}
+
+/// Sets the `"exp"` (Expiration Time) claim to a relative duration string resolved at `encode()` time.
+pub fn UnsecuredJwt.set_expiration_time_str(mut b: UnsecuredJwt, spec: str) {
+    b.state.exp_time = .Some(.Relative { spec: spec.clone() })
+}
+
+/// Sets the `"iat"` (Issued At) claim to the current clock time resolved at `encode()` time.
+pub fn UnsecuredJwt.set_issued_at(mut b: UnsecuredJwt) {
+    b.state.iat_time = .Some(.Now)
+}
+
+/// Sets the `"iat"` (Issued At) claim to a Unix epoch second timestamp.
+pub fn UnsecuredJwt.set_issued_at_secs(mut b: UnsecuredJwt, unix_secs: i64) {
+    b.state.iat_time = .Some(.Epoch { secs: unix_secs })
+}
+
+/// Sets the `"iat"` (Issued At) claim to a relative duration string resolved at `encode()` time.
+pub fn UnsecuredJwt.set_issued_at_str(mut b: UnsecuredJwt, spec: str) {
+    b.state.iat_time = .Some(.Relative { spec: spec.clone() })
+}
+
+/// Sets an arbitrary claim on the JWT claims set.
+pub fn UnsecuredJwt.set_claim(mut b: UnsecuredJwt, key: str, value: std.json.Value) {
+    b.state.claims.insert_str_view(key, value.clone())
+}
+
+/// Encodes an Unsecured JWT (`{"alg":"none"}.<payload>.`).
+pub fn UnsecuredJwt.encode(b: UnsecuredJwt) -> str needs { std.sys.Clock } fails { JoseError } {
+    let hdr_bytes: Vec<u8> = std.bytes.of_str("{\"alg\":\"none\"}")
+    let prot_b64: str = b64url_encode(hdr_bytes.view_of())
+    let claims_val: std.json.Value = b.state.build_value()?
+    let payload_bytes: Vec<u8> = jwt_claims_value_to_bytes(claims_val)?
+    let payload_b64: str = b64url_encode(payload_bytes.view_of())
+    let token: str = "${prot_b64}.${payload_b64}."
+    if token.len > MAX_TOKEN_BYTES {
+        fail JoseError.new(.JwtInvalid, "Unsecured JWT exceeds maximum allowed size")
+    }
+    token
+}
+
+priv fn jwt_unsecured_validate_crit_b64(hdr: JwsHeader) -> bool fails { JoseError } {
+    let crit_list: Vec<str> = match hdr.crit {
+        .Some(c) => c,
+        .None => return true,
+    }
+    if crit_list.len() == 0u64 {
+        fail JoseError.new(.JwtInvalid, "Invalid Unsecured JWT")
+    }
+    let i: u64 = 0u64
+    while i < crit_list.len() {
+        if crit_list[i].len == 0u64 {
+            fail JoseError.new(.JwtInvalid, "Invalid Unsecured JWT")
+        }
+        i += 1u64
+    }
+    if jwt_has_duplicate_strs(crit_list.view_of()) {
+        fail JoseError.new(.JwtInvalid, "Invalid Unsecured JWT")
+    }
+    let b64: bool = true
+    let j: u64 = 0u64
+    while j < crit_list.len() {
+        let param: str = crit_list[j]
+        if param == "b64" {
+            match hdr.b64 {
+                .Some(flag) => b64 = flag,
+                .None => fail JoseError.new(.JwtInvalid, "Invalid Unsecured JWT"),
+            }
+        } else {
+            fail JoseError.new(.NotSupported, "Extension Header Parameter \"${param}\" is not recognized")
+        }
+        j += 1u64
+    }
+    b64
+}
+
+/// Decodes and validates claims of an Unsecured JWT (`alg: "none"`, empty signature).
+pub fn UnsecuredJwt.decode(
+    token: str,
+    opts: JwtClaimOptions,
+) -> UnsecuredJwtResult needs { std.sys.Clock } fails { JoseError } {
+    if token.len > MAX_TOKEN_BYTES {
+        fail JoseError.new(.JwtInvalid, "Invalid Unsecured JWT")
+    }
+    let (dot_count, dot1, dot2): (u64, u64, u64) = jwt_scan_dots(token)
+    if dot_count != 2u64 || dot2 + 1u64 != token.len {
+        fail JoseError.new(.JwtInvalid, "Invalid Unsecured JWT")
+    }
+    let header: JwsHeader = try {
+        jwt_decode_header_segment(token[0u64..dot1])?
+    } catch {
+        _ => fail JoseError.new(.JwtInvalid, "Invalid Unsecured JWT"),
+    }
+    let b64: bool = jwt_unsecured_validate_crit_b64(header)?
+    if header.alg != .Some("none") {
+        fail JoseError.new(.JwtInvalid, "Invalid Unsecured JWT")
+    }
+    if !b64 {
+        fail JoseError.new(.JwtInvalid, "JWTs MUST NOT use unencoded payload")
+    }
+    let payload_bytes: Vec<u8> = try {
+        b64url_decode(token[dot1 + 1u64..dot2])?
+    } catch {
+        _ => fail JoseError.new(.JwtInvalid, "Failed to base64url decode the payload"),
+    }
+    if payload_bytes.len() > MAX_PLAINTEXT_BYTES {
+        fail JoseError.new(.JwtInvalid, "JWT payload exceeds maximum allowed size")
+    }
+    let payload: std.json.Value = validate_jwt_claims_set(
+        header.typ,
+        payload_bytes.view_of(),
+        opts,
+    )?
+    UnsecuredJwtResult {
+        payload: payload,
+        header: header,
+    }
+}
+
+priv fn jwt_scan_dots(token: str) -> (u64, u64, u64) {
+    let count: u64 = 0u64
+    let dot1: u64 = 0u64
+    let dot2: u64 = 0u64
+    let i: u64 = 0u64
+    while i < token.len {
+        if token.byte(i) == 0x2eu8 {
+            if count == 0u64 {
+                dot1 = i
+            } else if count == 1u64 {
+                dot2 = i
+            }
+            count += 1u64
+        }
+        i += 1u64
+    }
+    (count, dot1, dot2)
+}
+
+priv fn jwt_decode_header_segment(encoded: view str) -> JwsHeader fails { JoseError } {
+    if encoded.len == 0u64 || encoded.len > JWT_MAX_ENCODED_HEADER_BYTES {
+        fail JoseError.new(.JwsInvalid, "Invalid Token or Protected Header formatting")
+    }
+    let decoded: Vec<u8> = try {
+        b64url_decode(encoded)?
+    } catch {
+        _ => fail JoseError.new(.JwsInvalid, "Invalid Token or Protected Header formatting"),
+    }
+    if decoded.len() > MAX_HEADER_BYTES {
+        fail JoseError.new(.JwsInvalid, "Invalid Token or Protected Header formatting")
+    }
+    let text: str = match try std.bytes.to_str(decoded.view_of()) {
+        .Ok(s) => s,
+        .Err(_) => fail JoseError.new(.JwsInvalid, "Invalid Token or Protected Header formatting"),
+    }
+    jws_header_from_json(text)?
+}
+
+/// Decodes the payload claims of a Compact JWS JWT WITHOUT verifying its signature (pure).
+/// Rejects Compact JWE (5-part) tokens with `ERR_JWT_INVALID`.
+pub fn decode_jwt(token: str) -> std.json.Value fails { JoseError } {
+    if token.len > MAX_TOKEN_BYTES {
+        fail JoseError.new(.JwtInvalid, "Invalid JWT")
+    }
+    let (dot_count, dot1, dot2): (u64, u64, u64) = jwt_scan_dots(token)
+    if dot_count == 4u64 {
+        fail JoseError.new(.JwtInvalid, "Only JWTs using Compact JWS serialization can be decoded")
+    }
+    if dot_count != 2u64 {
+        fail JoseError.new(.JwtInvalid, "Invalid JWT")
+    }
+    if dot2 == dot1 + 1u64 {
+        fail JoseError.new(.JwtInvalid, "JWTs must contain a payload")
+    }
+    let payload_bytes: Vec<u8> = try {
+        b64url_decode(token[dot1 + 1u64..dot2])?
+    } catch {
+        _ => fail JoseError.new(.JwtInvalid, "Failed to base64url decode the payload"),
+    }
+    if payload_bytes.len() > MAX_PLAINTEXT_BYTES {
+        fail JoseError.new(.JwtInvalid, "JWT payload exceeds maximum allowed size")
+    }
+    let text: str = match try std.bytes.to_str(payload_bytes.view_of()) {
+        .Ok(s) => s,
+        .Err(_) => fail JoseError.new(.JwtInvalid, "Failed to parse the decoded payload as JSON"),
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        _ => fail JoseError.new(.JwtInvalid, "Failed to parse the decoded payload as JSON"),
+    }
+    match parsed {
+        .Object { .. } => {
+            try {
+                json_parse_object_strict(text, MAX_PLAINTEXT_BYTES)?
+            } catch {
+                _ => fail JoseError.new(.JwtInvalid, "Invalid JWT Claims Set"),
+            }
+        },
+        _ => fail JoseError.new(.JwtInvalid, "Invalid JWT Claims Set"),
+    }
+}
+
+/// Decodes the protected header of a Compact JWS (3-part) or Compact JWE (5-part) token (pure).
+pub fn decode_protected_header(token: str) -> JwsHeader fails { JoseError } {
+    if token.len > MAX_TOKEN_BYTES {
+        fail JoseError.new(.JwsInvalid, "Invalid Token or Protected Header formatting")
+    }
+    let (dot_count, dot1, _dot2): (u64, u64, u64) = jwt_scan_dots(token)
+    if dot_count != 2u64 && dot_count != 4u64 {
+        fail JoseError.new(.JwsInvalid, "Invalid Token or Protected Header formatting")
+    }
+    jwt_decode_header_segment(token[0u64..dot1])?
+}

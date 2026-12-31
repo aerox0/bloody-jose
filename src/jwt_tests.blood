@@ -1,0 +1,451 @@
+namespace bloody_jose
+
+priv fn jwtt_verify_no_random(
+    token: str,
+    key: Key,
+    opts: JwtVerifyOptions,
+) -> JwtVerifyResult needs { JoseCrypto, std.sys.Clock } fails { JoseError } {
+    jwt_verify(token, key, opts)?
+}
+
+priv fn jwtt_decrypt_no_random(
+    token: str,
+    key: Key,
+    opts: JwtDecryptOptions,
+) -> JwtDecryptResult needs { JoseCrypto, std.sys.Clock } fails { JoseError } {
+    jwt_decrypt(token, key, opts)?
+}
+
+priv fn jwtt_sign_effects(
+    builder: SignJwt,
+    key: Key,
+) -> str needs { JoseCrypto, std.sys.Clock } fails { JoseError } {
+    builder.sign(key)?
+}
+
+priv fn jwtt_encrypt_effects(
+    builder: EncryptJwt,
+    key: Key,
+) -> str needs { JoseCrypto, std.sys.Random, std.sys.Clock } fails { JoseError } {
+    builder.encrypt(key)?
+}
+
+priv fn jwtt_decode_jwt_pure(token: str) -> std.json.Value fails { JoseError } {
+    decode_jwt(token)?
+}
+
+priv fn jwtt_decode_header_pure(token: str) -> JwsHeader fails { JoseError } {
+    decode_protected_header(token)?
+}
+
+priv fn jwtt_make_hmac_key() -> Key {
+    let raw: Vec<u8> = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+    Key {
+        material: .Symmetric { bytes: raw },
+        kid: .None,
+        use_: .None,
+        alg: .None,
+        key_ops: .None,
+        ext: .None,
+    }
+}
+
+priv fn jwtt_assert_claim_err(
+    res: Result<JwtVerifyResult, JoseError>,
+    expected_code: JoseErrorCode,
+    expected_claim: str,
+    expected_reason: str,
+) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.code == expected_code
+            assert e.claim == .Some(expected_claim.clone())
+            assert e.reason == .Some(expected_reason.clone())
+        },
+    }
+}
+
+priv fn jwtt_assert_duration_fails(spec: str) {
+    let failed: bool = try {
+        let _ = parse_duration_seconds(spec)?
+        false
+    } catch {
+        e => {
+            assert e.code == .JwtInvalid
+            true
+        },
+    }
+    assert failed
+}
+
+test "jwt_parse_duration_seconds_matches_panva_jose" {
+    assert parse_duration_seconds("0s")? == 0
+    assert parse_duration_seconds("-0s")? == 0
+    assert parse_duration_seconds("10s")? == 10
+    assert parse_duration_seconds("10 secs")? == 10
+    assert parse_duration_seconds("1 second")? == 1
+    assert parse_duration_seconds("15m")? == 900
+    assert parse_duration_seconds("15 mins")? == 900
+    assert parse_duration_seconds("2h")? == 7200
+    assert parse_duration_seconds("2 hours")? == 7200
+    assert parse_duration_seconds("7d")? == 604800
+    assert parse_duration_seconds("1w")? == 604800
+    assert parse_duration_seconds("1y")? == 31557600
+    assert parse_duration_seconds("+ 5 m")? == 300
+    assert parse_duration_seconds("- 5 m")? == -300
+    assert parse_duration_seconds("10 seconds ago")? == -10
+    assert parse_duration_seconds("2 hours from now")? == 7200
+    assert parse_duration_seconds("1.5m")? == 90
+    assert parse_duration_seconds("1.5s")? == 2
+    assert parse_duration_seconds("0.4s")? == 0
+    assert parse_duration_seconds("-1.5s")? == -2
+    assert parse_duration_seconds("2 HRS")? == 7200
+    assert parse_duration_seconds("1 YR AGO")? == -31557600
+    assert parse_duration_seconds(" 10s")? == 10
+
+    jwtt_assert_duration_fails("")
+    jwtt_assert_duration_fails("10")
+    jwtt_assert_duration_fails("+10s ago")
+    jwtt_assert_duration_fails("-10s from now")
+    jwtt_assert_duration_fails("10s  ago")
+    jwtt_assert_duration_fails("10  s")
+    jwtt_assert_duration_fails("10.s")
+    jwtt_assert_duration_fails(".5s")
+    jwtt_assert_duration_fails("10ms")
+    jwtt_assert_duration_fails("  10s")
+    jwtt_assert_duration_fails("10s ")
+    jwtt_assert_duration_fails("100000000000000000000y")
+}
+
+test "jwt_sign_and_verify_roundtrip_and_effect_isolation" {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let key: Key = jwtt_make_hmac_key()
+        let hdr: JwsHeader = JwsHeader.with_alg("HS256")
+        hdr.typ = .Some("JWT")
+        hdr.kid = .Some("k1")
+
+        let b: SignJwt = SignJwt.new()
+        b.set_protected_header(hdr)
+        b.set_issuer("https://issuer.example")
+        b.set_subject("user-42")
+        let auds: Vec<str> = Vec.new<str>()
+        auds.push("aud-a")
+        auds.push("aud-b")
+        b.set_audience_list(auds.view_of())
+        b.set_jti("jti-1")
+        b.set_issued_at()
+        b.set_not_before_str("0s")
+        b.set_expiration_time_str("2h")
+        b.set_claim("role", .Str { value: "admin" })
+
+        let token: str = jwtt_sign_effects(b, key)?
+        let opts: JwtVerifyOptions = JwtVerifyOptions.default()
+        let iss_allow: Vec<str> = Vec.new<str>()
+        iss_allow.push("https://issuer.example")
+        let aud_allow: Vec<str> = Vec.new<str>()
+        aud_allow.push("aud-b")
+        let req_claims: Vec<str> = Vec.new<str>()
+        req_claims.push("jti")
+        req_claims.push("role")
+        opts.claims.issuer = .Some(iss_allow)
+        opts.claims.audience = .Some(aud_allow)
+        opts.claims.subject = .Some("user-42")
+        opts.claims.typ = .Some("application/jwt")
+        opts.claims.current_date = .Some(100)
+        opts.claims.max_token_age = .Some(300)
+        opts.claims.required_claims = req_claims
+
+        let res: JwtVerifyResult = jwtt_verify_no_random(token, key, opts)?
+        assert res.protected_header.alg == .Some("HS256")
+        assert res.protected_header.kid == .Some("k1")
+        assert res.payload.get_view("iss").get()?.as_str_view() == .Some("https://issuer.example")
+        assert res.payload.get_view("sub").get()?.as_str_view() == .Some("user-42")
+        assert res.payload.get_view("jti").get()?.as_str_view() == .Some("jti-1")
+        assert res.payload.get_view("role").get()?.as_str_view() == .Some("admin")
+        assert res.payload.get_view("exp").get()?.as_i64() == .Some(7200)
+        assert res.payload.get_view("iat").get()?.as_i64() == .Some(0)
+        assert res.payload.get_view("nbf").get()?.as_i64() == .Some(0)
+
+        let decoded_payload: std.json.Value = jwtt_decode_jwt_pure(token)?
+        assert decoded_payload.get_view("sub").get()?.as_str_view() == .Some("user-42")
+        let decoded_hdr: JwsHeader = jwtt_decode_header_pure(token)?
+        assert decoded_hdr.alg == .Some("HS256")
+        assert decoded_hdr.typ == .Some("JWT")
+    }
+}
+
+test "jwt_claim_validation_errors_and_order" {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let key: Key = jwtt_make_hmac_key()
+        let hdr: JwsHeader = JwsHeader.with_alg("HS256")
+        hdr.typ = .Some("APPLICATION/JWT")
+
+        let b: SignJwt = SignJwt.new()
+        b.set_protected_header(hdr)
+        b.set_issuer("https://iss.example")
+        b.set_subject("alice")
+        b.set_audience("api")
+        b.set_issued_at_secs(1000)
+        b.set_not_before(1010)
+        b.set_expiration_time(1200)
+        let token: str = b.sign(key)?
+
+        // typ normalization: "JWT" matches "APPLICATION/JWT"
+        let typ_ok: JwtVerifyOptions = JwtVerifyOptions.default()
+        typ_ok.claims.typ = .Some("jwt")
+        typ_ok.claims.current_date = .Some(1010)
+        let _ = jwtt_verify_no_random(token, key, typ_ok)?
+
+        // exp == now -> ERR_JWT_EXPIRED
+        let exp_eq: JwtVerifyOptions = JwtVerifyOptions.default()
+        exp_eq.claims.current_date = .Some(1200)
+        jwtt_assert_claim_err(
+            try jwtt_verify_no_random(token, key, exp_eq),
+            .JwtExpired,
+            "exp",
+            "check_failed",
+        )
+
+        // exp == now with tolerance 1 passes
+        let exp_tol: JwtVerifyOptions = JwtVerifyOptions.default()
+        exp_tol.claims.current_date = .Some(1200)
+        exp_tol.claims.clock_tolerance = 1u64
+        let _ = jwtt_verify_no_random(token, key, exp_tol)?
+
+        // nbf > now + tolerance -> ERR_JWT_CLAIM_VALIDATION_FAILED
+        let nbf_fail: JwtVerifyOptions = JwtVerifyOptions.default()
+        nbf_fail.claims.current_date = .Some(1005)
+        nbf_fail.claims.clock_tolerance = 4u64
+        jwtt_assert_claim_err(
+            try jwtt_verify_no_random(token, key, nbf_fail),
+            .JwtClaimValidationFailed,
+            "nbf",
+            "check_failed",
+        )
+
+        // maxTokenAge exceeded (too far in past) -> ERR_JWT_EXPIRED (claim: "iat")
+        let age_fail: JwtVerifyOptions = JwtVerifyOptions.default()
+        age_fail.claims.current_date = .Some(1101)
+        age_fail.claims.max_token_age = .Some(100)
+        jwtt_assert_claim_err(
+            try jwtt_verify_no_random(token, key, age_fail),
+            .JwtExpired,
+            "iat",
+            "check_failed",
+        )
+
+        // nbf checked before maxTokenAge future-iat check
+        let nbf_before_iat: JwtVerifyOptions = JwtVerifyOptions.default()
+        nbf_before_iat.claims.current_date = .Some(990)
+        nbf_before_iat.claims.max_token_age = .Some(100)
+        jwtt_assert_claim_err(
+            try jwtt_verify_no_random(token, key, nbf_before_iat),
+            .JwtClaimValidationFailed,
+            "nbf",
+            "check_failed",
+        )
+
+        // iat in future (with no nbf) -> ERR_JWT_CLAIM_VALIDATION_FAILED (claim: "iat")
+        let b_iat_only: SignJwt = SignJwt.new()
+        b_iat_only.set_protected_header(JwsHeader.with_alg("HS256"))
+        b_iat_only.set_issued_at_secs(1000)
+        let iat_only_tok: str = b_iat_only.sign(key)?
+        let iat_future: JwtVerifyOptions = JwtVerifyOptions.default()
+        iat_future.claims.current_date = .Some(990)
+        iat_future.claims.max_token_age = .Some(100)
+        jwtt_assert_claim_err(
+            try jwtt_verify_no_random(iat_only_tok, key, iat_future),
+            .JwtClaimValidationFailed,
+            "iat",
+            "check_failed",
+        )
+
+        // typ checked before missing required claims
+        let typ_and_req: JwtVerifyOptions = JwtVerifyOptions.default()
+        typ_and_req.claims.typ = .Some("at+jwt")
+        let reqs: Vec<str> = Vec.new<str>()
+        reqs.push("missing_claim")
+        typ_and_req.claims.required_claims = reqs
+        jwtt_assert_claim_err(
+            try jwtt_verify_no_random(token, key, typ_and_req),
+            .JwtClaimValidationFailed,
+            "typ",
+            "check_failed",
+        )
+
+        // missing required claim checked before value mismatch on sub
+        let req_and_sub: JwtVerifyOptions = JwtVerifyOptions.default()
+        req_and_sub.claims.subject = .Some("bob")
+        let reqs2: Vec<str> = Vec.new<str>()
+        reqs2.push("scope")
+        req_and_sub.claims.required_claims = reqs2
+        jwtt_assert_claim_err(
+            try jwtt_verify_no_random(token, key, req_and_sub),
+            .JwtClaimValidationFailed,
+            "scope",
+            "missing",
+        )
+
+        // invalid numeric claim type -> reason "invalid"
+        let b_bad_exp: SignJwt = SignJwt.new()
+        b_bad_exp.set_protected_header(JwsHeader.with_alg("HS256"))
+        b_bad_exp.set_claim("exp", .Str { value: "tomorrow" })
+        let bad_exp_tok: str = b_bad_exp.sign(key)?
+        jwtt_assert_claim_err(
+            try jwtt_verify_no_random(bad_exp_tok, key, JwtVerifyOptions.default()),
+            .JwtClaimValidationFailed,
+            "exp",
+            "invalid",
+        )
+    }
+}
+
+test "jwt_encrypt_decrypt_roundtrip_nested_and_replicated_headers" {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let key: Key = jwtt_make_hmac_key()
+        let hdr: JweHeader = JweHeader.new()
+        hdr.alg = .Some("dir")
+        hdr.enc = .Some("A256GCM")
+        hdr.typ = .Some("JWT")
+
+        let b: EncryptJwt = EncryptJwt.new()
+        b.set_protected_header(hdr)
+        b.set_issuer("https://enc.example")
+        b.set_subject("bob")
+        b.set_audience("svc")
+        b.set_issued_at()
+        b.set_expiration_time_str("30m")
+        b.replicate_issuer_as_header()
+        b.replicate_subject_as_header()
+        b.replicate_audience_as_header()
+
+        let token: str = jwtt_encrypt_effects(b, key)?
+
+        // decode_jwt rejects 5-part JWE tokens; decode_protected_header accepts them
+        let decode_jwe_failed: bool = try {
+            let _ = jwtt_decode_jwt_pure(token)?
+            false
+        } catch {
+            e => {
+                assert e.code == .JwtInvalid
+                true
+            },
+        }
+        assert decode_jwe_failed
+
+        let dh: JwsHeader = jwtt_decode_header_pure(token)?
+        assert dh.alg == .Some("dir")
+        assert dh.extra.get_view_str("enc").get()?.as_str_view() == .Some("A256GCM")
+
+        let opts: JwtDecryptOptions = JwtDecryptOptions.default()
+        opts.claims.current_date = .Some(100)
+        let res: JwtDecryptResult = jwtt_decrypt_no_random(token, key, opts)?
+        assert res.protected_header.alg == .Some("dir")
+        assert res.protected_header.enc == .Some("A256GCM")
+        assert res.payload.get_view("iss").get()?.as_str_view() == .Some("https://enc.example")
+        assert res.payload.get_view("sub").get()?.as_str_view() == .Some("bob")
+        assert res.payload.get_view("aud").get()?.as_str_view() == .Some("svc")
+        assert res.payload.get_view("exp").get()?.as_i64() == .Some(1800)
+
+        // Nested JWT (cty: "JWT" wrapping a signed Compact JWS):
+        // compact_decrypt + jwt_verify works; direct jwt_decrypt rejects non-JSON claims set.
+        let inner_b: SignJwt = SignJwt.new()
+        inner_b.set_protected_header(JwsHeader.with_alg("HS256"))
+        inner_b.set_subject("nested-user")
+        let inner_jwt: str = inner_b.sign(key)?
+        let outer_hdr: JweHeader = JweHeader.new()
+        outer_hdr.alg = .Some("dir")
+        outer_hdr.enc = .Some("A256GCM")
+        outer_hdr.cty = .Some("JWT")
+        let inner_bytes: Vec<u8> = std.bytes.of_str(inner_jwt)
+        let nested_jwe: str = compact_encrypt(
+            inner_bytes.view_of(),
+            outer_hdr,
+            key,
+            EncryptOptions.default(),
+        )?
+        let direct_failed: bool = try {
+            let _ = jwtt_decrypt_no_random(nested_jwe, key, JwtDecryptOptions.default())?
+            false
+        } catch {
+            e => {
+                assert e.code == .JwtInvalid
+                true
+            },
+        }
+        assert direct_failed
+        let dec: DecryptResult = compact_decrypt(nested_jwe, key, DecryptOptions.default())?
+        assert dec.protected_header.get()?.cty == .Some("JWT")
+        let inner_str: str = std.bytes.to_str(dec.plaintext.view_of())?
+        let inner_res: JwtVerifyResult = jwtt_verify_no_random(inner_str, key, JwtVerifyOptions.default())?
+        assert inner_res.payload.get_view("sub").get()?.as_str_view() == .Some("nested-user")
+    }
+}
+
+test "jwt_unsecured_encode_decode_and_verify_rejection" {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let u: UnsecuredJwt = UnsecuredJwt.new()
+        u.set_issuer("https://u.example")
+        u.set_subject("anon")
+        u.set_expiration_time_str("1h")
+        let token: str = u.encode()?
+
+        let opts: JwtClaimOptions = JwtClaimOptions.default()
+        opts.current_date = .Some(10)
+        opts.subject = .Some("anon")
+        let decoded: UnsecuredJwtResult = UnsecuredJwt.decode(token, opts)?
+        assert decoded.header.alg == .Some("none")
+        assert decoded.payload.get_view("iss").get()?.as_str_view() == .Some("https://u.example")
+
+        let key: Key = jwtt_make_hmac_key()
+        let verify_failed: bool = try {
+            let _ = jwtt_verify_no_random(token, key, JwtVerifyOptions.default())?
+            false
+        } catch {
+            e => {
+                assert e.code == .JwsInvalid
+                true
+            },
+        }
+        assert verify_failed
+    }
+}
+
+test "jwt_rejects_unencoded_b64_false_payload" {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let key: Key = jwtt_make_hmac_key()
+        let crit: Vec<str> = Vec.new<str>()
+        crit.push("b64")
+        let hdr: JwsHeader = JwsHeader.with_alg("HS256")
+        hdr.crit = .Some(crit)
+        hdr.b64 = .Some(false)
+
+        let b: SignJwt = SignJwt.new()
+        b.set_protected_header(hdr)
+        b.set_subject("alice")
+        let sign_failed: bool = try {
+            let _ = b.sign(key)?
+            false
+        } catch {
+            e => {
+                assert e.code == .JwtInvalid
+                true
+            },
+        }
+        assert sign_failed
+
+        let payload: Vec<u8> = std.bytes.of_str("{\"sub\":\"alice\"}")
+        let raw_jws: str = compact_sign(payload.view_of(), hdr, key, SignOptions.default())?
+        let verify_failed: bool = try {
+            let _ = jwtt_verify_no_random(raw_jws, key, JwtVerifyOptions.default())?
+            false
+        } catch {
+            e => {
+                assert e.code == .JwtInvalid
+                true
+            },
+        }
+        assert verify_failed
+    }
+}
