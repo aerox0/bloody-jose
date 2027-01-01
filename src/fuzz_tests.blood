@@ -1,0 +1,384 @@
+namespace bloody_jose
+
+// ============================================================================
+// High-ROI Coverage-Guided & Guarded Fuzz Targets (`blood test --fuzz`)
+//
+// Focused strictly on unmodeled binary/text parsers, decompression bounds,
+// raw cryptographic decoders, and bit-flip integrity checks that complement
+// Z3 formal verification (`formal_verify_tests.blood`) and live differential
+// fuzzing against `panva/jose` (`compat/cases/differential_property.test.ts`):
+//   1. RFC 1951 raw DEFLATE/INFLATE bitstream parser & output cap
+//   2. Authenticated JWE `zip:"DEF"` corrupted-DEFLATE & key-mgmt parsers
+//   3. ASN.1 DER TLV / X.509 / PEM / SPKI / PKCS#8 binary parsers
+//   4. Mutated real SPKI & PKCS#8 DER keys (ES256, Ed25519, X25519)
+//   5. Base64url canonical bijection, strict JSON & extreme `i64` durations
+//   6. Raw key/signature/CBC-padding cryptographic parsers
+//   7. Compact/Flattened/General JWS & JWE bit-flip integrity checks
+// ============================================================================
+
+priv const FUZZ_ES256_SPKI_PEM: str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEGIUoimOZRUOxXOW4DsFq3n9hm31L\n7FtM+PLXRPWYb2kZf27SGO1xDvLbEgXw35fNeVSGVUCDt41x1hX/W7DZwg==\n-----END PUBLIC KEY-----"
+priv const FUZZ_ES256_PKCS8_PEM: str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgbsZ5yi9ly5miw9FT\n68R0KjIejgwHyoo0sJHFO222oSKhRANCAAQYhSiKY5lFQ7Fc5bgOwWref2GbfUvs\nW0z48tdE9ZhvaRl/btIY7XEO8tsSBfDfl815VIZVQIO3jXHWFf9bsNnC\n-----END PRIVATE KEY-----"
+priv const FUZZ_ED25519_SPKI_PEM: str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAmpiPet/o0mT3SAkIkUQN9a9pbnTqbWlBfrCrcrCjL/I=\n-----END PUBLIC KEY-----"
+priv const FUZZ_ED25519_PKCS8_PEM: str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIBDhVhz0ZYAGUd/wUUhYTabT8CDAt0NvCIGCzCk9p78N\n-----END PRIVATE KEY-----"
+priv const FUZZ_X25519_SPKI_PEM: str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VuAyEAEFDureBfrh1ASJdG5aoKSL98Lq+CkaE7Fnya+xSoE0E=\n-----END PUBLIC KEY-----"
+priv const FUZZ_X25519_PKCS8_PEM: str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VuBCIEIIdWUNIMbBNzMs4fnGUXpPuXuZg1M1cqj0u8fMQdEweg\n-----END PRIVATE KEY-----"
+
+priv fn fuzz_mutate_bytes(orig: [u8], mut t: std.Tape) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(orig.len() + 8u64)
+    out.push_bytes(orig)
+    let op: u64 = t.pick(5u64)
+    if op == 0u64 && out.len() > 0u64 {
+        let idx: u64 = t.pick(out.len())
+        let bit: u8 = 1u8 << t.pick(8u64).to_u8()
+        out[idx] = out[idx] ^ bit
+    } else if op == 1u64 && out.len() > 0u64 {
+        let new_len: u64 = t.pick(out.len())
+        let trunc: Vec<u8> = Vec.with_capacity<u8>(new_len)
+        trunc.push_bytes(out[0u64..new_len])
+        return trunc
+    } else if op == 2u64 {
+        let tail: Vec<u8> = t.bytes(16u64)
+        if tail.len() == 0u64 {
+            out.push(0x41u8)
+        } else {
+            out.push_bytes(tail.view_of())
+        }
+    } else if op == 3u64 && out.len() > 1u64 {
+        let idx: u64 = t.pick(out.len())
+        let b: u8 = match t.pick(6u64) {
+            0u64 => 0x00u8,
+            1u64 => 0x2eu8, // '.'
+            2u64 => 0x3du8, // '='
+            3u64 => 0x5cu8, // '\'
+            4u64 => 0x7fu8,
+            _ => 0xffu8,
+        }
+        out[idx] = b
+    } else if out.len() > 0u64 {
+        out[0u64] = out[0u64] ^ 0x01u8
+        let last: u64 = out.len() - 1u64
+        out[last] = out[last] ^ 0x01u8
+    }
+    out
+}
+
+priv fn fuzz_make_str_mutated(orig: str, mut t: std.Tape) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(orig)
+    let mut_b: Vec<u8> = fuzz_mutate_bytes(raw.view_of(), mut t)
+    match try std.bytes.to_str(mut_b.view_of()) {
+        .Ok(s) => s,
+        .Err(_) => {
+            let safe: Vec<u8> = Vec.with_capacity<u8>(mut_b.len())
+            let i: u64 = 0u64
+            while i < mut_b.len() {
+                safe.push(mut_b[i] & 0x7fu8)
+                i += 1u64
+            }
+            match try std.bytes.to_str(safe.view_of()) {
+                .Ok(s2) => s2,
+                .Err(_) => "".clone(),
+            }
+        },
+    }
+}
+
+priv fn fuzz_fixed_secret_32() -> Key {
+    let raw: [u8; 32] = [
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8, 0x01u8,
+        0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8,
+        0x90u8, 0xa0u8, 0xb0u8, 0xc0u8, 0xd0u8, 0xe0u8, 0xf0u8, 0x02u8,
+    ]
+    key_from_secret(raw)
+}
+
+priv fn fuzz_fixed_secret_64() -> Key {
+    let raw: [u8; 64] = [
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8,
+        0x09u8, 0x0au8, 0x0bu8, 0x0cu8, 0x0du8, 0x0eu8, 0x0fu8, 0x10u8,
+        0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8, 0x18u8,
+        0x19u8, 0x1au8, 0x1bu8, 0x1cu8, 0x1du8, 0x1eu8, 0x1fu8, 0x20u8,
+        0x21u8, 0x22u8, 0x23u8, 0x24u8, 0x25u8, 0x26u8, 0x27u8, 0x28u8,
+        0x29u8, 0x2au8, 0x2bu8, 0x2cu8, 0x2du8, 0x2eu8, 0x2fu8, 0x30u8,
+        0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8,
+        0x39u8, 0x3au8, 0x3bu8, 0x3cu8, 0x3du8, 0x3eu8, 0x3fu8, 0x40u8,
+    ]
+    key_from_secret(raw)
+}
+
+// 1. Raw DEFLATE/INFLATE bitstream parser (arbitrary bytes + mutated compressed streams)
+test "fuzz_inflate_raw_arbitrary_and_corrupted_stream" (_seed: u64, mut t: std.Tape) {
+    let arbitrary: Vec<u8> = t.bytes(256u64)
+    let cap: u64 = 2048u64
+    match try inflate_raw(arbitrary.view_of(), cap) {
+        .Ok(out) => assert out.len() <= cap,
+        .Err(_) => (),
+    }
+
+    let plain: Vec<u8> = t.bytes(192u64)
+    let comp: Vec<u8> = deflate_raw(plain.view_of())?
+    let round: Vec<u8> = inflate_raw(comp.view_of(), 512u64)?
+    assert ct_eq_bytes(round.view_of(), plain.view_of())
+
+    let mutated: Vec<u8> = fuzz_mutate_bytes(comp.view_of(), mut t)
+    match try inflate_raw(mutated.view_of(), cap) {
+        .Ok(out2) => assert out2.len() <= cap,
+        .Err(_) => (),
+    }
+}
+
+// 2. Authenticated JWE `zip:"DEF"` corrupted-DEFLATE + key-mgmt parsers (KW, GCMKW, PBES2, ECDH-ES)
+test "fuzz_jwe_authenticated_zip_def_and_key_mgmt" (_seed: u64, mut t: std.Tape) {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Fixed } {
+        let key32: Key = fuzz_fixed_secret_32()
+        let dopts: DecryptOptions = DecryptOptions.default()
+
+        let alg_choice: u64 = t.pick(5u64)
+        let enc_choice: str = if t.pick(2u64) == 0u64 { JWE_ENC_A256GCM } else { JWE_ENC_A128CBC_HS256 }
+        let hdr_json: str = if alg_choice == 0u64 {
+            "{\"alg\":\"A256KW\",\"enc\":\"${enc_choice}\"}"
+        } else if alg_choice == 1u64 {
+            let giv: str = b64url_encode(t.bytes(16u64).view_of())
+            let gtag: str = b64url_encode(t.bytes(20u64).view_of())
+            "{\"alg\":\"A256GCMKW\",\"enc\":\"${enc_choice}\",\"iv\":\"${giv}\",\"tag\":\"${gtag}\"}"
+        } else if alg_choice == 2u64 {
+            let p2c: i64 = match t.pick(5u64) {
+                0u64 => -1i64,
+                1u64 => 0i64,
+                2u64 => 1i64,
+                3u64 => 1000i64,
+                _ => 999_999_999i64,
+            }
+            let p2s: str = b64url_encode(t.bytes(24u64).view_of())
+            "{\"alg\":\"PBES2-HS256+A128KW\",\"enc\":\"${enc_choice}\",\"p2c\":${p2c},\"p2s\":\"${p2s}\"}"
+        } else if alg_choice == 3u64 {
+            let epk_x: str = b64url_encode(t.bytes(36u64).view_of())
+            let epk_y: str = b64url_encode(t.bytes(36u64).view_of())
+            let apu: str = b64url_encode(t.bytes(16u64).view_of())
+            "{\"alg\":\"ECDH-ES\",\"enc\":\"${enc_choice}\",\"epk\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"${epk_x}\",\"y\":\"${epk_y}\"},\"apu\":\"${apu}\"}"
+        } else {
+            "{\"alg\":\"dir\",\"enc\":\"${enc_choice}\",\"zip\":\"DEF\"}"
+        }
+        let prot_b64: str = b64url_encode(std.bytes.of_str(hdr_json).view_of())
+        let ek_b64: str = b64url_encode(t.bytes(48u64).view_of())
+        let iv_b64: str = b64url_encode(t.bytes(16u64).view_of())
+        let ct_b64: str = b64url_encode(t.bytes(64u64).view_of())
+        let tag_b64: str = b64url_encode(t.bytes(32u64).view_of())
+        let _ = try compact_decrypt("${prot_b64}.${ek_b64}.${iv_b64}.${ct_b64}.${tag_b64}", key32.clone(), dopts.clone())
+
+        // Craft an AUTHENTICATED `dir`+`A256GCM`+`zip:"DEF"` JWE carrying arbitrary fuzzed DEFLATE bytes
+        // so AEAD authentication succeeds and hits `inflate_raw` directly inside `compact_decrypt`.
+        let bad_deflate: Vec<u8> = t.bytes(128u64)
+        let prot_zip: str = b64url_encode(std.bytes.of_str("{\"alg\":\"dir\",\"enc\":\"A256GCM\",\"zip\":\"DEF\"}").view_of())
+        let iv12: [u8; 12] = [0x12u8; 12]
+        let raw_k32: [u8; 32] = [
+            0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+            0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8, 0x01u8,
+            0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8,
+            0x90u8, 0xa0u8, 0xb0u8, 0xc0u8, 0xd0u8, 0xe0u8, 0xf0u8, 0x02u8,
+        ]
+        let (ct_raw, tag_raw): (Vec<u8>, [u8; 16]) = JoseCrypto.aes_gcm_seal(
+            raw_k32,
+            iv12,
+            std.bytes.of_str(prot_zip.clone()).view_of(),
+            bad_deflate.view_of(),
+        )?
+        let crafted: str = "${prot_zip}..${b64url_encode(iv12)}.${b64url_encode(ct_raw.view_of())}.${b64url_encode(tag_raw)}"
+        match try compact_decrypt(crafted, key32, dopts) {
+            .Ok(res) => assert res.plaintext.len() <= MAX_INFLATED_BYTES,
+            .Err(_) => (),
+        }
+    }
+}
+
+// 3. ASN.1 DER, X.509, SPKI, PKCS#8, and PEM binary parsers
+test "fuzz_der_asn1_and_pem_x509_spki_pkcs8" (_seed: u64, mut t: std.Tape) {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Fixed } {
+        let raw: Vec<u8> = t.bytes(192u64)
+        let cur: DerCursor = DerCursor { pos: 0u64, end: raw.len() }
+        match try der_read_tlv(raw.view_of(), mut cur) {
+            .Ok(tlv) => {
+                assert tlv.content_start <= tlv.content_end
+                assert tlv.content_end <= raw.len()
+                let _ = try der_validate_subtree(raw.view_of(), tlv, 0u64)
+                let _ = try der_validate_bit_string(raw.view_of(), tlv)
+            },
+            .Err(_) => (),
+        }
+        let cur2: DerCursor = DerCursor { pos: 0u64, end: raw.len() }
+        let _ = try der_read_uint_bytes(raw.view_of(), mut cur2)
+        let cur3: DerCursor = DerCursor { pos: 0u64, end: raw.len() }
+        let _ = try der_read_bit_string_exact(raw.view_of(), mut cur3)
+        let _ = try x509_extract_spki(raw.view_of())
+
+        let spki_pem: str = pem_encode(PEM_LABEL_PUBLIC_KEY, raw.view_of())
+        let pkcs8_pem: str = pem_encode(PEM_LABEL_PRIVATE_KEY, raw.view_of())
+        let cert_pem: str = pem_encode(PEM_LABEL_CERTIFICATE, raw.view_of())
+        let alg: str = match t.pick(5u64) {
+            0u64 => ALG_RS256,
+            1u64 => ALG_ES256,
+            2u64 => ALG_ED25519,
+            3u64 => ALG_ML_DSA_44,
+            _ => JWE_ALG_ECDH_ES,
+        }
+        let _ = try import_spki(spki_pem.clone(), alg)
+        let _ = try import_pkcs8(pkcs8_pem.clone(), alg)
+        let _ = try import_x509(cert_pem.clone(), alg)
+
+        let mutated_pem: str = fuzz_make_str_mutated(spki_pem, mut t)
+        let _ = try pem_decode(mutated_pem, PEM_LABEL_PUBLIC_KEY)
+        let arbitrary_pem: str = t.utf8(160u64)
+        let _ = try pem_decode(arbitrary_pem, PEM_LABEL_PUBLIC_KEY)
+    }
+}
+
+// 4. Deep DER mutation on REAL pre-exported SPKI & PKCS#8 keys (fast corpus throughput)
+test "fuzz_der_mutated_real_spki_and_pkcs8_keys" (_seed: u64, mut t: std.Tape) {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Fixed } {
+        let (alg, spki_pem, pkcs8_pem): (str, str, str) = match t.pick(3u64) {
+            0u64 => (ALG_ES256, FUZZ_ES256_SPKI_PEM, FUZZ_ES256_PKCS8_PEM),
+            1u64 => (ALG_ED25519, FUZZ_ED25519_SPKI_PEM, FUZZ_ED25519_PKCS8_PEM),
+            _ => (JWE_ALG_ECDH_ES, FUZZ_X25519_SPKI_PEM, FUZZ_X25519_PKCS8_PEM),
+        }
+        let spki_der: Vec<u8> = pem_decode(spki_pem, PEM_LABEL_PUBLIC_KEY)?
+        let pkcs8_der: Vec<u8> = pem_decode(pkcs8_pem, PEM_LABEL_PRIVATE_KEY)?
+
+        let mut_spki_der: Vec<u8> = fuzz_mutate_bytes(spki_der.view_of(), mut t)
+        let mut_pkcs8_der: Vec<u8> = fuzz_mutate_bytes(pkcs8_der.view_of(), mut t)
+
+        let _ = try import_spki(pem_encode(PEM_LABEL_PUBLIC_KEY, mut_spki_der.view_of()), alg)
+        let _ = try import_pkcs8(pem_encode(PEM_LABEL_PRIVATE_KEY, mut_pkcs8_der.view_of()), alg)
+    }
+}
+
+// 5. Base64url strict canonical bijection, duplicate-key/depth JSON parser, extreme `i64` duration parser
+test "fuzz_b64url_json_and_duration_parsers" (_seed: u64, mut t: std.Tape) {
+    let arbitrary_s: str = t.utf8(128u64)
+    match try b64url_decode(arbitrary_s.clone()) {
+        .Ok(decoded) => assert b64url_encode(decoded.view_of()) == arbitrary_s,
+        .Err(_) => (),
+    }
+
+    let raw: Vec<u8> = t.bytes(64u64)
+    let valid_b64: str = b64url_encode(raw.view_of())
+    let mut_b64: str = fuzz_make_str_mutated(valid_b64, mut t)
+    match try b64url_decode(mut_b64.clone()) {
+        .Ok(decoded2) => assert b64url_encode(decoded2.view_of()) == mut_b64,
+        .Err(_) => (),
+    }
+
+    let _ = try json_parse_object_strict(arbitrary_s.clone(), 4096u64)
+    let _ = try parse_duration_seconds(arbitrary_s)
+
+    let num: i64 = t.draw<i64>()
+    let unit: str = match t.pick(8u64) {
+        0u64 => "s",
+        1u64 => "m",
+        2u64 => "h",
+        3u64 => "d",
+        4u64 => "w",
+        5u64 => "y",
+        6u64 => "sec",
+        _ => "years",
+    }
+    let _ = try parse_duration_seconds("${num}${unit}")
+}
+
+// 6. Raw cryptographic key/signature/CBC-padding parsers
+test "fuzz_raw_crypto_parsers_and_ecdsa" (_seed: u64, mut t: std.Tape) {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Fixed } {
+        let raw_pub: Vec<u8> = t.bytes(140u64)
+        let raw_seed: Vec<u8> = t.bytes(80u64)
+        let msg: Vec<u8> = t.bytes(64u64)
+        let sig: Vec<u8> = t.bytes(160u64)
+
+        let alg: str = match t.pick(5u64) {
+            0u64 => ALG_ES256,
+            1u64 => ALG_ES384,
+            2u64 => ALG_ES512,
+            3u64 => ALG_ED25519,
+            _ => ALG_ML_DSA_44,
+        }
+        let _ = try import_raw_public(raw_pub.view_of(), alg, .None)
+        let _ = try import_raw_seed(raw_seed.view_of(), alg)
+
+        let iv: [u8; 16] = [0x42u8; 16]
+        let key_bytes: Vec<u8> = t.bytes(40u64)
+        let _ = try raw_aes_cbc_decrypt(key_bytes.view_of(), iv, sig.view_of(), t.pick(2u64) == 1u64)
+
+        let ed_pub_jwk: str = "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}"
+        let ec_pub_jwk: str = "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU\",\"y\":\"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0\"}"
+        let ed_key: Key = import_jwk(ed_pub_jwk, .Some(ALG_ED25519))?
+        let ec_key: Key = import_jwk(ec_pub_jwk, .Some(ALG_ES256))?
+        assert !raw_verify_ed25519(ed_key, msg.view_of(), sig.view_of())
+        assert !raw_verify_ec(ALG_ES256, ec_key, msg.view_of(), sig.view_of())
+    }
+}
+
+// 7. Compact/Flattened/General JWS & JWE bit-flip forgery & malleability invariant
+test "fuzz_jws_jwe_bitflip_integrity" (_seed: u64, mut t: std.Tape) {
+    provide { crypto.Unaudited, PureCrypto, std.sys.Random.Fixed } {
+        let key32: Key = fuzz_fixed_secret_32()
+        let key64: Key = fuzz_fixed_secret_64()
+        let vopts: VerifyOptions = VerifyOptions.default()
+        let dopts: DecryptOptions = DecryptOptions.default()
+
+        // A: Compact JWS bit-flip / truncation MUST reject
+        let payload: Vec<u8> = t.bytes(64u64)
+        let valid_jws: str = compact_sign(payload.view_of(), JwsHeader.with_alg(ALG_HS256), key32.clone(), SignOptions.default())?
+        let verified: VerifyResult = compact_verify(valid_jws.clone(), key32.clone(), vopts.clone())?
+        assert ct_eq_bytes(verified.payload.view_of(), payload.view_of())
+        let bad_jws: str = fuzz_make_str_mutated(valid_jws.clone(), mut t)
+        if bad_jws != valid_jws {
+            assert (try compact_verify(bad_jws, key32.clone(), vopts.clone())) is .Err { .. }
+        }
+
+        // B: Compact JWE (A256GCM / A256CBC-HS512 / zip:DEF) bit-flip / truncation MUST reject
+        let mode: u64 = t.pick(3u64)
+        let plain: Vec<u8> = t.bytes(80u64)
+        let hdr: JweHeader = JweHeader.new()
+        hdr.alg = .Some(JWE_ALG_DIR)
+        let enc_key: Key = if mode == 1u64 {
+            hdr.enc = .Some(JWE_ENC_A256CBC_HS512)
+            key64
+        } else {
+            hdr.enc = .Some(JWE_ENC_A256GCM)
+            if mode == 2u64 {
+                hdr.zip = .Some("DEF")
+            }
+            key32.clone()
+        }
+        let valid_jwe: str = compact_encrypt(plain.view_of(), hdr, enc_key.clone(), EncryptOptions.default())?
+        let dec: DecryptResult = compact_decrypt(valid_jwe.clone(), enc_key.clone(), dopts.clone())?
+        assert ct_eq_bytes(dec.plaintext.view_of(), plain.view_of())
+        let bad_jwe: str = fuzz_make_str_mutated(valid_jwe.clone(), mut t)
+        if bad_jwe != valid_jwe {
+            assert (try compact_decrypt(bad_jwe, enc_key, dopts.clone())) is .Err { .. }
+        }
+
+        // C: Arbitrary Flattened/General JSON serialization envelope parsing
+        let prot_s: str = b64url_encode(std.bytes.of_str(t.utf8(48u64)).view_of())
+        let pay_s: str = t.utf8(32u64)
+        let sig_s: str = t.utf8(32u64)
+        vopts.allow_b64_false = t.pick(2u64) == 1u64
+        let _ = try flattened_verify(
+            FlattenedJws { protected: .Some(prot_s.clone()), header: .None, payload: pay_s, signature: sig_s.clone() },
+            key32.clone(),
+            vopts,
+        )
+        let _ = try flattened_decrypt(
+            FlattenedJwe {
+                protected: .Some(prot_s),
+                unprotected: .None,
+                header: .None,
+                encrypted_key: .Some(sig_s),
+                iv: .Some(b64url_encode(t.bytes(16u64).view_of())),
+                ciphertext: b64url_encode(t.bytes(48u64).view_of()),
+                tag: .Some(b64url_encode(t.bytes(16u64).view_of())),
+                aad: .Some(t.utf8(24u64)),
+            },
+            key32,
+            dopts,
+        )
+    }
+}
