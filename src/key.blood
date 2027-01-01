@@ -1592,17 +1592,15 @@ pub fn import_pkcs8(pem: str, alg: str) -> Key needs { JoseCrypto } fails { Jose
     }
 }
 
-/// Exports a private asymmetric `Key` as a PEM-encoded PKCS#8 `PrivateKeyInfo` (`PRIVATE KEY`).
-pub fn export_pkcs8(key: Key) -> str fails { JoseError } {
-    check_key_extractable(key)?
-    let alg_inner: Vec<u8> = Vec.new<u8>()
-    let priv_payload: Vec<u8> = Vec.new<u8>()
-    defer std.crypto.Wipe.wipe_in_place(mut priv_payload)
-
-    match key.material {
-        .RsaPrivate { key: rsa } => {
+/// Encodes a CRT-complete `RsaRawPrivate` as a PKCS#8 `PrivateKeyInfo` DER buffer.
+/// Returns `.None` when CRT factors (`p`, `q`, `dp`, `dq`, `qi`) are absent.
+pub fn rsa_raw_private_to_pkcs8_der(rsa: RsaRawPrivate) -> Option<Vec<u8>> {
+    match (rsa.p, rsa.q, rsa.dp, rsa.dq, rsa.qi) {
+        (.Some(p), .Some(q), .Some(dp), .Some(dq), .Some(qi)) => {
+            let alg_inner: Vec<u8> = Vec.new<u8>()
             der_write_oid(mut alg_inner, OID_RSA_ENCRYPTION)
             der_write_null(mut alg_inner)
+
             let rsa_inner: Vec<u8> = Vec.new<u8>()
             defer std.crypto.Wipe.wipe_in_place(mut rsa_inner)
             let zero: [u8; 1] = [0u8]
@@ -1610,18 +1608,67 @@ pub fn export_pkcs8(key: Key) -> str fails { JoseError } {
             der_write_uint(mut rsa_inner, rsa.n.view_of())
             der_write_uint(mut rsa_inner, rsa.e.view_of())
             der_write_uint(mut rsa_inner, rsa.d.view_of())
-            match (rsa.p, rsa.q, rsa.dp, rsa.dq, rsa.qi) {
-                (.Some(p), .Some(q), .Some(dp), .Some(dq), .Some(qi)) => {
-                    der_write_uint(mut rsa_inner, p.view_of())
-                    der_write_uint(mut rsa_inner, q.view_of())
-                    der_write_uint(mut rsa_inner, dp.view_of())
-                    der_write_uint(mut rsa_inner, dq.view_of())
-                    der_write_uint(mut rsa_inner, qi.view_of())
-                },
-                _ => fail JoseError.new(.JwkInvalid, "RSA PKCS#8 export requires CRT parameters"),
-            }
+            der_write_uint(mut rsa_inner, p.view_of())
+            der_write_uint(mut rsa_inner, q.view_of())
+            der_write_uint(mut rsa_inner, dp.view_of())
+            der_write_uint(mut rsa_inner, dq.view_of())
+            der_write_uint(mut rsa_inner, qi.view_of())
+
+            let priv_payload: Vec<u8> = Vec.new<u8>()
+            defer std.crypto.Wipe.wipe_in_place(mut priv_payload)
             der_write_seq(mut priv_payload, rsa_inner.view_of())
+
+            let pki_inner: Vec<u8> = Vec.new<u8>()
+            defer std.crypto.Wipe.wipe_in_place(mut pki_inner)
+            der_write_uint(mut pki_inner, zero)
+            der_write_seq(mut pki_inner, alg_inner.view_of())
+            der_write_octet_string(mut pki_inner, priv_payload.view_of())
+
+            let der: Vec<u8> = Vec.new<u8>()
+            der_write_seq(mut der, pki_inner.view_of())
+            .Some(der)
         },
+        _ => .None,
+    }
+}
+
+/// Validates RSA public modulus/exponent bounds (`2048..=8192` bits, odd `e >= 3`, `e < n`).
+pub fn rsa_raw_public_bounds_ok(n_raw: [u8], e_raw: [u8]) -> bool {
+    let n: Vec<u8> = be_strip_leading_zeros(n_raw)
+    let e: Vec<u8> = be_strip_leading_zeros(e_raw)
+    let bits: u64 = be_bit_len(n.view_of())
+    if bits < MIN_RSA_MODULUS_BITS || bits > KEY_MAX_RSA_MODULUS_BITS {
+        return false
+    }
+    if e.len() == 0u64 || (e[e.len() - 1u64] & 1u8) == 0u8 {
+        return false
+    }
+    if e.len() == 1u64 && e[0u64] < 3u8 {
+        return false
+    }
+    be_cmp(e.view_of(), n.view_of()) < 0
+}
+
+/// Exports a private asymmetric `Key` as a PEM-encoded PKCS#8 `PrivateKeyInfo` (`PRIVATE KEY`).
+pub fn export_pkcs8(key: Key) -> str fails { JoseError } {
+    check_key_extractable(key)?
+    match key.material {
+        .RsaPrivate { key: rsa } => {
+            let der: Vec<u8> = match rsa_raw_private_to_pkcs8_der(rsa) {
+                .Some(v) => v,
+                .None => fail JoseError.new(.JwkInvalid, "RSA PKCS#8 export requires CRT parameters"),
+            }
+            defer std.crypto.Wipe.wipe_in_place(mut der)
+            return pem_encode(PEM_LABEL_PRIVATE_KEY, der.view_of())
+        },
+        _ => (),
+    }
+    let alg_inner: Vec<u8> = Vec.new<u8>()
+    let priv_payload: Vec<u8> = Vec.new<u8>()
+    defer std.crypto.Wipe.wipe_in_place(mut priv_payload)
+
+    match key.material {
+        .RsaPrivate { .. } => fail JoseError.new(.JwkInvalid, "RSA PKCS#8 export requires CRT parameters"),
         .EcPrivate { crv, x, y, d } => {
             der_write_oid(mut alg_inner, OID_EC_PUBLIC_KEY)
             let crv_oid: Vec<u8> = ec_curve_oid_bytes(crv)
