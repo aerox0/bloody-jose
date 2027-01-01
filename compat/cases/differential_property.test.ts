@@ -522,4 +522,234 @@ describe("Deterministic seeded differential property/fuzz suite (bloody-jose <->
       expect(pBad.code, `badSpec="${badSpec}"`).toBe("ERR_JWT_INVALID");
     }
   }, 60_000);
+
+  test("asymmetric JWK key_ops import matrix matches panva/jose v6.3.1 1:1", async () => {
+    const x25519 = await jose.generateKeyPair("ECDH-ES", { crv: "X25519", extractable: true });
+    const algPairs: Array<{ label: string; alg: string; pub: jose.JWK; priv: jose.JWK }> = [
+      { label: "RS256", alg: "RS256", pub: JSON.parse(rs256PubJwk), priv: JSON.parse(rs256PrivJwk) },
+      { label: "RSA-OAEP-256", alg: "RSA-OAEP-256", pub: JSON.parse(rsaOaepPubJwk), priv: JSON.parse(rsaOaepPrivJwk) },
+      { label: "ES256", alg: "ES256", pub: JSON.parse(es256PubJwk), priv: JSON.parse(es256PrivJwk) },
+      { label: "ECDH-ES(P-256)", alg: "ECDH-ES", pub: JSON.parse(ecdhP256PubJwk), priv: JSON.parse(ecdhP256PrivJwk) },
+      { label: "Ed25519", alg: "Ed25519", pub: JSON.parse(ed25519PubJwk), priv: JSON.parse(ed25519PrivJwk) },
+      {
+        label: "ECDH-ES(X25519)",
+        alg: "ECDH-ES",
+        pub: await jose.exportJWK(x25519.publicKey),
+        priv: await jose.exportJWK(x25519.privateKey),
+      },
+    ];
+    const opSets: string[][] = [
+      [],
+      ["verify"],
+      ["sign"],
+      ["encrypt"],
+      ["decrypt"],
+      ["wrapKey"],
+      ["unwrapKey"],
+      ["encrypt", "wrapKey"],
+      ["decrypt", "unwrapKey"],
+      ["deriveBits"],
+      ["deriveKey"],
+      ["deriveBits", "deriveKey"],
+      ["verify", "sign"],
+    ];
+
+    for (const pair of algPairs) {
+      for (const ops of opSets) {
+        for (const [kind, base] of [["pub", pair.pub], ["priv", pair.priv]] as const) {
+          const jwkObj = { ...base, key_ops: ops };
+          const [jRes, bRes] = await Promise.all([
+            runErrCode(() => jose.importJWK(jwkObj, pair.alg)),
+            runErrCode(() => probe.importExportJwk(JSON.stringify(jwkObj), pair.alg)),
+          ]);
+          expect(bRes.ok, `${pair.label} ${kind} key_ops=${JSON.stringify(ops)}`).toBe(jRes.ok);
+        }
+      }
+    }
+  }, 60_000);
+
+  test("canonical-wire semantic differential fuzzing across JWS, JWE, JWT, and JWK (bloody-jose <-> jose@6.3.1)", async () => {
+    const rng = new SeededRng(0xcafebabe);
+    const b64u = (v: Uint8Array | string) =>
+      Buffer.from(typeof v === "string" ? Buffer.from(v, "utf8") : v).toString("base64url");
+    const hsRaw = Buffer.from((JSON.parse(hs256Jwk) as { k: string }).k, "base64url");
+    const dirRaw = Buffer.from((JSON.parse(dirGcmJwk) as { k: string }).k, "base64url");
+    const ecdhPubObj = JSON.parse(ecdhP256PubJwk) as jose.JWK;
+    const esPubObj = JSON.parse(es256PubJwk) as jose.JWK;
+    const esPrivObj = JSON.parse(es256PrivJwk) as jose.JWK;
+
+    // 1. 200 canonical-wire JWS header/crit/b64 semantic fuzz cases
+    for (let i = 0; i < 200; i++) {
+      const hdr: Record<string, unknown> = {};
+      const algChoice = rng.pick(["HS256", "HS384", "HS512", "ES256", "RS256", "none", "UNKNOWN", "", 123, null, undefined]);
+      if (algChoice !== undefined) hdr.alg = algChoice;
+      const critChoice = rng.pick([undefined, [], ["b64"], ["exp"], ["alg"], ["x"], ["x", "x"], [""], [123], "x", null]);
+      if (critChoice !== undefined) hdr.crit = critChoice;
+      const b64Choice = rng.pick([undefined, true, false, "true", 1, null]);
+      if (b64Choice !== undefined) hdr.b64 = b64Choice;
+      const xChoice = rng.pick([undefined, 1, "ok", null]);
+      if (xChoice !== undefined) hdr.x = xChoice;
+      const tok = `${b64u(JSON.stringify(hdr))}.${b64u(rng.bytes(rng.pick([0, 1, 16])))}.${b64u(rng.bytes(rng.pick([0, 16, 32])))}`;
+      const useCritX = rng.int(4) === 0;
+      const allowAlgs = rng.int(4) === 0 ? ["HS256"] : undefined;
+
+      const [jRes, bRes] = await Promise.all([
+        runErrCode(() =>
+          jose.compactVerify(tok, hsRaw, {
+            ...(useCritX ? { crit: { x: true } } : {}),
+            ...(allowAlgs ? { algorithms: allowAlgs } : {}),
+          }),
+        ),
+        runErrCode(() =>
+          probe.call("jws_compact_verify", {
+            jws: tok,
+            keyJwk: hs256Jwk,
+            allowB64False: true,
+            ...(useCritX ? { crit: ["x"] } : {}),
+            ...(allowAlgs ? { algorithms: allowAlgs } : {}),
+          }),
+        ),
+      ]);
+      expect(bRes.ok, `jws fuzz #${i}`).toBe(jRes.ok);
+      if (jRes.code !== "TYPE_OR_UNKNOWN") {
+        expect(bRes.code, `jws fuzz #${i} hdr=${JSON.stringify(hdr)}`).toBe(jRes.code);
+      }
+    }
+
+    // 2. 200 canonical-wire JWE header/key-mgmt/zip/crit semantic fuzz cases
+    for (let i = 0; i < 200; i++) {
+      const useEcdh = i >= 130;
+      const hdr: Record<string, unknown> = {};
+      const algChoice = useEcdh
+        ? rng.pick(["ECDH-ES", "ECDH-ES+A256KW", "dir", "UNKNOWN", undefined])
+        : rng.pick(["dir", "A256KW", "A256GCMKW", "PBES2-HS256+A128KW", "RSA-OAEP-256", "UNKNOWN", "", 123, null, undefined]);
+      if (algChoice !== undefined) hdr.alg = algChoice;
+      const encChoice = rng.pick(["A256GCM", "A128GCM", "A256CBC-HS512", "UNKNOWN", "", 123, null, undefined]);
+      if (encChoice !== undefined) hdr.enc = encChoice;
+      const zipChoice = rng.pick([undefined, "DEF", "GZIP", "", 123, null]);
+      if (zipChoice !== undefined) hdr.zip = zipChoice;
+      const critChoice = rng.pick([undefined, [], ["zip"], ["enc"], ["x"], [123], "x"]);
+      if (critChoice !== undefined) hdr.crit = critChoice;
+      if (algChoice === "A256GCMKW") {
+        const ivC = rng.pick([undefined, b64u(rng.bytes(12)), b64u(rng.bytes(8)), "", 123]);
+        const tagC = rng.pick([undefined, b64u(rng.bytes(16)), b64u(rng.bytes(8)), "", 123]);
+        if (ivC !== undefined) hdr.iv = ivC;
+        if (tagC !== undefined) hdr.tag = tagC;
+      }
+      if (algChoice === "PBES2-HS256+A128KW") {
+        const p2cC = rng.pick([undefined, -1, 0, 1, 1000, 1000.5, "1000", null]);
+        const p2sC = rng.pick([undefined, b64u(rng.bytes(8)), b64u(rng.bytes(4)), "", 123]);
+        if (p2cC !== undefined) hdr.p2c = p2cC;
+        if (p2sC !== undefined) hdr.p2s = p2sC;
+      }
+      if (useEcdh && (algChoice === "ECDH-ES" || algChoice === "ECDH-ES+A256KW")) {
+        const epkChoice = rng.pick([undefined, ecdhPubObj, { kty: "EC", crv: "P-384", x: "AA", y: "AA" }, { kty: "oct", k: "AA" }, "bad", null]);
+        if (epkChoice !== undefined) hdr.epk = epkChoice;
+      }
+      const tok = `${b64u(JSON.stringify(hdr))}.${b64u(rng.bytes(rng.pick([0, 16, 40])))}.${b64u(rng.bytes(rng.pick([0, 12, 16])))}.${b64u(rng.bytes(16))}.${b64u(rng.bytes(rng.pick([0, 16, 32])))}`;
+      const [jRes, bRes] = await Promise.all([
+        runErrCode(() => jose.compactDecrypt(tok, useEcdh ? ecdhP256.privateKey : dirRaw)),
+        runErrCode(() => probe.call("jwe_compact_decrypt", { jwe: tok, keyJwk: useEcdh ? ecdhP256PrivJwk : dirGcmJwk })),
+      ]);
+      expect(bRes.ok, `jwe fuzz #${i}`).toBe(jRes.ok);
+      if (jRes.code !== "TYPE_OR_UNKNOWN") {
+        expect(bRes.code, `jwe fuzz #${i} hdr=${JSON.stringify(hdr)}`).toBe(jRes.code);
+      }
+    }
+
+    // 3. 200 validly-signed JWT claims/options differential fuzz cases (exact code + claim + reason!)
+    for (let i = 0; i < 200; i++) {
+      const payload: Record<string, unknown> = {};
+      const expC = rng.pick([undefined, -100, 0, 999, 1000, 1001, 1005, 1000.5, 999.9, "1000", null, true]);
+      if (expC !== undefined) payload.exp = expC;
+      const nbfC = rng.pick([undefined, -100, 0, 999, 1000, 1001, 1005, 1000.5, "1000", null]);
+      if (nbfC !== undefined) payload.nbf = nbfC;
+      const iatC = rng.pick([undefined, -100, 0, 900, 950, 999, 1000, 1001, 1005, 950.5, "950", null]);
+      if (iatC !== undefined) payload.iat = iatC;
+      const issC = rng.pick([undefined, "https://a.test", "https://b.test", "", 123, null]);
+      if (issC !== undefined) payload.iss = issC;
+      const subC = rng.pick([undefined, "u1", "", 123, null]);
+      if (subC !== undefined) payload.sub = subC;
+      const audC = rng.pick([undefined, "api", "", ["api"], ["api", "other"], ["other"], ["api", 123], [], 123, null]);
+      if (audC !== undefined) payload.aud = audC;
+      const typHdr = rng.pick([undefined, "JWT", "jwt", "application/jwt", "at+jwt", ""]);
+      const hdr: jose.CompactJWSHeaderParameters = { alg: "HS256", ...(typHdr !== undefined ? { typ: typHdr } : {}) };
+      const tok = await new jose.CompactSign(Buffer.from(JSON.stringify(payload), "utf8"))
+        .setProtectedHeader(hdr)
+        .sign(hsRaw);
+
+      const clockTolerance = rng.pick([0, 0, 5]);
+      const maxTokenAge = rng.pick([undefined, 0, 50, 100]);
+      const optTyp = rng.pick([undefined, "JWT", "application/jwt", "at+jwt"]);
+      const optIss = rng.int(3) === 0 ? ["https://a.test"] : undefined;
+      const optAud = rng.int(3) === 0 ? ["api"] : undefined;
+      const optSub = rng.int(5) === 0 ? "u1" : undefined;
+      const reqClaims = rng.int(5) === 0 ? [rng.pick(["sub", "exp", "custom"])] : undefined;
+
+      let pSig = "OK";
+      try {
+        await jose.jwtVerify(tok, hsRaw, {
+          currentDate: new Date(1000 * 1000),
+          ...(clockTolerance ? { clockTolerance } : {}),
+          ...(maxTokenAge !== undefined ? { maxTokenAge } : {}),
+          ...(optTyp !== undefined ? { typ: optTyp } : {}),
+          ...(optIss ? { issuer: optIss } : {}),
+          ...(optAud ? { audience: optAud } : {}),
+          ...(optSub !== undefined ? { subject: optSub } : {}),
+          ...(reqClaims ? { requiredClaims: reqClaims } : {}),
+        });
+      } catch (e: unknown) {
+        const err = e as { code?: string; claim?: string; reason?: string };
+        pSig = `${err.code ?? "ERR"}:${err.claim ?? ""}:${err.reason ?? ""}`;
+      }
+
+      let bSig = "OK";
+      try {
+        await probe.call("jwt_verify", {
+          jwt: tok,
+          keyJwk: hs256Jwk,
+          currentDate: 1000,
+          ...(clockTolerance ? { clockTolerance } : {}),
+          ...(maxTokenAge !== undefined ? { maxTokenAge } : {}),
+          ...(optTyp !== undefined ? { typ: optTyp } : {}),
+          ...(optIss ? { issuer: optIss } : {}),
+          ...(optAud ? { audience: optAud } : {}),
+          ...(optSub !== undefined ? { subject: optSub } : {}),
+          ...(reqClaims ? { requiredClaims: reqClaims } : {}),
+        });
+      } catch (e: unknown) {
+        if (e instanceof ProbeRpcError) {
+          bSig = `${e.code}:${e.claim ?? ""}:${e.reason ?? ""}`;
+        } else {
+          bSig = `RPC_${String(e)}`;
+        }
+      }
+      expect(bSig, `jwt fuzz #${i} payload=${JSON.stringify(payload)}`).toBe(pSig);
+    }
+
+    // 4. 120 structured asymmetric JWK mutation fuzz cases (explicit alg, string use)
+    for (let i = 0; i < 120; i++) {
+      const base: Record<string, unknown> = rng.pick([
+        () => ({ ...esPubObj }),
+        () => ({ ...esPrivObj }),
+        () => ({ kty: "OKP", crv: rng.pick(["Ed25519", "X25519", "BAD"]), x: b64u(rng.bytes(rng.pick([0, 31, 32, 33]))) }),
+      ])();
+      const mut = rng.int(6);
+      if (mut === 0) base.crv = rng.pick(["P-256", "P-384", "P-521", "secp256k1", "Ed25519", ""]);
+      if (mut === 1 && "x" in base) base.x = b64u(rng.bytes(rng.pick([0, 31, 32, 33])));
+      if (mut === 2 && "y" in base) base.y = b64u(rng.bytes(rng.pick([0, 31, 32, 33])));
+      if (mut === 3) base.key_ops = rng.pick([["sign"], ["verify"], ["encrypt"], ["deriveBits"], [], "sign", [123]]);
+      if (mut === 4) base.ext = rng.pick([true, false, "true", 1]);
+      if (mut === 5 && "d" in base) base.d = b64u(rng.bytes(rng.pick([0, 32])));
+      const algParam = rng.pick(["ES256", "Ed25519", "ECDH-ES"]);
+      const [jRes, bRes] = await Promise.all([
+        runErrCode(() => jose.importJWK(base as jose.JWK, algParam)),
+        runErrCode(() => probe.importExportJwk(JSON.stringify(base), algParam)),
+      ]);
+      // Note: ext:false fails export_jwk inside importExportJwk even though import succeeds in jose.importJWK
+      if (base.ext !== false) {
+        expect(bRes.ok, `jwk fuzz #${i} alg=${algParam} jwk=${JSON.stringify(base)}`).toBe(jRes.ok);
+      }
+    }
+  }, 60_000);
 });

@@ -927,6 +927,52 @@ pub fn key_from_rsa_public_components(n: [u8], e: [u8]) -> Key fails { JoseError
     make_key(.RsaPublic { key: pub_key }, .None)
 }
 
+priv fn jwk_key_op_allowed_for_alg(alg: str, is_private: bool, op: str) -> bool {
+    match alg {
+        "RS256" | "RS384" | "RS512"
+        | "PS256" | "PS384" | "PS512"
+        | "ES256" | "ES384" | "ES512"
+        | "EdDSA" | "Ed25519"
+        | "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87" => {
+            if is_private { op == "sign" } else { op == "verify" }
+        },
+        "RSA-OAEP" | "RSA-OAEP-256" | "RSA-OAEP-384" | "RSA-OAEP-512" => {
+            if is_private {
+                op == "decrypt" || op == "unwrapKey"
+            } else {
+                op == "encrypt" || op == "wrapKey"
+            }
+        },
+        "ECDH-ES" | "ECDH-ES+A128KW" | "ECDH-ES+A192KW" | "ECDH-ES+A256KW" | "X25519" => {
+            if is_private {
+                op == "deriveBits" || op == "deriveKey"
+            } else {
+                false
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn validate_asymmetric_jwk_key_ops(
+    alg: str,
+    is_private: bool,
+    ops: [str],
+) fails { JoseError } {
+    // Matching WebCrypto / `panva/jose` v6.3.1: private asymmetric keys reject empty `key_ops: []`,
+    // while public keys allow `key_ops: []` (including ECDH public keys where `[]` is the only valid set).
+    if is_private && ops.len() == 0u64 {
+        fail JoseError.new(.JwkInvalid, "asymmetric private JWK \"key_ops\" cannot be empty")
+    }
+    let i: u64 = 0u64
+    while i < ops.len() {
+        if !jwk_key_op_allowed_for_alg(alg, is_private, ops[i]) {
+            fail JoseError.new(.JwkInvalid, "unsupported JWK \"key_ops\" value for algorithm")
+        }
+        i += 1u64
+    }
+}
+
 /// Parses and validates a JWK JSON object into an immutable pre-parsed `Key`.
 ///
 /// Enforces RFC 7517 §4.4 algorithm binding: if both `jwk.alg` and an explicit `alg` argument
@@ -1126,6 +1172,19 @@ priv fn import_jwk_impl(
             }
         },
         _ => fail JoseError.new(.NotSupported, "unsupported JWK key type"),
+    }
+
+    match (eff_alg.clone(), key_ops.clone()) {
+        (.Some(alg_name), .Some(ops)) => match material {
+            .Symmetric { .. } => (),
+            .RsaPublic { .. } | .EcPublic { .. } | .OkpPublic { .. } | .AkpPublic { .. } => {
+                validate_asymmetric_jwk_key_ops(alg_name, false, ops.view_of())?
+            },
+            .RsaPrivate { .. } | .EcPrivate { .. } | .OkpPrivate { .. } | .AkpPrivate { .. } => {
+                validate_asymmetric_jwk_key_ops(alg_name, true, ops.view_of())?
+            },
+        },
+        _ => (),
     }
 
     Key {

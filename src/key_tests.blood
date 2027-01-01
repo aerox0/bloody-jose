@@ -726,3 +726,68 @@ test "strict_der_subtree_and_x509_field_rejections" {
     let ok_key: Key = import_x509(pem_encode(PEM_LABEL_CERTIFICATE, cert_ok.view_of()), "ES256")?
     assert export_spki(ok_key)? == KT_EC_SPKI_PEM
 }
+
+priv fn kt_jwk_with_key_ops(base_jwk: str, key_ops_json: str) -> str {
+    let prefix: str = base_jwk[0u64..base_jwk.len - 1u64]
+    "${prefix},\"key_ops\":${key_ops_json}}"
+}
+
+test "asymmetric_jwk_key_ops_import_matches_webcrypto" {
+    provide { std.sys.Host, crypto.Unaudited, PureCrypto } {
+        let def_opts: GenerateKeyPairOptions = GenerateKeyPairOptions { modulus_length: 2048u64, crv: .None }
+        // 1. ES256 (JWS ECDSA): pub allows [] / ["verify"]; priv allows ["sign"] only.
+        let ec_kp: KeyPair = generate_key_pair("ES256", def_opts.clone())?
+        let ec_pub: str = export_jwk(ec_kp.public_key)?
+        let ec_priv: str = export_jwk(ec_kp.private_key)?
+        let _ = import_jwk(kt_jwk_with_key_ops(ec_pub.clone(), "[]"), .Some("ES256"))?
+        let _ = import_jwk(kt_jwk_with_key_ops(ec_pub.clone(), "[\"verify\"]"), .Some("ES256"))?
+        kt_assert_import_jwk_fails(kt_jwk_with_key_ops(ec_pub.clone(), "[\"sign\"]"), .Some("ES256"))
+        kt_assert_import_jwk_fails(kt_jwk_with_key_ops(ec_pub.clone(), "[\"verify\",\"sign\"]"), .Some("ES256"))
+        kt_assert_import_jwk_fails(kt_jwk_with_key_ops(ec_pub, "[\"encrypt\"]"), .Some("ES256"))
+
+        let _ = import_jwk(kt_jwk_with_key_ops(ec_priv.clone(), "[\"sign\"]"), .Some("ES256"))?
+        kt_assert_import_jwk_fails(kt_jwk_with_key_ops(ec_priv.clone(), "[]"), .Some("ES256"))
+        kt_assert_import_jwk_fails(kt_jwk_with_key_ops(ec_priv.clone(), "[\"verify\"]"), .Some("ES256"))
+        kt_assert_import_jwk_fails(kt_jwk_with_key_ops(ec_priv, "[\"encrypt\"]"), .Some("ES256"))
+
+        // 2. Ed25519 (JWS OKP): pub allows [] / ["verify"]; priv allows ["sign"] only.
+        let ed_kp: KeyPair = generate_key_pair("Ed25519", def_opts.clone())?
+        let ed_pub: str = export_jwk(ed_kp.public_key)?
+        let ed_priv: str = export_jwk(ed_kp.private_key)?
+        let _ = import_jwk(kt_jwk_with_key_ops(ed_pub.clone(), "[]"), .Some("Ed25519"))?
+        let _ = import_jwk(kt_jwk_with_key_ops(ed_pub.clone(), "[\"verify\"]"), .Some("Ed25519"))?
+        kt_assert_import_jwk_fails(kt_jwk_with_key_ops(ed_pub, "[\"sign\"]"), .Some("Ed25519"))
+        let _ = import_jwk(kt_jwk_with_key_ops(ed_priv.clone(), "[\"sign\"]"), .Some("Ed25519"))?
+        kt_assert_import_jwk_fails(kt_jwk_with_key_ops(ed_priv, "[]"), .Some("Ed25519"))
+
+        // 3. ECDH-ES (X25519): pub allows [] ONLY; priv allows ["deriveBits"] / ["deriveKey"].
+        let x_kp: KeyPair = generate_key_pair("ECDH-ES", GenerateKeyPairOptions { modulus_length: 2048u64, crv: .Some("X25519") })?
+        let x_pub: str = export_jwk(x_kp.public_key)?
+        let x_priv: str = export_jwk(x_kp.private_key)?
+        let _ = import_jwk(kt_jwk_with_key_ops(x_pub.clone(), "[]"), .Some("ECDH-ES"))?
+        kt_assert_import_jwk_fails(kt_jwk_with_key_ops(x_pub.clone(), "[\"deriveBits\"]"), .Some("ECDH-ES"))
+        kt_assert_import_jwk_fails(kt_jwk_with_key_ops(x_pub, "[\"verify\"]"), .Some("ECDH-ES"))
+        let _ = import_jwk(kt_jwk_with_key_ops(x_priv.clone(), "[\"deriveBits\"]"), .Some("ECDH-ES"))?
+        let _ = import_jwk(kt_jwk_with_key_ops(x_priv.clone(), "[\"deriveBits\",\"deriveKey\"]"), .Some("ECDH-ES"))?
+        kt_assert_import_jwk_fails(kt_jwk_with_key_ops(x_priv.clone(), "[]"), .Some("ECDH-ES"))
+        kt_assert_import_jwk_fails(kt_jwk_with_key_ops(x_priv, "[\"sign\"]"), .Some("ECDH-ES"))
+
+        // 4. RSA-OAEP-256 vs RS256: pub allows encrypt/wrapKey (OAEP) or verify (RS256); priv allows decrypt/unwrapKey or sign.
+        let rsa_oaep_jwk: str = export_jwk(import_spki(KT_RSA_SPKI_PEM, "RSA-OAEP-256")?)?
+        let _ = import_jwk(kt_jwk_with_key_ops(rsa_oaep_jwk.clone(), "[\"encrypt\",\"wrapKey\"]"), .Some("RSA-OAEP-256"))?
+        kt_assert_import_jwk_fails(kt_jwk_with_key_ops(rsa_oaep_jwk.clone(), "[\"verify\"]"), .Some("RSA-OAEP-256"))
+        kt_assert_import_jwk_fails(kt_jwk_with_key_ops(rsa_oaep_jwk, "[\"decrypt\"]"), .Some("RSA-OAEP-256"))
+        let rsa_rs256_jwk: str = export_jwk(import_spki(KT_RSA_SPKI_PEM, "RS256")?)?
+        let _ = import_jwk(kt_jwk_with_key_ops(rsa_rs256_jwk.clone(), "[\"verify\"]"), .Some("RS256"))?
+        kt_assert_import_jwk_fails(kt_jwk_with_key_ops(rsa_rs256_jwk, "[\"encrypt\"]"), .Some("RS256"))
+
+        // 5. ML-DSA-44 (AKP): pub allows [] / ["verify"]; priv allows ["sign"] only.
+        let mldsa_kp: KeyPair = generate_key_pair("ML-DSA-44", def_opts)?
+        let mldsa_pub: str = export_jwk(mldsa_kp.public_key)?
+        let mldsa_priv: str = export_jwk(mldsa_kp.private_key)?
+        let _ = import_jwk(kt_jwk_with_key_ops(mldsa_pub.clone(), "[\"verify\"]"), .Some("ML-DSA-44"))?
+        kt_assert_import_jwk_fails(kt_jwk_with_key_ops(mldsa_pub, "[\"sign\"]"), .Some("ML-DSA-44"))
+        let _ = import_jwk(kt_jwk_with_key_ops(mldsa_priv.clone(), "[\"sign\"]"), .Some("ML-DSA-44"))?
+        kt_assert_import_jwk_fails(kt_jwk_with_key_ops(mldsa_priv, "[]"), .Some("ML-DSA-44"))
+    }
+}
