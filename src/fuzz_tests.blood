@@ -18,10 +18,22 @@ namespace bloody_jose
 
 priv const FUZZ_ES256_SPKI_PEM: str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEGIUoimOZRUOxXOW4DsFq3n9hm31L\n7FtM+PLXRPWYb2kZf27SGO1xDvLbEgXw35fNeVSGVUCDt41x1hX/W7DZwg==\n-----END PUBLIC KEY-----"
 priv const FUZZ_ES256_PKCS8_PEM: str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgbsZ5yi9ly5miw9FT\n68R0KjIejgwHyoo0sJHFO222oSKhRANCAAQYhSiKY5lFQ7Fc5bgOwWref2GbfUvs\nW0z48tdE9ZhvaRl/btIY7XEO8tsSBfDfl815VIZVQIO3jXHWFf9bsNnC\n-----END PRIVATE KEY-----"
+priv const FUZZ_P384_SPKI_PEM: str = "-----BEGIN PUBLIC KEY-----\nMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEmc/anb+/lz2FLOd/3Phqn1lCrafF8zjS\nLQP5wfdqi5Ft/acVzc30ekhJE3PcgkSGPWjfI+SB/S+Sy5DJ3zqI9KDs+Vqzhuq0\nUq/7D8+xCWaofu7aI9wC0Kok8tYSNHVP\n-----END PUBLIC KEY-----"
+priv const FUZZ_P384_PKCS8_PEM: str = "-----BEGIN PRIVATE KEY-----\nMIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDDfuBg7xVy1CwZ2w+R9\nWADoHX7DfiJ6dnBOTsQp1UBEB8r31mNj7+Teg1gNMHPig0GhZANiAASZz9qdv7+X\nPYUs53/c+GqfWUKtp8XzONItA/nB92qLkW39pxXNzfR6SEkTc9yCRIY9aN8j5IH9\nL5LLkMnfOoj0oOz5WrOG6rRSr/sPz7EJZqh+7toj3ALQqiTy1hI0dU8=\n-----END PRIVATE KEY-----"
+priv const FUZZ_P521_SPKI_PEM: str = "-----BEGIN PUBLIC KEY-----\nMIGbMBAGByqGSM49AgEGBSuBBAAjA4GGAAQBNuyMieOk2u6hwxRBkBK7jY75knDn\nkD6IiGDSA5/BidTVFNOwEQRZgmQCLCOlwlhQoLjCEgzNan+IKC2DK+PpTgsBtVhk\n450HscTlajTnAS+3yCrbMwvQWlzyGbX/f+gRATicj5g2uP4xJZbcDZaql6d6DWBM\ne4FdgvFHWvtJSdcyVfU=\n-----END PUBLIC KEY-----"
+priv const FUZZ_P521_PKCS8_PEM: str = "-----BEGIN PRIVATE KEY-----\nMIHuAgEAMBAGByqGSM49AgEGBSuBBAAjBIHWMIHTAgEBBEIBQKUewQovhB3wgb9/\nQlhx2vWWl7Et26hJ53HPKkXqZpchD49pWY0yc2OTVY2mYgIiflrWeAO9tPbHLhjg\n3MmQn9yhgYkDgYYABAE27IyJ46Ta7qHDFEGQEruNjvmScOeQPoiIYNIDn8GJ1NUU\n07ARBFmCZAIsI6XCWFCguMISDM1qf4goLYMr4+lOCwG1WGTjnQexxOVqNOcBL7fI\nKtszC9BaXPIZtf9/6BEBOJyPmDa4/jElltwNlqqXp3oNYEx7gV2C8Uda+0lJ1zJV\n9Q==\n-----END PRIVATE KEY-----"
+priv const FUZZ_RSA2048_SPKI_PEM: str = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApIScVCCBooe27kHONxRF\nAI3Qt7QNlQNkdEPMZRc4qQbkVcvd5NVxSMm57APkOF9Sk7q0+WUlp8UdBMsxFmrP\nrrBruFh9gGBN/D/3AEQMOriA10S4t7LX5/XOHX2PUM1i1OofEVhsCzmwfP37JmeQ\nszaDf4iilJ/xgDsY8C3pjmxVMMajRFWlp2w1tf2/mnwTFRV/INggwB6N+YoisuXV\nY/Uppf9sgt1M62DeCADqbRUEvvFobukCECnSobrMj2tYUc6Krxls+PMNPVaT724V\nBin0aA1Cw6DW4A2iiZvdcNWGHBOatwhHFQqCASP1V2M7BhT1pG6G9cieUeA2w/kK\nVwIDAQAB\n-----END PUBLIC KEY-----"
+priv const FUZZ_RSA2048_PKCS8_PEM: str = "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCkhJxUIIGih7bu\nQc43FEUAjdC3tA2VA2R0Q8xlFzipBuRVy93k1XFIybnsA+Q4X1KTurT5ZSWnxR0E\nyzEWas+usGu4WH2AYE38P/cARAw6uIDXRLi3stfn9c4dfY9QzWLU6h8RWGwLObB8\n/fsmZ5CzNoN/iKKUn/GAOxjwLemObFUwxqNEVaWnbDW1/b+afBMVFX8g2CDAHo35\niiKy5dVj9Sml/2yC3UzrYN4IAOptFQS+8Whu6QIQKdKhusyPa1hRzoqvGWz48w09\nVpPvbhUGKfRoDULDoNbgDaKJm91w1YYcE5q3CEcVCoIBI/VXYzsGFPWkbob1yJ5R\n4DbD+QpXAgMBAAECggEANAVmtUdOFomZc39FaK81Hna5X81EWjEna4ggsnqERRZT\nzzlWocxINP7slk+os5aYsvPf09iC7qjqgyCJFhCSOSe5+CGrFZPeNPw461GZGFxN\nCUTGr/eSQ9u64CJa1e8L6E1bo411JJuKTgu1hbBL1g9Px1z6I8rrf2OwgAnUh18C\nA5kk26IdjqpzKIlxf6Z0n/x7S26I334+TTpLj9wb23eR9yhRa99g5tXSAGSZndT1\n/1cyHAoTVQS90chknptGNmwVRbt5BR/HEEAPxELXTMK2o9PbS2vdbzlJuOUHqOhE\nXoONgg6819u+Je2bFD0Z/n8WR2ZNNzcnyc3qQf2skQKBgQDbM9pFc1DHsoazk7Gx\nILpVN8yaYcmd6KHoB8iaE2c2sSRq/4J19bFFmP79HyvZcZlqIPJK47RgtVZZ//JP\nCNCc/UWqLK+Yg4DYu2QX4GiiGo2MShlaRzgRgEkCY5kGERXmDnv0nmyZzilLsXye\ntf9YKdTxopTza4q57VMoOiWEaQKBgQDAIrXh2kWlYXIqpa5A44cClL5+okzOPyfI\nYUAorAy8uPl396izDMw0tKUYddCB/501F8+vX380DO/TByDGeQeBgfE0ls/idc6O\nlqM8t/vhY7xJM7nIpdQMxpn1IBv2GQatvk8fIJ9Y2KFrQxGNlJPTsgAW5uZhFQ13\neR+EqblAvwKBgQCBv4eLZF6EVd/1m46qUbz5hDXPi+JTXce4GCNdT+7gKKptyx/l\nwrBTieQk37aM1vkAINBKE85JEA006JL8xTL2OdRqjljB5dT2dLUijOpiSWVPjOzE\nyzMc6NpOV7XUKXjU2+3zNXMC90zqSPyC1Sd3gAtTm/CexSEwPJHkVcavQQKBgEXo\n21EwgILqcAYAfuTxZOCVirK9D0FETY9lg1jJMWFB1NPH80Qi9fJ/gErkI1gJ0APP\nhCwFjV09D84zG8PbqdV/mGpQLZfy0ZOkUAT51NZv2cSw43qUjBGR+dbtNf9Xn8x8\nIIHs9s33FNTYdHyVgSxX6hxrK4xLgrjkA4nbz6I1AoGBAMh+4bBXHG1H7Drfoqh2\n1za6Sg6vF3dCblSDLfswMzQe2dOVJJb3UCIflJ4YPy5FXUFcr5Pi8XImHJnn6ANw\nD+0NectsUsEkL1DWOM38jVwv7z/SrmDgVuqQT9IItE2beEwkvVIfKSr+x66DSGar\n1UorOd8RpwK1VLJil5LTKYKy\n-----END PRIVATE KEY-----"
 priv const FUZZ_ED25519_SPKI_PEM: str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAmpiPet/o0mT3SAkIkUQN9a9pbnTqbWlBfrCrcrCjL/I=\n-----END PUBLIC KEY-----"
 priv const FUZZ_ED25519_PKCS8_PEM: str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIBDhVhz0ZYAGUd/wUUhYTabT8CDAt0NvCIGCzCk9p78N\n-----END PRIVATE KEY-----"
 priv const FUZZ_X25519_SPKI_PEM: str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VuAyEAEFDureBfrh1ASJdG5aoKSL98Lq+CkaE7Fnya+xSoE0E=\n-----END PUBLIC KEY-----"
 priv const FUZZ_X25519_PKCS8_PEM: str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VuBCIEIIdWUNIMbBNzMs4fnGUXpPuXuZg1M1cqj0u8fMQdEweg\n-----END PRIVATE KEY-----"
+priv const FUZZ_MLDSA44_SPKI_PEM: str = "-----BEGIN PUBLIC KEY-----\nMIIFMjALBglghkgBZQMEAxEDggUhADxuzuMk9w1+B4Px9rnQ5kcOilvx2QEFrqka\ni00maxZzHzTDrGB/ijx0Eixgkg382jNm/pxktAhb6OvMomyvet7k33qH2sngUmMQ\nLLXdWpWrYoYZ57idDJHjc8eVFAGTVRz7nIdZOozpnJQMmCN+wCMZM1kTPCNYZCFZ\nJfpgKdBsqYsSHsrwxciFA/6bs7EOliUOQiGeEIhYpAPZoln5cqWxQC82IcO7sI+D\ntOwbDGO2NweoskF7dcZaVk4Bq6BIGL5Y8IQaJDdS7/xYmxPm23yYQqp7Y3IsDSfO\n86xdH7soKiSnB8nxdSmzVm+HKv7QIKV9nVp9HfCC4WIrvSa31dD+6YgMr5mmkCCd\nsHF/Rl21rnutVo9Uhx9+bEKRoGSMqfc3o8vXa/W+J/Mr1vchozu9uxP40rowEQSD\ndrz8Eim/yJfTqL5SGCIPTZoMoPkSd9eBKDGi6946OjTp93BL6hiVE6HQE80uLuqf\nEUtkan3vTWGgV7WHCDPSLEB8Ib3sLPCgFu2Kl+w3j1OGUBnjg/cDsqzn+Qt3Sly+\nsnntiCJ7ijG+7W2o4Xggjl9BQqX8vnfkbgzbbQtwvcBo3sDdeqd2xx3lx2SmJxca\njUXzhm9lln/ReYkEcH/JXdKmC4JR0MP5k1TatPB0Lev8oxu5f+wtBltBe50SXX0g\nzyj4CNCGGmiz8xffiGJFJsMcamM889FPqyL2jr0nCRtVMPHD8aMJgR0IG9bKGMNm\n5pO0a5ZtOx5QVWyBmAQHigtoqCpTONccD9gVW48NSufL0f441C9PEHtTxjt/7tms\nCeM4SMEZsqYAXuzGB4/713CWJlfbUaRNc+dlB8Qs//NaiAATZQeCWRt9J5r3ov+5\nDG72JGzOh2mczdeh3DnIIUoVE/ubqy6v35oXla6qfx6W0b+DOqQMVCZJh6Dc4SOT\nuECq9+fycMoSMje8qXluOQlkkT9sAcQkdRUQHqYKGwzUdwKHd8BShwndCuaub2p5\nQBolELCNDDxAsQ12FQL/Q/OVu9qbixwYRBRqCa6j9ayC6Fpl+hxX53BHBjJVt1+R\nsBvDJ7oLdHfDCFAkaJgcTIhpsBiEo2a4sEJjn4d6ol1A9XDA1XkdlDzDEWczD1vZ\nzv8d2tUnhUeVZ0FAcSg5lL0lmw1FNyX0lrJmTuoUHS+9GXd10ARiLwM8Lofv8CkE\n8ACqWqiC3V423vjCgv8tGm4akljc4z3ORatt8tLH+2LlmSZ5KWRPaPXDSA//+pyQ\nB4Zhjw5sZBrbyQ8xZXC7UorCRcv/G4qa3k0o4/XF9q6N6he3LknTKFfE1WN/UDWS\ndRV5o4wVXtijXEHcSLEPEb+1tuttAe1gvBcITo9SfzD47Cqcx9dk8kJxXnNyZg5Z\n82TT0J39Uu6T0LaCvzWI9h03AXej3kJhsiiQnT7ZUuYSoeeEQmrset8PEjefi+j4\nvTKy2pzeO0ZtgNYC1dFO+G6mkGYfx0rbxMgNYXxIsyd3pOLbXtOXkzcuIXcfDcbe\nT7z1OiFEhxy6PkU/OQgiTLxyvuB7j7CZri1a6JHwaltj9Jhguc7dpLra69WaFQv0\nzchA6849L+wWKSJJuie/bzgh/GK2pU0R9R9RcsSkpcI3mGToxRQSJUnFQZTlJvR8\n7ZQh/7/5gX2wECJpu98jf1N9u17b0KPBzPmKozURC6oPZIuM3FBT++jKmVbFBaBQ\n19O4j3FXzf+l5WxsvboW9R9bbUkxk/XqSGIcx6I9FP/hQoTX32U=\n-----END PUBLIC KEY-----"
+priv const FUZZ_MLDSA44_PKCS8_PEM: str = "-----BEGIN PRIVATE KEY-----\nMDQCAQAwCwYJYIZIAWUDBAMRBCKAIOkx5zBFelAALACCjDmQiSF14VAiFsx/89Ud\nN5hM3IIz\n-----END PRIVATE KEY-----"
+priv const FUZZ_MLDSA65_SPKI_PEM: str = "-----BEGIN PUBLIC KEY-----\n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\nAvymMvkZ\n-----END PUBLIC KEY-----"
+priv const FUZZ_MLDSA65_PKCS8_PEM: str = "-----BEGIN PRIVATE KEY-----\nMDQCAQAwCwYJYIZIAWUDBAMSBCKAICJzmcHhd/WMOSHjNVBLoGLsBeouO7HByoWO\nqe9I6oYU\n-----END PRIVATE KEY-----"
+priv const FUZZ_MLDSA87_SPKI_PEM: str = "-----BEGIN PUBLIC KEY-----\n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\ntBVX0lYSxmp5XmFGS3KYqF+i6V3fDw==\n-----END PUBLIC KEY-----"
+priv const FUZZ_MLDSA87_PKCS8_PEM: str = "-----BEGIN PRIVATE KEY-----\nMDQCAQAwCwYJYIZIAWUDBAMTBCKAIHISzTYyRBJsh6XkQgVxLjw44K56/okprbtG\nZvECo3P1\n-----END PRIVATE KEY-----"
 
 priv fn fuzz_mutate_bytes(orig: [u8], mut t: std.Tape) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity<u8>(orig.len() + 8u64)
@@ -232,13 +244,19 @@ test "fuzz_der_asn1_and_pem_x509_spki_pkcs8" (_seed: u64, mut t: std.Tape) {
     }
 }
 
-// 4. Deep DER mutation on REAL pre-exported SPKI & PKCS#8 keys (fast corpus throughput)
+// 4. Deep DER mutation on REAL pre-exported SPKI & PKCS#8 keys across ALL 9 key families
 test "fuzz_der_mutated_real_spki_and_pkcs8_keys" (_seed: u64, mut t: std.Tape) {
     provide { crypto.Unaudited, PureCrypto, std.sys.Random.Fixed } {
-        let (alg, spki_pem, pkcs8_pem): (str, str, str) = match t.pick(3u64) {
+        let (alg, spki_pem, pkcs8_pem): (str, str, str) = match t.pick(9u64) {
             0u64 => (ALG_ES256, FUZZ_ES256_SPKI_PEM, FUZZ_ES256_PKCS8_PEM),
-            1u64 => (ALG_ED25519, FUZZ_ED25519_SPKI_PEM, FUZZ_ED25519_PKCS8_PEM),
-            _ => (JWE_ALG_ECDH_ES, FUZZ_X25519_SPKI_PEM, FUZZ_X25519_PKCS8_PEM),
+            1u64 => (ALG_ES384, FUZZ_P384_SPKI_PEM, FUZZ_P384_PKCS8_PEM),
+            2u64 => (ALG_ES512, FUZZ_P521_SPKI_PEM, FUZZ_P521_PKCS8_PEM),
+            3u64 => (ALG_RS256, FUZZ_RSA2048_SPKI_PEM, FUZZ_RSA2048_PKCS8_PEM),
+            4u64 => (ALG_ED25519, FUZZ_ED25519_SPKI_PEM, FUZZ_ED25519_PKCS8_PEM),
+            5u64 => (JWE_ALG_ECDH_ES, FUZZ_X25519_SPKI_PEM, FUZZ_X25519_PKCS8_PEM),
+            6u64 => (ALG_ML_DSA_44, FUZZ_MLDSA44_SPKI_PEM, FUZZ_MLDSA44_PKCS8_PEM),
+            7u64 => (ALG_ML_DSA_65, FUZZ_MLDSA65_SPKI_PEM, FUZZ_MLDSA65_PKCS8_PEM),
+            _ => (ALG_ML_DSA_87, FUZZ_MLDSA87_SPKI_PEM, FUZZ_MLDSA87_PKCS8_PEM),
         }
         let spki_der: Vec<u8> = pem_decode(spki_pem, PEM_LABEL_PUBLIC_KEY)?
         let pkcs8_der: Vec<u8> = pem_decode(pkcs8_pem, PEM_LABEL_PRIVATE_KEY)?
@@ -292,12 +310,14 @@ test "fuzz_raw_crypto_parsers_and_ecdsa" (_seed: u64, mut t: std.Tape) {
         let msg: Vec<u8> = t.bytes(64u64)
         let sig: Vec<u8> = t.bytes(160u64)
 
-        let alg: str = match t.pick(5u64) {
+        let alg: str = match t.pick(7u64) {
             0u64 => ALG_ES256,
             1u64 => ALG_ES384,
             2u64 => ALG_ES512,
             3u64 => ALG_ED25519,
-            _ => ALG_ML_DSA_44,
+            4u64 => ALG_ML_DSA_44,
+            5u64 => ALG_ML_DSA_65,
+            _ => ALG_ML_DSA_87,
         }
         let _ = try import_raw_public(raw_pub.view_of(), alg, .None)
         let _ = try import_raw_seed(raw_seed.view_of(), alg)
@@ -380,5 +400,170 @@ test "fuzz_jws_jwe_bitflip_integrity" (_seed: u64, mut t: std.Tape) {
             key32,
             dopts,
         )
+    }
+}
+
+priv fn fuzz_fixed_secret_16() -> Key {
+    let raw: [u8; 16] = [
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8, 0x01u8,
+    ]
+    key_from_secret(raw)
+}
+
+priv fn fuzz_fixed_secret_24() -> Key {
+    let raw: [u8; 24] = [
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8, 0x01u8,
+        0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8,
+    ]
+    key_from_secret(raw)
+}
+
+priv fn fuzz_fixed_secret_48() -> Key {
+    let raw: [u8; 48] = [
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8,
+        0x09u8, 0x0au8, 0x0bu8, 0x0cu8, 0x0du8, 0x0eu8, 0x0fu8, 0x10u8,
+        0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8, 0x18u8,
+        0x19u8, 0x1au8, 0x1bu8, 0x1cu8, 0x1du8, 0x1eu8, 0x1fu8, 0x20u8,
+        0x21u8, 0x22u8, 0x23u8, 0x24u8, 0x25u8, 0x26u8, 0x27u8, 0x28u8,
+        0x29u8, 0x2au8, 0x2bu8, 0x2cu8, 0x2du8, 0x2eu8, 0x2fu8, 0x30u8,
+    ]
+    key_from_secret(raw)
+}
+
+priv fn fuzz_rng_atomic(base: u64) -> std.sync.Atomic<u64> {
+    std.sync.Atomic.new<u64>(base ^ 0x9e3779b97f4a7c15u64)
+}
+
+priv layer FuzzRng(base: u64): std.sys.Random {
+    let counter: std.sync.Atomic<u64> = fuzz_rng_atomic(base)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let s: u64 = counter.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        std.rand.stream_bytes(s, n)
+    }
+}
+
+// 8. ALL 16 JWS algorithms: roundtrip + bit-flip rejection + cross-algorithm confusion
+test "fuzz_jws_all_algorithms_roundtrip_and_confusion" (seed: u64, mut t: std.Tape) {
+    provide { crypto.Unaudited, PureCrypto, FuzzRng(seed) } {
+        let payload: Vec<u8> = t.bytes(64u64)
+        let choice: u64 = t.pick(16u64)
+        let (alg, sign_k, ver_k, wrong_k): (str, Key, Key, Key) = match choice {
+            0u64 => (ALG_HS256, fuzz_fixed_secret_32(), fuzz_fixed_secret_32(), fuzz_fixed_secret_64()),
+            1u64 => (ALG_HS384, fuzz_fixed_secret_48(), fuzz_fixed_secret_48(), fuzz_fixed_secret_32()),
+            2u64 => (ALG_HS512, fuzz_fixed_secret_64(), fuzz_fixed_secret_64(), fuzz_fixed_secret_32()),
+            3u64 => (ALG_ES256, import_pkcs8(FUZZ_ES256_PKCS8_PEM, ALG_ES256)?, import_spki(FUZZ_ES256_SPKI_PEM, ALG_ES256)?, import_spki(FUZZ_P384_SPKI_PEM, ALG_ES384)?),
+            4u64 => (ALG_ES384, import_pkcs8(FUZZ_P384_PKCS8_PEM, ALG_ES384)?, import_spki(FUZZ_P384_SPKI_PEM, ALG_ES384)?, import_spki(FUZZ_ES256_SPKI_PEM, ALG_ES256)?),
+            5u64 => (ALG_ES512, import_pkcs8(FUZZ_P521_PKCS8_PEM, ALG_ES512)?, import_spki(FUZZ_P521_SPKI_PEM, ALG_ES512)?, import_spki(FUZZ_ES256_SPKI_PEM, ALG_ES256)?),
+            6u64 => (ALG_RS256, import_pkcs8(FUZZ_RSA2048_PKCS8_PEM, ALG_RS256)?, import_spki(FUZZ_RSA2048_SPKI_PEM, ALG_RS256)?, fuzz_fixed_secret_32()),
+            7u64 => (ALG_RS384, import_pkcs8(FUZZ_RSA2048_PKCS8_PEM, ALG_RS384)?, import_spki(FUZZ_RSA2048_SPKI_PEM, ALG_RS384)?, fuzz_fixed_secret_48()),
+            8u64 => (ALG_RS512, import_pkcs8(FUZZ_RSA2048_PKCS8_PEM, ALG_RS512)?, import_spki(FUZZ_RSA2048_SPKI_PEM, ALG_RS512)?, fuzz_fixed_secret_64()),
+            9u64 => (ALG_PS256, import_pkcs8(FUZZ_RSA2048_PKCS8_PEM, ALG_PS256)?, import_spki(FUZZ_RSA2048_SPKI_PEM, ALG_PS256)?, fuzz_fixed_secret_32()),
+            10u64 => (ALG_PS384, import_pkcs8(FUZZ_RSA2048_PKCS8_PEM, ALG_PS384)?, import_spki(FUZZ_RSA2048_SPKI_PEM, ALG_PS384)?, fuzz_fixed_secret_48()),
+            11u64 => (ALG_PS512, import_pkcs8(FUZZ_RSA2048_PKCS8_PEM, ALG_PS512)?, import_spki(FUZZ_RSA2048_SPKI_PEM, ALG_PS512)?, fuzz_fixed_secret_64()),
+            12u64 => (ALG_EDDSA, import_pkcs8(FUZZ_ED25519_PKCS8_PEM, ALG_EDDSA)?, import_spki(FUZZ_ED25519_SPKI_PEM, ALG_EDDSA)?, import_spki(FUZZ_ES256_SPKI_PEM, ALG_ES256)?),
+            13u64 => (ALG_ML_DSA_44, import_pkcs8(FUZZ_MLDSA44_PKCS8_PEM, ALG_ML_DSA_44)?, import_spki(FUZZ_MLDSA44_SPKI_PEM, ALG_ML_DSA_44)?, import_spki(FUZZ_MLDSA65_SPKI_PEM, ALG_ML_DSA_65)?),
+            14u64 => (ALG_ML_DSA_65, import_pkcs8(FUZZ_MLDSA65_PKCS8_PEM, ALG_ML_DSA_65)?, import_spki(FUZZ_MLDSA65_SPKI_PEM, ALG_ML_DSA_65)?, import_spki(FUZZ_MLDSA87_SPKI_PEM, ALG_ML_DSA_87)?),
+            _ => (ALG_ML_DSA_87, import_pkcs8(FUZZ_MLDSA87_PKCS8_PEM, ALG_ML_DSA_87)?, import_spki(FUZZ_MLDSA87_SPKI_PEM, ALG_ML_DSA_87)?, import_spki(FUZZ_MLDSA44_SPKI_PEM, ALG_ML_DSA_44)?),
+        }
+
+        let tok: str = compact_sign(payload.view_of(), JwsHeader.with_alg(alg), sign_k, SignOptions.default())?
+        let vopts: VerifyOptions = VerifyOptions.default()
+        let verified: VerifyResult = compact_verify(tok.clone(), ver_k.clone(), vopts.clone())?
+        assert ct_eq_bytes(verified.payload.view_of(), payload.view_of())
+
+        // Cross-key / algorithm confusion MUST reject
+        assert (try compact_verify(tok.clone(), wrong_k, vopts.clone())) is .Err { .. }
+
+        // Mutated compact JWS MUST reject
+        let bad: str = fuzz_make_str_mutated(tok.clone(), mut t)
+        if bad != tok {
+            assert (try compact_verify(bad, ver_k, vopts)) is .Err { .. }
+        }
+    }
+}
+
+// 9. ALL 18 JWE key-management algs x ALL 6 content encs (+ zip:DEF): roundtrip + tamper rejection
+test "fuzz_jwe_all_algorithms_and_encs_roundtrip" (seed: u64, mut t: std.Tape) {
+    provide { crypto.Unaudited, PureCrypto, FuzzRng(seed) } {
+        let plain: Vec<u8> = t.bytes(64u64)
+        let enc: str = match t.pick(6u64) {
+            0u64 => JWE_ENC_A128GCM,
+            1u64 => JWE_ENC_A192GCM,
+            2u64 => JWE_ENC_A256GCM,
+            3u64 => JWE_ENC_A128CBC_HS256,
+            4u64 => JWE_ENC_A192CBC_HS384,
+            _ => JWE_ENC_A256CBC_HS512,
+        }
+        let alg_idx: u64 = t.pick(18u64)
+        let hdr: JweHeader = JweHeader.new()
+        hdr.enc = .Some(enc.clone())
+        if t.pick(4u64) == 0u64 {
+            hdr.zip = .Some("DEF")
+        }
+
+        let (enc_k, dec_k): (Key, Key) = match alg_idx {
+            0u64 => {
+                hdr.alg = .Some(JWE_ALG_DIR)
+                let dk: Key = if enc == JWE_ENC_A128GCM {
+                    fuzz_fixed_secret_16()
+                } else if enc == JWE_ENC_A192GCM {
+                    fuzz_fixed_secret_24()
+                } else if enc == JWE_ENC_A256GCM || enc == JWE_ENC_A128CBC_HS256 {
+                    fuzz_fixed_secret_32()
+                } else if enc == JWE_ENC_A192CBC_HS384 {
+                    fuzz_fixed_secret_48()
+                } else {
+                    fuzz_fixed_secret_64()
+                }
+                (dk.clone(), dk)
+            },
+            1u64 => { hdr.alg = .Some(JWE_ALG_A128KW); (fuzz_fixed_secret_16(), fuzz_fixed_secret_16()) },
+            2u64 => { hdr.alg = .Some(JWE_ALG_A192KW); (fuzz_fixed_secret_24(), fuzz_fixed_secret_24()) },
+            3u64 => { hdr.alg = .Some(JWE_ALG_A256KW); (fuzz_fixed_secret_32(), fuzz_fixed_secret_32()) },
+            4u64 => { hdr.alg = .Some(JWE_ALG_A128GCMKW); (fuzz_fixed_secret_16(), fuzz_fixed_secret_16()) },
+            5u64 => { hdr.alg = .Some(JWE_ALG_A192GCMKW); (fuzz_fixed_secret_24(), fuzz_fixed_secret_24()) },
+            6u64 => { hdr.alg = .Some(JWE_ALG_A256GCMKW); (fuzz_fixed_secret_32(), fuzz_fixed_secret_32()) },
+            7u64 => { hdr.alg = .Some(JWE_ALG_PBES2_HS256_A128KW); hdr.p2c = .Some(1000u32); (fuzz_fixed_secret_16(), fuzz_fixed_secret_16()) },
+            8u64 => { hdr.alg = .Some(JWE_ALG_PBES2_HS384_A192KW); hdr.p2c = .Some(1000u32); (fuzz_fixed_secret_24(), fuzz_fixed_secret_24()) },
+            9u64 => { hdr.alg = .Some(JWE_ALG_PBES2_HS512_A256KW); hdr.p2c = .Some(1000u32); (fuzz_fixed_secret_32(), fuzz_fixed_secret_32()) },
+            10u64 => { hdr.alg = .Some(JWE_ALG_RSA_OAEP); (import_spki(FUZZ_RSA2048_SPKI_PEM, JWE_ALG_RSA_OAEP)?, import_pkcs8(FUZZ_RSA2048_PKCS8_PEM, JWE_ALG_RSA_OAEP)?) },
+            11u64 => { hdr.alg = .Some(JWE_ALG_RSA_OAEP_256); (import_spki(FUZZ_RSA2048_SPKI_PEM, JWE_ALG_RSA_OAEP_256)?, import_pkcs8(FUZZ_RSA2048_PKCS8_PEM, JWE_ALG_RSA_OAEP_256)?) },
+            12u64 => { hdr.alg = .Some(JWE_ALG_RSA_OAEP_384); (import_spki(FUZZ_RSA2048_SPKI_PEM, JWE_ALG_RSA_OAEP_384)?, import_pkcs8(FUZZ_RSA2048_PKCS8_PEM, JWE_ALG_RSA_OAEP_384)?) },
+            13u64 => { hdr.alg = .Some(JWE_ALG_RSA_OAEP_512); (import_spki(FUZZ_RSA2048_SPKI_PEM, JWE_ALG_RSA_OAEP_512)?, import_pkcs8(FUZZ_RSA2048_PKCS8_PEM, JWE_ALG_RSA_OAEP_512)?) },
+            _ => {
+                let ecdh_alg: str = match alg_idx {
+                    14u64 => JWE_ALG_ECDH_ES,
+                    15u64 => JWE_ALG_ECDH_ES_A128KW,
+                    16u64 => JWE_ALG_ECDH_ES_A192KW,
+                    _ => JWE_ALG_ECDH_ES_A256KW,
+                }
+                hdr.alg = .Some(ecdh_alg.clone())
+                match t.pick(4u64) {
+                    0u64 => (import_spki(FUZZ_ES256_SPKI_PEM, ecdh_alg.clone())?, import_pkcs8(FUZZ_ES256_PKCS8_PEM, ecdh_alg)?),
+                    1u64 => (import_spki(FUZZ_P384_SPKI_PEM, ecdh_alg.clone())?, import_pkcs8(FUZZ_P384_PKCS8_PEM, ecdh_alg)?),
+                    2u64 => (import_spki(FUZZ_P521_SPKI_PEM, ecdh_alg.clone())?, import_pkcs8(FUZZ_P521_PKCS8_PEM, ecdh_alg)?),
+                    _ => (import_spki(FUZZ_X25519_SPKI_PEM, ecdh_alg.clone())?, import_pkcs8(FUZZ_X25519_PKCS8_PEM, ecdh_alg)?),
+                }
+            },
+        }
+
+        let jwe: str = compact_encrypt(plain.view_of(), hdr.clone(), enc_k, EncryptOptions.default())?
+        let dopts: DecryptOptions = DecryptOptions.default()
+        if alg_idx >= 7u64 && alg_idx <= 9u64 {
+            match hdr.alg {
+                .Some(pbes_alg) => dopts.key_management_algorithms = .Some([pbes_alg]),
+                .None => (),
+            }
+        }
+        let dec: DecryptResult = compact_decrypt(jwe.clone(), dec_k.clone(), dopts.clone())?
+        assert ct_eq_bytes(dec.plaintext.view_of(), plain.view_of())
+
+        let bad: str = fuzz_make_str_mutated(jwe.clone(), mut t)
+        if bad != jwe {
+            assert (try compact_decrypt(bad, dec_k, dopts)) is .Err { .. }
+        }
     }
 }
