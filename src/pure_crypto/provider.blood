@@ -40,12 +40,116 @@ priv fn compute_cbc_hmac_tag(
     tag
 }
 
+priv fn crypto_rsa_digest(hash: HashAlg) -> Option<crypto.rsa.Digest> {
+    match hash {
+        .Sha256 => .Some(.Sha256),
+        .Sha384 => .Some(.Sha384),
+        .Sha512 => .Some(.Sha512),
+        .Sha1 => .None,
+    }
+}
+
+priv fn pack_xy64(x: [u8], y: [u8]) -> [u8; 64] {
+    let xy: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        xy[i] = x[i]
+        xy[32u64 + i] = y[i]
+        i += 1u64
+    }
+    xy
+}
+
+priv fn pack_xy96(x: [u8], y: [u8]) -> [u8; 96] {
+    let xy: [u8; 96] = [0u8; 96]
+    let i: u64 = 0u64
+    while i < 48u64 {
+        xy[i] = x[i]
+        xy[48u64 + i] = y[i]
+        i += 1u64
+    }
+    xy
+}
+
+priv fn slice_to_arr64(src: [u8]) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 64u64 {
+        out[i] = src[i]
+        i += 1u64
+    }
+    out
+}
+
+priv fn slice_to_arr96(src: [u8]) -> [u8; 96] {
+    let out: [u8; 96] = [0u8; 96]
+    let i: u64 = 0u64
+    while i < 96u64 {
+        out[i] = src[i]
+        i += 1u64
+    }
+    out
+}
+
+priv fn pure_rsa_sign_via_crypto(
+    priv_key: RsaRawPrivate,
+    padding: crypto.rsa.Padding,
+    hash: HashAlg,
+    msg: [u8],
+) -> Option<Vec<u8>> needs { crypto.Crypto } fails { JoseError } {
+    let digest: crypto.rsa.Digest = match crypto_rsa_digest(hash) {
+        .Some(d) => d,
+        .None => fail JoseError.new(.NotSupported, "unsupported RSA signature hash algorithm"),
+    }
+    if !rsa_raw_public_bounds_ok(priv_key.n.view_of(), priv_key.e.view_of()) {
+        fail JoseError.new(.JwkInvalid, "invalid RSA private key")
+    }
+    let der: Vec<u8> = match rsa_raw_private_to_pkcs8_der(priv_key) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut der)
+    match try crypto.Crypto.rsa_sign(der.view_of(), padding, digest, msg) {
+        .Ok(sig) => .Some(sig.clone()),
+        .Err(.Unsupported) => .None,
+        .Err(.InvalidKey) | .Err(.InvalidKeyLength) => {
+            fail JoseError.new(.JwkInvalid, "invalid RSA private key")
+        },
+        .Err(_) => fail JoseError.new(.Generic, "RSA signing failed"),
+    }
+}
+
+priv fn pure_rsa_verify_via_crypto(
+    pub_key: RsaRawPublic,
+    padding: crypto.rsa.Padding,
+    hash: HashAlg,
+    msg: [u8],
+    sig: [u8],
+) -> Option<bool> needs { crypto.Crypto } {
+    let digest: crypto.rsa.Digest = match crypto_rsa_digest(hash) {
+        .Some(d) => d,
+        .None => return .Some(false),
+    }
+    if !rsa_raw_public_bounds_ok(pub_key.n.view_of(), pub_key.e.view_of()) {
+        return .Some(false)
+    }
+    let n_min: Vec<u8> = be_strip_leading_zeros(pub_key.n.view_of())
+    let e_min: Vec<u8> = be_strip_leading_zeros(pub_key.e.view_of())
+    match try crypto.Crypto.rsa_verify(n_min.view_of(), e_min.view_of(), padding, digest, msg, sig) {
+        .Ok(valid) => .Some(valid),
+        .Err(.Unsupported) => .None,
+        .Err(_) => .Some(false),
+    }
+}
+
 /// Pure-Blood `JoseCrypto` provider backed by Blood's `crypto.Crypto` service.
 ///
-/// Delegates HMAC-SHA-256/384/512, PBKDF2-SHA-256, Ed25519, and AES-128/256-GCM
-/// directly through `crypto.Crypto`, and implements AES-192-GCM, AES-CBC/PKCS#7,
-/// RFC 3394 AES-KW, Concat KDF, X25519, P-256/384/521 EC, and CRT/blinded RSA in
-/// pure Blood.
+/// Delegates HMAC-SHA-256/384/512, PBKDF2-SHA-256, Ed25519, AES-128/256-GCM,
+/// P-256/P-384 ECDSA (`ES256`/`ES384`), and RSA PKCS#1/PSS (`RS*`/`PS*`) directly
+/// through `crypto.Crypto` (automatically hardware-accelerated under `crypto.awslc.Live`,
+/// with seamless pure-Blood fallback when `crypto.Crypto` returns `.Unsupported`), and
+/// implements AES-192-GCM, AES-CBC/PKCS#7, RFC 3394 AES-KW, Concat KDF, X25519, P-521,
+/// ECDH, RSA-OAEP, keygen, and ML-DSA in pure Blood.
 pub layer PureCrypto: JoseCrypto needs { crypto.Crypto, std.sys.Random } {
     fn hmac(hash: HashAlg, key: [u8], data: [u8]) -> Vec<u8> fails { JoseError } {
         crypto_hmac_vec(hash, key, data)?
@@ -296,6 +400,35 @@ pub layer PureCrypto: JoseCrypto needs { crypto.Crypto, std.sys.Random } {
     }
 
     fn ec_public(crv: EcCurve, priv_d: [u8]) -> (Vec<u8>, Vec<u8>) fails { JoseError } {
+        match crv {
+            .P256 => if priv_d.len() == 32u64 {
+                match try crypto.Crypto.p256_public_key(priv_d) {
+                    .Ok(xy) => {
+                        let x: Vec<u8> = Vec.with_capacity<u8>(32u64)
+                        let y: Vec<u8> = Vec.with_capacity<u8>(32u64)
+                        x.push_bytes(xy[0u64..32u64])
+                        y.push_bytes(xy[32u64..64u64])
+                        return (x, y)
+                    },
+                    .Err(.Unsupported) => (),
+                    .Err(_) => fail JoseError.new(.JwkInvalid, "invalid EC private key"),
+                }
+            },
+            .P384 => if priv_d.len() == 48u64 {
+                match try crypto.Crypto.p384_public_key(priv_d) {
+                    .Ok(xy) => {
+                        let x: Vec<u8> = Vec.with_capacity<u8>(48u64)
+                        let y: Vec<u8> = Vec.with_capacity<u8>(48u64)
+                        x.push_bytes(xy[0u64..48u64])
+                        y.push_bytes(xy[48u64..96u64])
+                        return (x, y)
+                    },
+                    .Err(.Unsupported) => (),
+                    .Err(_) => fail JoseError.new(.JwkInvalid, "invalid EC private key"),
+                }
+            },
+            .P521 => (),
+        }
         pure_ec_public_from_private(crv, priv_d)?
     }
 
@@ -305,6 +438,37 @@ pub layer PureCrypto: JoseCrypto needs { crypto.Crypto, std.sys.Random } {
         hash: HashAlg,
         msg: [u8],
     ) -> Vec<u8> fails { JoseError } {
+        match (crv, hash) {
+            (.P256, .Sha256) => if priv_d.len() == 32u64 {
+                match try crypto.Crypto.p256_sign(priv_d, msg) {
+                    .Ok(sig64) => {
+                        let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
+                        out.push_bytes(sig64)
+                        return out
+                    },
+                    .Err(.Unsupported) => (),
+                    .Err(.InvalidKey) | .Err(.InvalidKeyLength) => {
+                        fail JoseError.new(.JwkInvalid, "invalid EC private key")
+                    },
+                    .Err(_) => fail JoseError.new(.Generic, "ECDSA signing failed"),
+                }
+            },
+            (.P384, .Sha384) => if priv_d.len() == 48u64 {
+                match try crypto.Crypto.p384_sign(priv_d, msg) {
+                    .Ok(sig96) => {
+                        let out: Vec<u8> = Vec.with_capacity<u8>(96u64)
+                        out.push_bytes(sig96)
+                        return out
+                    },
+                    .Err(.Unsupported) => (),
+                    .Err(.InvalidKey) | .Err(.InvalidKeyLength) => {
+                        fail JoseError.new(.JwkInvalid, "invalid EC private key")
+                    },
+                    .Err(_) => fail JoseError.new(.Generic, "ECDSA signing failed"),
+                }
+            },
+            _ => (),
+        }
         pure_ec_sign(crv, priv_d, hash, msg)?
     }
 
@@ -316,6 +480,29 @@ pub layer PureCrypto: JoseCrypto needs { crypto.Crypto, std.sys.Random } {
         msg: [u8],
         sig: [u8],
     ) -> bool {
+        match (crv, hash) {
+            (.P256, .Sha256) => {
+                if pub_x.len() != 32u64 || pub_y.len() != 32u64 || sig.len() != 64u64 {
+                    return false
+                }
+                match try crypto.Crypto.p256_verify(pack_xy64(pub_x, pub_y), msg, slice_to_arr64(sig)) {
+                    .Ok(valid) => return valid,
+                    .Err(.Unsupported) => (),
+                    .Err(_) => return false,
+                }
+            },
+            (.P384, .Sha384) => {
+                if pub_x.len() != 48u64 || pub_y.len() != 48u64 || sig.len() != 96u64 {
+                    return false
+                }
+                match try crypto.Crypto.p384_verify(pack_xy96(pub_x, pub_y), msg, slice_to_arr96(sig)) {
+                    .Ok(valid) => return valid,
+                    .Err(.Unsupported) => (),
+                    .Err(_) => return false,
+                }
+            },
+            _ => (),
+        }
         pure_ec_verify(crv, pub_x, pub_y, hash, msg, sig)
     }
 
@@ -337,6 +524,10 @@ pub layer PureCrypto: JoseCrypto needs { crypto.Crypto, std.sys.Random } {
         hash: HashAlg,
         msg: [u8],
     ) -> Vec<u8> fails { JoseError } {
+        match pure_rsa_sign_via_crypto(priv_key.clone(), .Pkcs1v15, hash, msg)? {
+            .Some(sig) => return sig,
+            .None => (),
+        }
         pure_rsa_sign_pkcs1(priv_key, hash, msg)?
     }
 
@@ -346,6 +537,10 @@ pub layer PureCrypto: JoseCrypto needs { crypto.Crypto, std.sys.Random } {
         msg: [u8],
         sig: [u8],
     ) -> bool {
+        match pure_rsa_verify_via_crypto(pub_key.clone(), .Pkcs1v15, hash, msg, sig) {
+            .Some(valid) => return valid,
+            .None => (),
+        }
         pure_rsa_verify_pkcs1(pub_key, hash, msg, sig)
     }
 
@@ -354,6 +549,10 @@ pub layer PureCrypto: JoseCrypto needs { crypto.Crypto, std.sys.Random } {
         hash: HashAlg,
         msg: [u8],
     ) -> Vec<u8> fails { JoseError } {
+        match pure_rsa_sign_via_crypto(priv_key.clone(), .Pss, hash, msg)? {
+            .Some(sig) => return sig,
+            .None => (),
+        }
         pure_rsa_sign_pss(priv_key, hash, msg)?
     }
 
@@ -363,6 +562,10 @@ pub layer PureCrypto: JoseCrypto needs { crypto.Crypto, std.sys.Random } {
         msg: [u8],
         sig: [u8],
     ) -> bool {
+        match pure_rsa_verify_via_crypto(pub_key.clone(), .Pss, hash, msg, sig) {
+            .Some(valid) => return valid,
+            .None => (),
+        }
         pure_rsa_verify_pss(pub_key, hash, msg, sig)
     }
 

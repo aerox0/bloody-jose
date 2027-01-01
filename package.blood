@@ -1,6 +1,6 @@
 Package {
     name: "bloody_jose"
-    version: "0.4.3"
+    version: "0.5.0"
     src: "src"
     caps: [.Clock, .Random]
     test_caps: [.Stdio]

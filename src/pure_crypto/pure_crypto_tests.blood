@@ -209,6 +209,67 @@ priv layer StubCrypto: crypto.Crypto {
     ) fails { crypto.Error } {
         out.push(0xaau8)
     }
+
+    fn rsa_verify(
+        _modulus: [u8],
+        _exponent: [u8],
+        padding: crypto.rsa.Padding,
+        _digest: crypto.rsa.Digest,
+        _message: [u8],
+        signature: [u8],
+    ) -> bool fails { crypto.Error } {
+        let marker: u8 = match padding {
+            .Pkcs1v15 => 0xb1u8,
+            .Pss => 0xb2u8,
+        }
+        signature.len() > 0u64 && signature[0u64] == marker
+    }
+
+    fn rsa_sign(
+        _pkcs8_der: [u8],
+        padding: crypto.rsa.Padding,
+        _digest: crypto.rsa.Digest,
+        _message: [u8],
+    ) -> Vec<u8> fails { crypto.Error } {
+        let marker: u8 = match padding {
+            .Pkcs1v15 => 0xb3u8,
+            .Pss => 0xb4u8,
+        }
+        let out: Vec<u8> = Vec.with_capacity<u8>(4u64)
+        out.push(marker)
+        out.push(marker)
+        out.push(marker)
+        out.push(marker)
+        out
+    }
+
+    fn rsa_public_key(_pkcs8_der: [u8]) -> (Vec<u8>, Vec<u8>) fails { crypto.Error } {
+        fail crypto.Error.Unsupported
+    }
+
+    fn p256_public_key(_scalar: [u8]) -> [u8; 64] fails { crypto.Error } {
+        [0xc1u8; 64]
+    }
+
+    fn p256_sign(_scalar: [u8], _message: [u8]) -> [u8; 64] fails { crypto.Error } {
+        [0xc2u8; 64]
+    }
+
+    fn p256_verify(_public_xy: [u8; 64], _message: [u8], signature: [u8; 64]) -> bool fails { crypto.Error } {
+        signature[0u64] == 0xc3u8
+    }
+
+    fn p384_public_key(_scalar: [u8]) -> [u8; 96] fails { crypto.Error } {
+        [0xd1u8; 96]
+    }
+
+    fn p384_sign(_scalar: [u8], _message: [u8]) -> [u8; 96] fails { crypto.Error } {
+        [0xd2u8; 96]
+    }
+
+    fn p384_verify(_public_xy: [u8; 96], _message: [u8], signature: [u8; 96]) -> bool fails { crypto.Error } {
+        signature[0u64] == 0xd3u8
+    }
 }
 
 test "rfc3394_aes_kw_128_192_256_and_tamper_rejection" {
@@ -826,6 +887,41 @@ test "pure_crypto_delegates_supported_ops_through_crypto_service" {
         let cek32: [u8; 32] = [6u8; 32]
         let cbc: (Vec<u8>, Vec<u8>) = JoseCrypto.aes_cbc_hmac_encrypt(.A128CbcHs256, cek32, iv16, data, data)?
         assert cbc.1.len() == 16u64 && cbc.1[0u64] == 0x11u8
+
+        // P-256 and P-384 public/sign/verify delegate to StubCrypto (Blood 0.0.29 crypto.Crypto).
+        let d32: [u8; 32] = [7u8; 32]
+        let p256_pub: (Vec<u8>, Vec<u8>) = JoseCrypto.ec_public(.P256, d32)?
+        assert p256_pub.0.len() == 32u64 && p256_pub.0[0u64] == 0xc1u8 && p256_pub.1[0u64] == 0xc1u8
+        let p256_sig: Vec<u8> = JoseCrypto.ec_sign(.P256, d32, .Sha256, data)?
+        assert p256_sig.len() == 64u64 && p256_sig[0u64] == 0xc2u8
+        let p256_yes: [u8; 64] = [0xc3u8; 64]
+        let p256_no: [u8; 64] = [0x00u8; 64]
+        assert JoseCrypto.ec_verify(.P256, p256_pub.0.view_of(), p256_pub.1.view_of(), .Sha256, data, p256_yes)
+        assert !JoseCrypto.ec_verify(.P256, p256_pub.0.view_of(), p256_pub.1.view_of(), .Sha256, data, p256_no)
+
+        let d48: [u8; 48] = [8u8; 48]
+        let p384_pub: (Vec<u8>, Vec<u8>) = JoseCrypto.ec_public(.P384, d48)?
+        assert p384_pub.0.len() == 48u64 && p384_pub.0[0u64] == 0xd1u8 && p384_pub.1[0u64] == 0xd1u8
+        let p384_sig: Vec<u8> = JoseCrypto.ec_sign(.P384, d48, .Sha384, data)?
+        assert p384_sig.len() == 96u64 && p384_sig[0u64] == 0xd2u8
+        let p384_yes: [u8; 96] = [0xd3u8; 96]
+        let p384_no: [u8; 96] = [0x00u8; 96]
+        assert JoseCrypto.ec_verify(.P384, p384_pub.0.view_of(), p384_pub.1.view_of(), .Sha384, data, p384_yes)
+        assert !JoseCrypto.ec_verify(.P384, p384_pub.0.view_of(), p384_pub.1.view_of(), .Sha384, data, p384_no)
+
+        // RSA PKCS#1 v1.5 and PSS sign/verify delegate to StubCrypto (Blood 0.0.29 crypto.Crypto).
+        let rsa_kp: RsaRawKeyPair = test_rsa_2048_keypair()?
+        let rs_sig: Vec<u8> = JoseCrypto.rsa_sign_pkcs1(rsa_kp.private_key.clone(), .Sha256, data)?
+        assert rs_sig.len() == 4u64 && rs_sig[0u64] == 0xb3u8
+        let ps_sig: Vec<u8> = JoseCrypto.rsa_sign_pss(rsa_kp.private_key, .Sha256, data)?
+        assert ps_sig.len() == 4u64 && ps_sig[0u64] == 0xb4u8
+        let rsa_yes_pkcs1: [u8; 4] = [0xb1u8; 4]
+        let rsa_yes_pss: [u8; 4] = [0xb2u8; 4]
+        let rsa_no: [u8; 4] = [0x00u8; 4]
+        assert JoseCrypto.rsa_verify_pkcs1(rsa_kp.public_key.clone(), .Sha256, data, rsa_yes_pkcs1)
+        assert !JoseCrypto.rsa_verify_pkcs1(rsa_kp.public_key.clone(), .Sha256, data, rsa_no)
+        assert JoseCrypto.rsa_verify_pss(rsa_kp.public_key.clone(), .Sha256, data, rsa_yes_pss)
+        assert !JoseCrypto.rsa_verify_pss(rsa_kp.public_key, .Sha256, data, rsa_no)
     }
 }
 
