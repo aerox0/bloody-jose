@@ -43,14 +43,14 @@ Blood uses Git-based package management targeting **Blood `0.0.29`**. The root `
 Installs `bloody_jose` + native AWS-LC acceleration across **every** algorithm (RSA, EC, X25519, AES-CBC/KW/GCM, HMAC, Ed25519, and post-quantum `ML-DSA-44/65/87`):
 
 ```sh
-blood pkg add github:aerox0/bloody-jose@v0.5.0 --name bloody_jose --caps Clock,Random
-blood pkg add github:aerox0/bloody-jose-awslc@v0.5.0 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose@v0.5.1 --name bloody_jose --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose-awslc@v0.5.1 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
 ```
 
 ### Pure Blood Only (Zero FFI / Offline, Unaudited)
 
 ```sh
-blood pkg add github:aerox0/bloody-jose@v0.5.0 --name bloody_jose --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose@v0.5.1 --name bloody_jose --caps Clock,Random
 ```
 
 ### Built-in Blood AWS-LC (`crypto.awslc` — Zero Extra JOSE Companion Repo)
@@ -58,7 +58,7 @@ blood pkg add github:aerox0/bloody-jose@v0.5.0 --name bloody_jose --caps Clock,R
 Accelerates `HS256`/`384`/`512`, `PBES2-HS256`, `EdDSA`/`Ed25519`, `A128GCM`/`A256GCM`, **`ES256`/`ES384` (P-256/P-384)**, and **`RS256`/`384`/`512` + `PS256`/`384`/`512`** natively via Blood `0.0.29`'s `crypto.Crypto` (keeps `P-521`, `X25519`/`ECDH-ES`, `RSA-OAEP`, `A*CBC-HS*`, `A*KW`, `A192GCM`, keygen, and `ML-DSA` in `PureCrypto`):
 
 ```sh
-blood pkg add github:aerox0/bloody-jose@v0.5.0 --name bloody_jose --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose@v0.5.1 --name bloody_jose --caps Clock,Random
 blood pkg add crypto
 blood pkg add crypto.awslc --allow-ffi --caps Random
 ```
@@ -66,7 +66,7 @@ blood pkg add crypto.awslc --allow-ffi --caps Random
 ### HTTP Remote JWKS Fetcher (optional companion repo)
 
 ```sh
-blood pkg add github:aerox0/bloody-jose-http@v0.3.0 --name bloody_jose_http --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:aerox0/bloody-jose-http@v0.3.1 --name bloody_jose_http --caps Clock,Fs,Net,Process,Random,Scheduler
 ```
 
 Because `bloody_jose_http` depends on Blood's `http` and `tls` packages, add these transitive `Grant` entries to your `package.blood` (or `workspace.blood`), omitting any grant for packages you already declare as direct dependencies:
@@ -101,7 +101,7 @@ grants: [
 Requires only `caps: [.Clock, .Random]` (plus `.Stdio` if printing) and zero `Grant` entries (add `crypto` directly when wiring `crypto.Unaudited`):
 
 ```sh
-blood pkg add github:aerox0/bloody-jose@v0.5.0 --name bloody_jose --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose@v0.5.1 --name bloody_jose --caps Clock,Random
 blood pkg add crypto
 ```
 
@@ -144,7 +144,7 @@ pub fn main() -> u8 {
 Reuses Blood `0.0.29`'s built-in `crypto.awslc` without adding `bloody_jose_awslc`. Automatically accelerates `HS*`, `PBES2-HS256`, `Ed25519`, `A128`/`256GCM`, **`ES256`/`ES384` (P-256/P-384)**, and **`RS*`/`PS*` (RSA PKCS#1 v1.5 & PSS)** natively while keeping `P-521`, `X25519`/`ECDH-ES`, `RSA-OAEP`, `A192GCM`, `A*CBC-HS*`, `A*KW`, keygen, and `ML-DSA` in pure Blood:
 
 ```sh
-blood pkg add github:aerox0/bloody-jose@v0.5.0 --name bloody_jose --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose@v0.5.1 --name bloody_jose --caps Clock,Random
 blood pkg add crypto
 blood pkg add crypto.awslc --allow-ffi --caps Random
 ```
@@ -178,9 +178,9 @@ provide {
 Routes **100% of JOSE algorithms** through `bloody_jose_awslc.Live` and fetches remote JWKS over TLS 1.3 via `tls.awslc` (coexists in one binary with `crypto.awslc`, `tls.awslc`, and `bloody_jose_awslc` with zero symbol conflicts):
 
 ```sh
-blood pkg add github:aerox0/bloody-jose@v0.5.0 --name bloody_jose --caps Clock,Random
-blood pkg add github:aerox0/bloody-jose-awslc@v0.5.0 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
-blood pkg add github:aerox0/bloody-jose-http@v0.3.0 --name bloody_jose_http --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:aerox0/bloody-jose@v0.5.1 --name bloody_jose --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose-awslc@v0.5.1 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose-http@v0.3.1 --name bloody_jose_http --caps Clock,Fs,Net,Process,Random,Scheduler
 blood pkg add http --caps Clock,Fs,Net,Process,Random,Scheduler
 blood pkg add tls --caps Fs
 blood pkg add tls.awslc --allow-ffi --caps Fs,Random
